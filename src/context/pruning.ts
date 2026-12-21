@@ -127,7 +127,28 @@ export function planLogExcerpt(
   required: readonly SourceSpan[] = []
 ): { readonly text: string; readonly savedTokens: number; readonly retained: readonly SourceSpan[] } | undefined {
   if (!canReplace(original)) return undefined
-  const lines = original.text.split('\n')
+  const excerpt = renderLogExcerpt(original.seq, original.text, required)
+  if (!excerpt) return undefined
+  const replacement = estimateReplacement(original.text, excerpt.text, estimate)
+  if (replacement) return { ...replacement, retained: excerpt.retained }
+}
+
+/** Verify a persisted M2 excerpt using its original text and claimed retained lines. */
+export function matchesLogExcerpt(seq: number, original: string, retained: readonly SourceSpan[], excerpt: string): boolean {
+  const rendered = renderLogExcerpt(seq, original, retained)
+  return (
+    rendered?.text === excerpt &&
+    rendered.retained.length === retained.length &&
+    rendered.retained.every(({ start, end }, index) => retained[index].start === start && retained[index].end === end)
+  )
+}
+
+function renderLogExcerpt(
+  seq: number,
+  original: string,
+  required: readonly SourceSpan[]
+): { readonly text: string; readonly retained: readonly SourceSpan[] } | undefined {
+  const lines = original.split('\n')
   const failures = logFailures(lines)
   if (!failures) return undefined
 
@@ -138,11 +159,11 @@ export function planLogExcerpt(
     keep.fill(true, Math.max(envelopeHeaderLines, line - failureContext), Math.min(bodyEnd, line + failureContext + 1))
   }
   if (required.length) {
-    const length = Array.from(original.text).length
+    const length = Array.from(original).length
     if (
       required.some(
-        ({ seq, block, start, end }) =>
-          seq !== original.seq || block !== 0 || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end || end > length
+        ({ seq: source, block, start, end }) =>
+          source !== seq || block !== 0 || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end || end > length
       )
     )
       return undefined
@@ -166,16 +187,15 @@ export function planLogExcerpt(
     const endOffset = offset + Array.from(chunk).length
     if (kept) {
       parts.push(chunk)
-      retained.push({ seq: original.seq, block: 0, start: offset, end: endOffset })
+      retained.push({ seq, block: 0, start: offset, end: endOffset })
     } else {
       const firstLine = start - envelopeHeaderLines + 1
       const lastLine = end - envelopeHeaderLines
-      parts.push(`[Contaxis: omitted ${end - start} lines (${firstLine}-${lastLine}) from event #${original.seq}.]\n`)
+      parts.push(`[Contaxis: omitted ${end - start} lines (${firstLine}-${lastLine}) from event #${seq}.]\n`)
     }
     offset = endOffset
     start = end
   }
 
-  const replacement = estimateReplacement(original.text, parts.join(''), estimate)
-  if (replacement) return { ...replacement, retained }
+  return { text: parts.join(''), retained }
 }

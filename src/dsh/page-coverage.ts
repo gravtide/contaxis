@@ -1,9 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { Session } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { isDeepStrictEqual } from 'node:util'
 import { renderResultPage } from '../context/paging'
+import { matchesLogExcerpt } from '../context/pruning'
+import { readTargetSpan } from '../recovery/need'
 import { readOriginalCall, readRecallEvent } from '../recovery/recall'
 import type { VisibleNode } from '../session/projection'
 import { sessionKeyFromHeader } from '../session/session-log'
@@ -11,10 +13,11 @@ import { subtractSourceSpans } from '../session/sources'
 import { availableHistoryTool } from './history-tool'
 import { loadReadIdentity } from './read-identity'
 import type { ContaxisObserver } from './observer'
-import { readToolReplacement } from './tool-replacement'
+import { readToolReplacement, type ToolReplacementSource } from './tool-replacement'
 
 type View = ReturnType<ContaxisObserver['read']>
 type Receipt = NonNullable<ReturnType<View['presented']['get']>>
+type Result = SessionEvent<'tool/result'>
 
 interface VerifiedPage {
   readonly receipt: Receipt
@@ -39,6 +42,60 @@ export function hasPresentedPage(agent: Agent, view: View, seq: number): boolean
   }
 }
 
+interface Replacement {
+  readonly result: Result
+  readonly proof: ToolReplacementSource
+}
+
+/** Read each immediate parent so the initial renderer determines the release rules. */
+async function replacementChain(session: Session, result: Result, proof: ToolReplacementSource): Promise<readonly Replacement[] | undefined> {
+  const chain: Replacement[] = [{ result, proof }]
+  let current = result
+  while (current.surfaceOp !== 'append' && current.surfaceOp.startSeq !== proof.originalSeq) {
+    if (chain.length > 64) return undefined
+    const previous = await readRecallEvent(session, current.surfaceOp.startSeq)
+    if (previous?.type !== 'tool/result' || previous.seq >= current.seq) return undefined
+    const verified = await readToolReplacement(session, previous)
+    if (!verified || verified.originalSeq !== proof.originalSeq || verified.representativeSeq !== undefined) return undefined
+    chain.push({ result: previous, proof: verified })
+    current = previous
+  }
+  if (current.surfaceOp !== 'append' && current.sourceEventSeqs?.length === 1 && current.data.message.content.length === 1) return chain
+}
+
+function completePageDerivative(session: Session, original: Result, points: readonly string[], source: ToolReplacementSource): boolean {
+  const key = sessionKeyFromHeader(session.header, session.inheritedEventCount)
+  const originalSpan = { seq: original.seq, block: 0, start: 0, end: points.length }
+  const missing = subtractSourceSpans(
+    { session: key, span: originalSpan },
+    source.retained.map((span) => ({ session: key, span }))
+  )
+  return missing?.length === 0
+}
+
+/** A derivative of a delivered log excerpt may add evidence to its verified omissions. */
+function appendOnlyExcerpt(chain: readonly Replacement[]): boolean {
+  return chain.slice(0, -1).every(({ result, proof }, index) => {
+    const previous = chain[index + 1]
+    const previousContent = previous.result.data.message.content
+    const content = result.data.message.content
+    const spans = previous.proof.retained
+    if (
+      proof.retained.length <= spans.length ||
+      content.length !== previousContent.length + 2 * (proof.retained.length - spans.length) ||
+      !isDeepStrictEqual(content.slice(0, previousContent.length), previousContent) ||
+      !isDeepStrictEqual(proof.retained.slice(0, spans.length), spans)
+    )
+      return false
+    const coverage = [...spans]
+    for (const range of proof.retained.slice(spans.length)) {
+      if (coverage.some((span) => span.block === range.block && span.start < range.end && range.start < span.end)) return false
+      coverage.push(range)
+    }
+    return true
+  })
+}
+
 async function verifyPage(
   agent: Agent,
   node: VisibleNode,
@@ -58,32 +115,19 @@ async function verifyPage(
   if (block.type !== 'text') return undefined
   const call = await readOriginalCall(session, original.seq, original.sourceEventSeqs, original.data.message.toolCallId)
   if (call?.data.name !== 'read' || call.data.turn !== page.data.turn || call.data.step !== page.data.step) return undefined
+
+  const chain = await replacementChain(session, page, source)
+  const first = chain?.at(-1)
+  const initial = first?.result.data.message.content[0]
+  if (!chain || !first || initial?.type !== 'text') return undefined
   const points = Array.from(block.text)
-  // A recall derivative can qualify once exact slices cover the original. The
-  // original paging ancestor and a receipt for this derivative are still required.
-  if (page.surfaceOp.startSeq !== original.seq) {
-    const key = sessionKeyFromHeader(session.header, session.inheritedEventCount)
-    const originalSpan = { seq: original.seq, block: 0, start: 0, end: points.length }
-    const missing = subtractSourceSpans(
-      { session: key, span: originalSpan },
-      source.retained.map((span) => ({ session: key, span }))
-    )
-    if (missing?.length !== 0) return undefined
+  const rendered = renderResultPage(original.seq, points, first.proof.retained)
+  if (rendered?.omitted.length && rendered.text === initial.text) {
+    // M3 pages require a full original after subsequent recall derivatives.
+    if (chain.length > 1 && !completePageDerivative(session, original, points, source)) return undefined
+  } else {
+    if (!appendOnlyExcerpt(chain) || !verifiedLogExcerpt(original, block.text, first, initial.text)) return undefined
   }
-  let first = page
-  let remaining = 64
-  while (first.surfaceOp !== 'append' && first.surfaceOp.startSeq !== original.seq) {
-    if (--remaining < 0) return undefined
-    const previous = await readRecallEvent(session, first.surfaceOp.startSeq)
-    if (previous?.type !== 'tool/result' || previous.seq >= first.seq) return undefined
-    first = previous
-  }
-  if (first.surfaceOp === 'append' || first.sourceEventSeqs?.length !== 1 || first.data.message.content.length !== 1) return undefined
-  const initial = first === page ? source : await readToolReplacement(session, first)
-  if (!initial || initial.originalSeq !== original.seq || initial.representativeSeq !== undefined) return undefined
-  const rendered = renderResultPage(original.seq, points, initial.retained)
-  const firstBlock = first.data.message.content[0]
-  if (!rendered?.omitted.length || firstBlock.type !== 'text' || rendered.text !== firstBlock.text) return undefined
   const reply = await readRecallEvent(session, receipt.replySeq)
   if (
     reply?.type !== 'assistant/message' ||
@@ -98,7 +142,22 @@ async function verifyPage(
   return { receipt, sourceTool, historyTool }
 }
 
-/** Refresh proof from the exact visible page, its verified gaps and a matched, successful M1 receipt. */
+function verifiedLogExcerpt(original: Result, text: string, first: Replacement, rendered: string): boolean {
+  const { meta, message, error } = original.data
+  if (
+    error ||
+    message.isError !== false ||
+    !meta ||
+    typeof meta !== 'object' ||
+    !('path' in meta) ||
+    typeof meta.path !== 'string' ||
+    !readTargetSpan({ path: meta.path, first: 1, last: 1 }, original.seq, meta, text)
+  )
+    return false
+  return matchesLogExcerpt(original.seq, text, first.proof.retained, rendered)
+}
+
+/** Refresh proof from the exact visible result, its verified gaps and a matched, successful M1 receipt. */
 export async function verifyPresentedPages(ctx: Context, agent: Agent, view: View, retained: ReadonlySet<number>): Promise<void> {
   const { session } = agent
   const generation = session.surface.contentGeneration
