@@ -33,6 +33,7 @@ import type { ContaxisObserver } from './observer'
 import { createGrowthTracker } from './growth'
 import { readRecallEvent } from '../recovery/recall'
 import { readToolReplacement } from './tool-replacement'
+import { frameCheckpoint } from './engine-checkpoint'
 import { readCompactionAdoption } from './engine-receipt'
 import { installOverflowRecovery, type OverflowAttempt } from './overflow'
 import type { FirstPageFloor, FirstResultPaging, PageFirstResultsInput } from './paging'
@@ -221,7 +222,8 @@ export async function capacityCuts(
   step: CapacityStep | undefined,
   retained: readonly number[],
   hard: boolean,
-  verification?: VerificationLocks
+  verification?: VerificationLocks,
+  manual = false
 ): Promise<CapacityCut[] | undefined> {
   const { session } = agent
   const { snapshot } = view
@@ -264,7 +266,8 @@ export async function capacityCuts(
     boundary.lastStepBoundary.seq < boundary.openTurnStartSeq &&
     step.admitted.some((message) => message.source.kind === 'user') &&
     toolPairingBalancedAfter(session, seqs[seqs.length - 1])
-  if (incoming) nodes.push({ seq: cursor, boundary: 'user-turn', protected: true })
+  const manualTail = manual && toolPairingBalancedAfter(session, seqs.at(-1)!)
+  if (incoming || manualTail) nodes.push({ seq: cursor, boundary: 'user-turn', protected: true })
   const enumerate = () => {
     // A hard limit may also release an already presented, closed tool group.
     const cuts = enumerateSafeCuts(nodes, startIndex, hard)
@@ -282,7 +285,7 @@ export async function capacityCuts(
         return cut.removed
       },
       get retained() {
-        return incoming ? cut.retained.slice(0, -1) : cut.retained
+        return incoming || manualTail ? cut.retained.slice(0, -1) : cut.retained
       },
     }))
     return hard ? [...ordinary, ...isolatedHistoryCuts(session, nodes.slice(0, visible.length), events, userTurns)] : ordinary
@@ -344,6 +347,27 @@ async function retainedUserEvidence(
     } else if (kind === lateQuestionKind || checkpoint || (includeCheckpoints && !verified)) uncertain.push(seq)
   }
   if (current()) return { sources, uncertain, byNode }
+}
+
+async function compileManualHandoff(
+  session: Session,
+  cut: SafeCut,
+  users: NonNullable<Awaited<ReturnType<typeof retainedUserEvidence>>>,
+  order: ReadonlyMap<number, number>,
+  readSources: (seqs: readonly number[]) => Promise<readonly HandoffSource[] | undefined>,
+  current: () => boolean
+) {
+  const start = order.get(cut.startSeq)
+  const end = order.get(cut.endSeq)
+  if (start === undefined || end === undefined || !current() || !(await preservesRepresentatives(session, cut))) return undefined
+  const before = (seq: number) => (order.get(seq) ?? -1) < start
+  const after = (seq: number) => (order.get(seq) ?? -1) > end
+  if (users.uncertain.some((seq) => before(seq) || after(seq))) return undefined
+  const sources = await readSources(cut.removed)
+  if (!sources || !current()) return undefined
+  const surrounding = (within: (seq: number) => boolean) => [...users.byNode].flatMap(([seq, values]) => (within(seq) ? values : []))
+  if (!canIsolateHandoffSources(surrounding(before), sources, surrounding(after))) return undefined
+  return compileCapacityHandoff(sources)
 }
 
 const isolatedTrialLimit = 12
@@ -530,6 +554,65 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     )
   }
 
+  async function selectManual(agent: Agent, signal: AbortSignal): Promise<readonly SessionSeq[] | undefined> {
+    const { session } = agent
+    const meter = agent.ctx.get('tokenMeter')
+    const engine = currentEngine(agent)
+    if (!meter || !engine || options.protects(agent, [])) return undefined
+    const generation = session.surface.contentGeneration
+    const revision = session.seq
+    const current = () =>
+      !signal.aborted &&
+      agent.session === session &&
+      session.seq === revision &&
+      session.surface.contentGeneration === generation &&
+      currentEngine(agent) === engine &&
+      !options.protects(agent, [])
+    const view = ctx.contaxisHost.read(session)
+    const head = view.snapshot?.visible.findIndex(({ role }) => role !== 'system' && role !== 'developer')
+    if (!view.snapshot || view.snapshot.uncertain || head === undefined || head < 0 || !current()) return undefined
+    const verified = await resolveVerificationLocks(agent, signal)
+    if (!verified?.length || !current()) return undefined
+    // DSH's native manual call keeps at least the last priced message, then
+    // moves its boundary backwards to the beginning of a complete tool group.
+    const surface = session.surface.nodes
+    let boundary = surface.length - 1
+    while (boundary > head && !toolPairingBalancedBefore(session, surface[boundary])) boundary--
+    const nativePrefix = new Set<number>(surface.slice(head, boundary))
+    if (!verified.some((seq) => nativePrefix.has(seq))) return undefined
+
+    const recall = await options.recallPlan?.(agent, signal)
+    if ((options.recallPlan && !recall) || !current()) return undefined
+    const retained = [...options.retainedReadSeqs(agent), ...(recall?.protectedSeqs ?? []), ...verified]
+    const cuts = await capacityCuts(ctx, agent, view, undefined, retained, true, undefined, true)
+    if (!cuts?.length || !current()) return undefined
+
+    const measured = meter.measure(session)
+    const costs = new Map<number, number>(measured.nodes.map(({ seq, tokens }) => [seq, tokens]))
+    const prefixSeq = view.snapshot.visible[head].seq
+    const userSeqs = view.snapshot.visible.filter(({ role }) => role === 'user').map(({ seq }) => seq)
+    const readSources = (seqs: readonly number[]) => extractEvidence(session, seqs, signal)
+    const users = await retainedUserEvidence(session, userSeqs, readSources, current, true)
+    if (!users) return undefined
+    const order = new Map<number, number>(view.snapshot.visible.map(({ seq }, index) => [seq, index]))
+    const ranked = cuts
+      .map((cut) => ({
+        cut,
+        tokens: cut.removed.reduce((sum, seq) => sum + (costs.get(seq) ?? 0), 0),
+      }))
+      .sort((left, right) => Number(right.cut.startSeq === prefixSeq) - Number(left.cut.startSeq === prefixSeq) || right.tokens - left.tokens)
+    for (const { cut, tokens } of ranked) {
+      if (!current()) return undefined
+      if (!isTokenCount(tokens) || tokens === 0 || !canExitCapacityRange(ctx, agent, view, cut.removed, retained)) continue
+      const handoff = await compileManualHandoff(session, cut, users, order, readSources, current)
+      if (!handoff || !current()) continue
+      const content = frameCheckpoint([{ type: 'text', text: handoff.text }])
+      const price = meter.estimateMessage(createUserMessage({ source: { kind: 'user' }, content }))
+      if (isTokenCount(price) && price < tokens && current()) return cut.removed.map(SessionSeq)
+    }
+    return undefined
+  }
+
   function bind(agent: Agent): PolicyEngine | undefined {
     const engine = currentEngine(agent)
     const previous = bindings.get(agent)
@@ -564,6 +647,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     }
 
     const dispose = engine.bindPolicy(agent, {
+      ...(options.verificationReads && { selectManual }),
       async prepareManual(input) {
         const recall = await options.recallPlan?.(agent, input.signal)
         if (options.recallPlan && !recall) throw new ManualCompactionError('changed', 'Contaxis could not verify the protected recall ranges')
@@ -578,16 +662,15 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         if (!canCommit(input)) return undefined
         let handoff = input.trigger === 'manual' ? undefined : pending.get(agent)?.handoff
         if (!handoff) {
-          const removed = new Set(input.shadowedSeqs)
-          if (!(await preservesRepresentatives(input.session, { removed: input.shadowedSeqs, retained: input.surfaceSeqs.filter((seq) => !removed.has(seq)) })))
-            return undefined
+          const order = new Map<number, number>(input.surfaceSeqs.map((seq, index) => [seq, index]))
+          const start = order.get(input.shadowedSeqs[0])!
+          const end = order.get(input.shadowedSeqs.at(-1)!)!
+          const cut = surfaceCut(input.surfaceSeqs, start, end + 1, 'user-turn')
           const readSources = (seqs: readonly number[]) => extractEvidence(input.session, seqs, input.signal)
-          const sources = await readSources(input.shadowedSeqs)
-          if (!sources || !canCommit(input)) return undefined
-          const end = input.surfaceSeqs.indexOf(input.shadowedSeqs.at(-1)!)
-          const tail = await retainedUserEvidence(input.session, input.surfaceSeqs.slice(end + 1), readSources, () => canCommit(input))
-          if (!tail || tail.uncertain.length || !canSeparateHandoffSources(sources, tail.sources)) return undefined
-          handoff = compileCapacityHandoff(sources)
+          const isCurrent = () => canCommit(input)
+          const users = await retainedUserEvidence(input.session, cut.retained, readSources, isCurrent, true)
+          if (!users) return undefined
+          handoff = await compileManualHandoff(input.session, cut, users, order, readSources, isCurrent)
         }
         if (!handoff || !canCommit(input) || !(await ctx.get('sessions')?.flush(input.session)) || !canCommit(input)) return undefined
         if (options.verificationReads) {
@@ -595,6 +678,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
           if (!verified || !canCommit(input, verified)) {
             throw new ManualCompactionError('changed', 'Contaxis could not verify that the cut preserves the reads needed for verification')
           }
+          if (input.trigger === 'manual') manualLocks.set(agent, [...(manualLocks.get(agent) ?? []), ...verified])
         }
         return { summary: [{ type: 'text', text: handoff.text }], rawOutput: handoff.rawOutput }
       },

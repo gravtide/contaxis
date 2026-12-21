@@ -1,5 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { CompactionId } from '@deepseek-ai/dsh-compaction'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -34,6 +36,14 @@ const composition = { engine: ContaxisEngine, preset }
 const signal = () => new AbortController().signal
 const results = async (agent: Agent) => (await agent.session.readEvents()).filter((event) => event.type === 'tool/result')
 const summaries = async (agent: Agent) => (await agent.session.readEvents()).filter((event) => event.type === 'compaction/summary')
+
+function gate() {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
 
 async function record(fixture: ReadFixture, agent: Agent, file: string, rows = 64, prompt = 'Read the ' + file + ' report.') {
   const lines = readFixtureLines.slice(0, rows).map((text) => text.replace('Fixture record', file + ' record'))
@@ -83,6 +93,121 @@ it.each(['capacity', 'overflow'] as const)('preserves an original read replaceme
     const checkpoint = view?.visible.find((node) => node.replaced.includes(unrelated.seq))
     assert.ok(checkpoint)
     expect((await extractEvidence(agent.session, [checkpoint.seq]))?.some(({ seq }) => seq === unrelated.seq)).toBe(true)
+  }, composition)
+})
+
+it.each(['reopen', 'cancel', 'flush', 'open-marker'] as const)('keeps the selected manual prefix transaction safe through %s', async (mode) => {
+  await withCapacityFixture(async (fixture) => {
+    const { ctx, create, model, resume } = fixture
+    const handle = await create('b2-manual-prefix-' + mode, capacityPresets.managed)
+    const { agent } = handle
+    const archive = await record(fixture, agent, 'initial-archive.txt')
+    const chosen = await record(fixture, agent, 'chosen.txt', 20)
+    await send(agent, 'Wait for the next acceptance phase.')
+    obligations.set(agent, async () => [chosen.seq])
+    const requests = model.requests.length
+    const run = () => ctx.commands.execute(agent, '/compact', [], signal())
+    const controller = new AbortController()
+    const stops: (() => void)[] = []
+    let failed = false
+    let sawSummary = false
+    if (mode === 'open-marker') agent.session.append('compaction/start', { compactionId: CompactionId(randomUUID()), turn: null })
+    const before = agent.session.seq
+    if (mode === 'cancel' || mode === 'flush') {
+      stops.push(
+        ctx.on('session/event', (session, event) => {
+          if (session !== agent.session) return
+          if (event.type === 'compaction/start' && mode === 'cancel') agent.cancel({ kind: 'user' })
+          if (event.type === 'compaction/summary') sawSummary = true
+        })
+      )
+    }
+    if (mode === 'flush') {
+      stops.push(
+        ctx.on('session/flush', (session) => {
+          if (session === agent.session && sawSummary && !failed) {
+            failed = true
+            throw new Error('Fixture failed the selected compaction flush')
+          }
+        })
+      )
+    }
+    const execution = await ctx.commands.execute(agent, '/compact', [], controller.signal).finally(() => stops.forEach((stop) => stop()))
+    expect(execution?.result.kind).toBe(mode === 'reopen' ? 'success' : 'error')
+    const events = await agent.session.readEvents(before)
+    const starts = events.filter((event) => event.type === 'compaction/start')
+    const ends = events.filter((event) => event.type === 'compaction/end')
+    expect(model.requests).toHaveLength(requests)
+    expect(agent.session.surface.nodes).toContain(chosen.seq)
+
+    if (mode === 'open-marker') {
+      expect(starts).toHaveLength(0)
+      expect(ends).toHaveLength(0)
+      expect(await summaries(agent)).toEqual([])
+      return
+    }
+    expect(starts).toHaveLength(1)
+    expect(ends).toHaveLength(1)
+    expect(starts[0].data).toMatchObject({ turn: null, sourceCommandId: execution?.commandId })
+    expect(ends[0].data.compactionId).toBe(starts[0].data.compactionId)
+    if (mode === 'cancel') {
+      expect(ends[0].data.error).toBeDefined()
+      expect(await summaries(agent)).toEqual([])
+      expect(agent.session.surface.nodes).toContain(archive.seq)
+      await expect(run()).resolves.toMatchObject({ result: { kind: 'success' } })
+      return
+    }
+
+    const [summary] = await summaries(agent)
+    expect(summary.data.shadowedSeqs).toContain(archive.seq)
+    expect(summary.data.shadowedSeqs).not.toContain(chosen.seq)
+    expect(events.filter((event) => event.type === 'turn/start')).toHaveLength(0)
+    if (mode === 'flush') {
+      expect((await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.text).toContain('still needs a durability check')
+      expect(await ctx.sessions.flush(agent.session)).toBe(true)
+    }
+    const id = agent.id
+    await handle.dispose()
+    const reopened = (await resume(id, capacityPresets.managed)).agent
+    expect(reopened.session.surface.nodes).toContain(chosen.seq)
+    const handoff = await extractEvidence(reopened.session, [summary.seq + 1])
+    expect(handoff?.some(({ seq }) => seq === archive.seq)).toBe(true)
+    expect(handoff?.some(({ seq }) => seq === chosen.seq)).toBe(false)
+    expect(await summaries(reopened)).toHaveLength(1)
+  }, composition)
+})
+
+it('allows status and rejects an overlapping manual command while a selected cut is compiling', async () => {
+  await withCapacityFixture(async (fixture) => {
+    const { ctx, create } = fixture
+    const { agent } = await create('b2-selected-manual-concurrency', capacityPresets.managed)
+    const archive = await record(fixture, agent, 'archived.txt')
+    const chosen = await record(fixture, agent, 'chosen.txt', 20)
+    await send(agent, 'Hold for acceptance.')
+    obligations.set(agent, async () => [chosen.seq])
+    const entered = gate()
+    const release = gate()
+    const stop = ctx.on('session/flush', async (session) => {
+      if (session !== agent.session) return
+      entered.resolve()
+      await release.promise
+    })
+    const run = () => ctx.commands.execute(agent, '/compact', [], signal())
+    const compacting = run()
+    try {
+      await Promise.race([entered.promise, compacting])
+      expect((await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.kind).toBe('success')
+      expect((await run())?.result.kind).toBe('error')
+      expect(await summaries(agent)).toEqual([])
+    } finally {
+      release.resolve()
+      stop()
+    }
+    expect((await compacting)?.result.kind).toBe('success')
+    const adopted = await summaries(agent)
+    expect(adopted).toHaveLength(1)
+    expect(adopted[0].data.shadowedSeqs).toContain(archive.seq)
+    expect(adopted[0].data.shadowedSeqs).not.toContain(chosen.seq)
   }, composition)
 })
 
