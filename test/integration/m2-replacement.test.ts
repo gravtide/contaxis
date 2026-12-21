@@ -9,7 +9,7 @@ import { readToolReplacement, replaceToolResult } from '../../src/dsh/tool-repla
 import { readSessionSourceSpan, sessionKeyFromHeader } from '../../src/session/session-log'
 import { loadContaxis, managedDefinition, read } from '../support/contaxis-fixture'
 import { FixtureCompaction, send } from '../support/dsh-fixture'
-import { readFileThroughAgent, readFixtureLines, withReadFixture, type ReadFixture } from '../support/read-fixture'
+import { controlledReadPreset, readFileThroughAgent, readFixtureLines, registerReadPresets, withReadFixture, type ReadFixture } from '../support/read-fixture'
 
 const preset = 'fixture-replacement'
 type Result = SessionEvent<'tool/result'>
@@ -259,7 +259,7 @@ it('recovers an orphaned shadow price and preserves original source text through
         ...candidate(restored, restoredReplacement, representative),
         originalSeq: original.seq,
         retained: [reference.span],
-        content: [{ type: 'text', text: 'Retained from the historical read: unique 🧭 middle' }],
+        content: [{ type: 'text', text: 'unique 🧭 middle' }],
       })
       assert.ok(revised)
     })
@@ -331,5 +331,122 @@ it('keeps the adopted replacement when a later session flush listener throws', a
     expect(reopened.agent.session.surface.nodes).not.toContain(original.seq)
     expect((await reopened.agent.session.readEvents()).slice(0, adopted.length)).toEqual(adopted)
     await expect(readSessionSourceSpan(reopened.agent.session, reference)).resolves.toBe('unique 🧭 middle')
+  })
+})
+
+it.each(['missing', 'repeated'] as const)('rejects a native JSONL replacement with %s claimed original text', async (kind) => {
+  await withReadFixture(async ({ ctx, workspace, create, model, resume }) => {
+    await registerReadPresets(ctx)
+    await writeFile(join(workspace, 'record.txt'), 'Repeated 🧭 text\r\nRepeated 🧭 text\r\nunique 🧭 middle\r\n')
+    const handle = await create('forged-' + kind, controlledReadPreset)
+    const { agent } = handle
+    const { session } = agent
+    await readFileThroughAgent(model, agent, { file_path: 'record.txt' })
+    const original = (await session.readEvents()).find((event) => event.type === 'tool/result')
+    assert.ok(original?.type === 'tool/result')
+    const reference = originalReference(session, original)
+    const retained =
+      kind === 'missing'
+        ? [reference.span]
+        : ['1: ', '2: '].map((line) => {
+            const text = originalText(original)
+            const excerpt = 'Repeated 🧭 text'
+            const start = Array.from(text.slice(0, text.indexOf(line + excerpt) + line.length)).length
+            return { ...reference.span, start, end: start + Array.from(excerpt).length }
+          })
+    const text = kind === 'missing' ? 'Only a marker references the original excerpt' : 'Repeated 🧭 text'
+    let forged: Result | undefined
+    await duringNextStep(ctx, agent, () => {
+      const shadowPrice = {
+        ...price(ctx, original),
+        contaxisReplacement: { version: 1, session: reference.session, outputSeq: session.seq + 1, originalSeq: original.seq, retained },
+      }
+      const [, replacement] = session.append([
+        ['compaction/prune', shadowPrice],
+        [
+          'tool/result',
+          { ...original.data, message: { ...original.data.message, content: [{ type: 'text', text }] } },
+          {
+            surfaceOp: { op: 'replace', startSeq: original.seq, endSeq: original.seq },
+            sourceEventSeqs: [original.seq],
+          },
+        ],
+      ])
+      assert.ok(replacement?.type === 'tool/result')
+      forged = replacement
+    })
+    assert.ok(forged)
+    expect(model.requests.at(-1)?.messages).toContainEqual(forged.data.message)
+    expect(read(ctx, session).presented.has(forged.seq)).toBe(true)
+
+    async function assertRejected(owner: Agent, event: Result) {
+      await expect(readToolReplacement(owner.session, event)).resolves.toBeUndefined()
+      for (const { seq, block, start, end } of retained) {
+        const command = '/contaxis recall #' + seq + ' ' + block + ' [' + start + ',' + end + ')'
+        const result = await ctx.commands.execute(owner, command, [], new AbortController().signal)
+        expect(result?.result).toMatchObject({ kind: 'error', text: expect.stringContaining('verified pruning history') })
+      }
+      expect(owner.inbox.nextStep).toHaveLength(0)
+    }
+
+    await assertRejected(agent, forged)
+    await ctx.sessions.flush(session)
+    expect((await readStored(ctx, session))[forged.seq]).toEqual(forged)
+    await handle.dispose()
+    const reopened = await resume(session.id, controlledReadPreset)
+    const stored = (await reopened.agent.session.readEvents())[forged.seq]
+    assert.ok(stored?.type === 'tool/result')
+    await assertRejected(reopened.agent, stored)
+    await expect(readSessionSourceSpan(reopened.agent.session, reference)).resolves.toBe('unique 🧭 middle')
+    expect(model.requests).toHaveLength(3)
+  })
+})
+
+it('verifies an ordered native log excerpt with a separate recalled slice after reopening', async () => {
+  await withReadFixture(async ({ ctx, workspace, create, model, resume }) => {
+    await registerReadPresets(ctx)
+    const lines = Array.from({ length: 64 }, (_, index) => {
+      const status = index === 31 ? 'result FAIL' : 'status idle'
+      return 'log ' + String(index + 1).padStart(4, '0') + ' ' + status
+    })
+    await writeFile(join(workspace, 'record.txt'), lines.join('\r\n') + '\r\n')
+    const handle = await create('excerpt-and-recall', controlledReadPreset)
+    const { agent } = handle
+    const { session } = agent
+    await readFileThroughAgent(model, agent, { file_path: 'record.txt' })
+    const original = (await session.readEvents()).find((event) => event.type === 'tool/result')
+    assert.ok(original?.type === 'tool/result')
+    await expect.poll(() => read(ctx, session).presented.get(original.seq)?.complete).toBe(true)
+    await send(agent, 'Continue with the failure and its context')
+
+    const excerpt = (await session.readEvents()).find((event) => event.type === 'tool/result' && event.surfaceOp !== 'append')
+    assert.ok(excerpt?.type === 'tool/result')
+    const proof = await readToolReplacement(session, excerpt)
+    assert.ok(proof)
+    expect(proof.retained).toHaveLength(3)
+    expect(originalText(excerpt)).toContain('32: log 0032 result FAIL')
+    const omittedText = '16: log 0016 status idle'
+    expect(originalText(excerpt)).not.toContain(omittedText)
+    const beforeOffset = originalText(original).indexOf(omittedText)
+    expect(beforeOffset).toBeGreaterThan(0)
+    const start = Array.from(originalText(original).slice(0, beforeOffset)).length
+    const span = { seq: original.seq, block: 0, start, end: start + omittedText.length }
+    const command = '/contaxis recall #' + span.seq + ' 0 [' + span.start + ',' + span.end + ')'
+    const signal = new AbortController().signal
+    const queued = await ctx.commands.execute(agent, command, [], signal)
+    expect(queued?.result).toMatchObject({ kind: 'success', text: expect.stringContaining('Queued recall') })
+    await send(agent, 'Continue with the recalled record')
+    const recalled = (await session.readEvents()).filter((event) => event.type === 'tool/result').at(-1)
+    assert.ok(recalled)
+    expect(recalled.data.message.content).toContainEqual({ type: 'text', text: omittedText })
+    expect(await readToolReplacement(session, recalled)).toMatchObject({ retained: [...proof.retained, span] })
+
+    await ctx.sessions.flush(session)
+    await handle.dispose()
+    const reopened = await resume(session.id, controlledReadPreset)
+    expect(await readToolReplacement(reopened.agent.session, recalled)).toMatchObject({ retained: [...proof.retained, span] })
+    const reported = await ctx.commands.execute(reopened.agent, command, [], signal)
+    expect(reported?.result).toMatchObject({ kind: 'success', text: expect.stringContaining('Presentation is unconfirmed') })
+    expect(model.requests).toHaveLength(4)
   })
 })
