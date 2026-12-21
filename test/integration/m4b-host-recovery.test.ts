@@ -5,6 +5,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import * as toolFs from '@deepseek-ai/dsh-tool-fs'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { expect, it } from 'vitest'
 import Engine from '../../src/dsh/engine'
 import * as preset from '../../src/dsh/preset'
@@ -390,5 +392,110 @@ it('reports lookup failures only after exact admission and clears them on the ne
     await readFileThroughAgent(model, agent, { file_path: file })
     await send(agent, query(65))
     expect(await inspect()).toContain('The requested lines are outside the first complete read.')
+  }, modules)
+})
+
+it.each([16, 32])('preserves the source of row %i under pressure while cutting unrelated history', async (line) => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    const { agent } = await create('host-pressure-' + line, capacityPresets.managed)
+    const archive = 'archive.txt'
+    const unrelated = Array.from({ length: 48 }, (_, index) => ('archive ' + index + ' equipment arrivals and purchase records. ').repeat(2)).join('\n')
+    await writeFile(join(workspace, archive), unrelated + '\n')
+    await readFileThroughAgent(model, agent, { file_path: archive })
+    const [old] = await results(agent)
+    await expect.poll(() => read(ctx, agent.session).presented.get(old.seq)?.complete).toBe(true)
+    await writeFile(join(workspace, file), payload)
+    await readFileThroughAgent(model, agent, { file_path: file })
+    const [, source] = await results(agent)
+    await expect.poll(() => read(ctx, agent.session).presented.get(source.seq)?.complete).toBe(true)
+    await send(agent, 'Continue the review.')
+    const reduced = model.requests.at(-1)
+    assert.ok(reduced)
+    const window = reduced.estimatedInputTokens - Math.ceil(ctx.tokenMeter.estimateMessage(old.data.message) / 5)
+    model.setRoute('fixture', { contextWindow: window, maxInputTokens: window })
+
+    const cursor = agent.session.seq
+    await send(agent, query(line))
+    const checkpoint = (await agent.session.readEvents(cursor)).find((event) => event.type === 'compaction/summary')
+    expect(checkpoint?.data.shadowedSeqs).toContain(old.seq)
+    const request = model.requests.at(-1)
+    expect(request?.outcome).toBe('answer')
+    expect(request?.estimatedInputTokens).toBeLessThanOrEqual(window)
+    const toolResult = request?.messages.find(({ id }) => id === source.data.message.id)
+    assert.ok(toolResult)
+    expect(body(toolResult).split(row(line))).toHaveLength(2)
+  }, modules)
+})
+
+it('budgets the captured declaration even when its registered tool unloads during pre-step', async () => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    await writeFile(join(workspace, file), payload)
+    const { agent } = await create('host-captured-tool-budget', capacityPresets.managed)
+    await readFileThroughAgent(model, agent, { file_path: file })
+    const [original] = await results(agent)
+    await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
+    await send(agent, 'Continue the review.')
+    const reduced = model.requests.at(-1)
+    assert.ok(reduced)
+    const tool = defineTool({
+      name: 'fixture_captured_large_tool',
+      description: 'This tool checks unrelated operational conditions at the receiving site. '.repeat(45),
+      parameters: {},
+      output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+      execute: async () => 'unused',
+    })
+    const unload = ctx.tools.register(tool)
+    const off = ctx.on('agent/pre-step', async ({ agent: subject }, next) => {
+      const step = await next()
+      if (subject === agent) unload()
+      return step
+    })
+    const config = { provider: 'fixture', model: 'fixture' }
+    const extra = estimateToolsTokens({ config, tools: [...(reduced.tools ?? []), tool] }) - estimateToolsTokens({ config, tools: reduced.tools })
+    const prompt = '首次读取 record.txt 的第 4 至 27 行原文是什么？'
+    const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] })
+    const window = reduced.estimatedInputTokens + extra + estimateMessage(message) + 80
+    model.setRoute('fixture', { contextWindow: window, maxInputTokens: window })
+    const requests = model.requests.length
+    const before = await results(agent)
+    try {
+      await send(agent, prompt)
+    } finally {
+      off()
+    }
+
+    expect(model.requests).toHaveLength(requests + 1)
+    const request = model.requests.at(-1)
+    expect(request?.toolNames).toContain(tool.name)
+    expect(request?.outcome).toBe('answer')
+    expect(request?.estimatedInputTokens).toBeLessThanOrEqual(window)
+    const actual = request?.messages.find(({ id }) => id === original.data.message.id)
+    assert.ok(actual)
+    expect(body(actual)).not.toContain(row(16))
+    expect(await results(agent)).toEqual(before)
+  }, modules)
+})
+
+it.skipIf(process.platform !== 'win32')('uses the first version for Windows read-path case aliases', async () => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    await writeFile(join(workspace, file), payload)
+    const { agent } = await create('host-read-case-alias', capacityPresets.managed)
+    await readFileThroughAgent(model, agent, { file_path: file })
+    const [first] = await results(agent)
+    await expect.poll(() => read(ctx, agent.session).presented.get(first.seq)?.complete).toBe(true)
+    await send(agent, 'Continue the review.')
+    expect(body((await results(agent)).at(-1)!.data.message)).not.toContain(row(16))
+
+    await writeFile(join(workspace, file), payload.replaceAll('log 00', 'log 90'))
+    const alias = file.toUpperCase()
+    await readFileThroughAgent(model, agent, { file_path: alias })
+    const lastRead = (await results(agent)).at(-1)
+    expect(lastRead?.data.meta).toMatchObject({ path: (first.data.meta as { path: string }).path })
+    await send(agent, query(16, alias))
+    const received = model.requests.at(-1)
+    const original = received?.messages.find(({ id }) => id === first.data.message.id)
+    assert.ok(original)
+    expect(body(original)).toContain(row(16))
+    expect(body(original)).not.toContain(row(16).replace('0016', '9016'))
   }, modules)
 })

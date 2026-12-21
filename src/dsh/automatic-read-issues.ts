@@ -45,6 +45,7 @@ export function createAutomaticReadIssues() {
         release(session)
         break
       case 'step/start': {
+        published.delete(session)
         const candidate = pending.get(session)
         if (candidate?.request.turn === event.data.turn && candidate.request.step === event.data.step) candidate.entered = true
         else pending.delete(session)

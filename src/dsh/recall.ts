@@ -1,7 +1,7 @@
 import type { Context, Events } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
-import { createUserMessage, type LlmCallConfig, type Message, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type LlmCallConfig, type Message, type ToolSchema, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { isDeepStrictEqual } from 'node:util'
 import { historyTransfer } from '../recovery/evidence'
@@ -81,6 +81,8 @@ export interface AutomaticRecallStep {
   readonly step: number
   readonly input: readonly UserMessage[]
   readonly spans: readonly SourceSpan[]
+  /** Declarations captured by DSH before pre-step middleware can change the registry. */
+  readonly tools?: readonly ToolSchema[]
   readonly valid: () => boolean
 }
 
@@ -203,7 +205,17 @@ export function createRecallHandler(
     ).map((span) => ({ session: key, span }))
     if (!references.length) return
     const batch = {
-      position: { ...position, input: [...position.input] },
+      position: {
+        ...position,
+        input: [...position.input],
+        // ToolStep may supply full definitions. Price only their request schema.
+        tools: position.tools?.map(({ name, description, parameters, deferLoading }) => ({
+          name,
+          description,
+          parameters,
+          ...(deferLoading === true ? { deferLoading } : {}),
+        })),
+      },
       session,
       selection: { ...selection },
       read,
@@ -518,6 +530,7 @@ export function createRecallHandler(
       sameSelection(config, agent.model.current()) &&
       generation === session.surface.contentGeneration
     const autoCurrent = () => current() && currentAutomatic(agent, staged)
+    const tools = staged?.position.tools
     let route = await resolveRecallBudget(agent, signal, config)
     if (!current()) return
     const manualWrites = new Map<number, RecallWrite>()
@@ -535,7 +548,7 @@ export function createRecallHandler(
         const write = ranges?.length ? await extendRecall(agent, prepared, ranges, prior) : undefined
         if (!write || !current()) continue
         const changes = withRecallWrite(manualWrites, write)
-        const assessment = assessRecallBudget(agent, route, [...changes.values()], manual?.position?.input)
+        const assessment = assessRecallBudget(agent, route, [...changes.values()], manual?.position?.input, tools)
         if (assessment.kind === 'fits') manualWrites.set(prepared.current.seq, write)
         else budgetIssues.set(agent, missing(reference, assessment.reason).text)
       }
@@ -544,7 +557,7 @@ export function createRecallHandler(
     const writes = new Map(manualWrites)
     const issues: AutomaticIssue[] = []
     const optionalAdditions: ScopedSourceSpan[] = []
-    const base = staged && autoCurrent() && route ? await measureAutomaticRecallBudget(agent, signal, route, staged.position.input) : undefined
+    const base = staged && autoCurrent() && route ? await measureAutomaticRecallBudget(agent, signal, route, staged.position.input, tools) : undefined
     const prices = blockedPrices.get(session) ?? new Map<string, number>()
     for (const reference of staged?.references ?? []) {
       if (!autoCurrent()) break
@@ -599,7 +612,7 @@ export function createRecallHandler(
     if (staged && autoCurrent() && optionalAdditions.length) {
       // The provider's window or active tool declarations can change during source reads.
       route = await resolveRecallBudget(agent, signal, config)
-      const latest = route && (await measureAutomaticRecallBudget(agent, signal, route, staged.position.input))
+      const latest = route && (await measureAutomaticRecallBudget(agent, signal, route, staged.position.input, tools))
       const tokens = recallTokenDelta(agent, [...writes.values()])
       if (!current()) return
       const assessment = assessAutomaticRecallBudget(latest?.measurement.logRevision === session.seq ? latest : undefined, tokens)
@@ -616,7 +629,7 @@ export function createRecallHandler(
           issues.push({ span: reference.span, text: missing(reference, 'The tool position changed before the combined replacement.').text })
         }
       }
-      const assessment = assessRecallBudget(agent, route, [...manualWrites.values()], manual?.position?.input)
+      const assessment = assessRecallBudget(agent, route, [...manualWrites.values()], manual?.position?.input, tools)
       if (manual && current() && manualWrites.size > 0) {
         if (assessment.kind === 'fits') commit(manualWrites)
         else budgetIssues.set(agent, missing(manual.references[0], assessment.reason).text)

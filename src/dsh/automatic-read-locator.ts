@@ -7,6 +7,7 @@ import type { SourceSpan } from '../session/sources'
 import type { ReadAttempt } from './read-retention'
 
 interface IndexedRead extends ReadOrigin {
+  readonly actualPath: string
   readonly order: number
   readonly callId: string
   readonly declaration?: ToolSchema
@@ -31,17 +32,17 @@ function pathFrom(meta: unknown): string | undefined {
   if (meta && typeof meta === 'object' && 'path' in meta && typeof meta.path === 'string' && meta.path.trim() && !/[\r\n\0]/u.test(meta.path)) return meta.path
 }
 
-function uncertainPath(path: string) {
+function lookupPath(path: string) {
   const slashed = path.replaceAll('\\', '/')
   return process.platform === 'win32' ? slashed.toLowerCase() : slashed
 }
 
 function mayBeFirst(target: ReadTarget, argument: string, known?: ReadOrigin): boolean {
-  const wanted = uncertainPath(target.path)
-  const unknown = uncertainPath(argument)
-  const resolved = known ? uncertainPath(known.path) : wanted
+  const wanted = lookupPath(target.path)
+  const unknown = lookupPath(argument)
+  const resolved = known ? lookupPath(known.path) : wanted
   const matches = (left: string, right: string) => resolveReadTarget({ ...target, path: left }, [{ path: right, argument: right, seq: 0 }]).kind === 'found'
-  if (matches(wanted, unknown) || matches(unknown, resolved) || (known && unknown === uncertainPath(known.argument))) return true
+  if (matches(wanted, unknown) || matches(unknown, resolved) || (known && unknown === lookupPath(known.argument))) return true
   // A parent-relative call without a resolved path may still name this file.
   return /(?:^|\/)\.\.(?:\/|$)/u.test(unknown) && unknown.split('/').at(-1) === resolved.split('/').at(-1)
 }
@@ -69,6 +70,8 @@ export function createAutomaticReadIndex(session: Session, liveFrom: number) {
   const origins: IndexedRead[] = []
   const unresolved = new Map<string, { order: number; reason: ReadStop }>()
   const indexed = new Set<string>()
+  const canonicalPaths = new Map<string, string>()
+  const caseAmbiguities = new Set<string>()
   let order = 0
 
   function attempted(reads: readonly ReadAttempt[]) {
@@ -83,10 +86,16 @@ export function createAutomaticReadIndex(session: Session, liveFrom: number) {
         }
         continue
       }
-      const key = JSON.stringify([path, argument])
+      const resolved = lookupPath(path)
+      const requested = lookupPath(argument)
+      const canonical = path.replaceAll('\\', '/')
+      const previous = canonicalPaths.get(resolved)
+      if (previous === undefined) canonicalPaths.set(resolved, canonical)
+      else if (previous !== canonical) caseAmbiguities.add(resolved)
+      const key = JSON.stringify([resolved, requested])
       if (indexed.has(key)) continue
       indexed.add(key)
-      origins.push({ argument, path, seq: result.seq, order: ordinal, callId: call.id, declaration })
+      origins.push({ argument: requested, path: resolved, actualPath: path, seq: result.seq, order: ordinal, callId: call.id, declaration })
     }
   }
 
@@ -101,7 +110,7 @@ export function createAutomaticReadIndex(session: Session, liveFrom: number) {
     const events = new Map<number, Awaited<ReturnType<typeof readRecallEvent>>>()
 
     async function check(target: ReadTarget): Promise<SourceSpan | ReadStop> {
-      const match = resolveReadTarget(target, origins)
+      const match = resolveReadTarget({ ...target, path: lookupPath(target.path) }, origins)
       if (match.kind === 'ambiguous') return 'ambiguous'
       // The resolver returns the original object from this index.
       const origin = match.kind === 'found' ? (match.origin as IndexedRead) : undefined
@@ -110,6 +119,7 @@ export function createAutomaticReadIndex(session: Session, liveFrom: number) {
         if (mayBeFirst(target, argument, origin)) return prior.reason
       }
       if (!origin) return 'no-source'
+      if (caseAmbiguities.has(origin.path)) return 'ambiguous'
       if (!isDeepStrictEqual(origin.declaration, declared)) return 'unverified'
       if (!events.has(origin.seq)) events.set(origin.seq, await readRecallEvent(session, origin.seq))
       const event = events.get(origin.seq)
@@ -123,13 +133,13 @@ export function createAutomaticReadIndex(session: Session, liveFrom: number) {
         message.toolCallId !== origin.callId ||
         message.content.length !== 1 ||
         block?.type !== 'text' ||
-        pathFrom(meta) !== origin.path
+        pathFrom(meta) !== origin.actualPath
       )
         return 'unverified'
       const span = readTargetSpan(target, event.seq, meta, block.text)
       const observed = origin.seq < liveFrom || isObserved(origin.seq)
       if (!span) {
-        const reason = unavailableRange(target, event.seq, origin.path, meta, block.text)
+        const reason = unavailableRange(target, event.seq, origin.actualPath, meta, block.text)
         return reason === 'outside-read' && !observed ? 'unverified' : reason
       }
       if (!observed) return 'unverified'
