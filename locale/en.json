@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Contaxis",
+    "description": "Development build for verifying that the DSH plugin loads and unloads. Context management is pending."
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "allowImportingTsExtensions": true
+  },
+  "include": ["test/**/*.ts", "scripts/**/*.ts", "tsdown.config.ts", "vitest.config.ts", "eslint.config.ts"]
+}

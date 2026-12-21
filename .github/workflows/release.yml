@@ -1,0 +1,49 @@
+name: Release Package
+
+on:
+  push:
+    tags: ['dsh-contaxis@*.*.*']
+
+permissions:
+  id-token: write
+  contents: write
+
+jobs:
+  release-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+
+      - name: Enable pnpm via Corepack
+        run: corepack enable pnpm
+
+      - name: Install dependencies
+        run: pnpm ci
+
+      - name: Check package name, version and release channel
+        id: package
+        run: node scripts/validate-release.ts "$GITHUB_REF_NAME"
+
+      - name: Verify and pack release artifact
+        run: pnpm run check
+
+      - name: Publish the tested tarball
+        env:
+          DIST_TAG: ${{ steps.package.outputs.channel }}
+        run: npm publish .cache/dsh-contaxis.tgz --access public --tag "$DIST_TAG" --provenance
+
+      - name: Create release for tag
+        uses: softprops/action-gh-release@v3
+        with:
+          name: ${{ github.ref_name }}
+          prerelease: ${{ steps.package.outputs.channel != 'latest' }}
+          body: |
+            Please refer to [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md) for details.
