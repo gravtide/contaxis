@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import ContaxisEngine from '../../src/dsh/engine'
 import * as preset from '../../src/dsh/preset'
+import { formatRecallSpan } from '../../src/recovery/recall'
 import { historyToolName } from '../../src/recovery/evidence'
 import { capacityPresets, withCapacityFixture } from '../support/capacity-fixture'
 import { read } from '../support/contaxis-fixture'
@@ -39,7 +40,8 @@ it('points a human recall at the verified tool channel and recovers the exact sa
     const sessionId = agent.session.id
     await handle.dispose()
     await writeFile(join(workspace, path), 'Updated disk contents')
-    const { agent: reopened } = await resume(sessionId, capacityPresets.managed)
+    const resumed = await resume(sessionId, capacityPresets.managed)
+    const { agent: reopened } = resumed
     const calls = model.requests.length
 
     const inspect = await ctx.commands.execute(reopened, '/contaxis inspect', [], ordinary())
@@ -54,8 +56,34 @@ it('points a human recall at the verified tool channel and recovers the exact sa
     expect(model.requests).toHaveLength(calls)
     expect(reopened.inbox.nextStep).toHaveLength(0)
 
-    model.enqueue(reopened, { outcome: 'tool', tool: { name: historyToolName, arguments: span } })
-    await send(reopened, 'Retrieve the old calibration note')
+    const callId = 'cancel-history-before-continuation'
+    const stop = ctx.on('session/event', (session, row) => {
+      if (session === reopened.session && row.type === 'tool/result' && row.data.message.toolCallId === callId) {
+        queueMicrotask(() => reopened.cancel({ kind: 'user' }))
+      }
+    })
+    model.enqueue(reopened, { outcome: 'tool', tool: { name: historyToolName, callId, arguments: span } })
+    await send(reopened, 'Retrieve the old calibration note').finally(stop)
+    expect(model.requests).toHaveLength(calls + 1)
+    const transfer = (await reopened.session.readEvents()).find((row) => row.type === 'tool/result' && row.data.message.toolCallId === callId)
+    assert.ok(transfer?.type === 'tool/result')
+    expect(transfer.data.message.content).toContainEqual({ type: 'text', text: exact })
+    expect(read(ctx, reopened.session).presented.has(transfer.seq)).toBe(false)
+    const unconfirmed = (await ctx.commands.execute(reopened, recall, [], ordinary()))?.result
+    expect(unconfirmed).toMatchObject({ kind: 'success', text: expect.stringContaining('Already visible') })
+    expect(unconfirmed?.text).toContain(`Presentation unconfirmed for visible ranges ${formatRecallSpan(span)}.`)
+    expect(unconfirmed?.text).not.toContain('Presentation confirmed')
+    expect(unconfirmed?.text).not.toContain(historyToolName + '(')
+    const wider = `/contaxis recall #${span.seq} 0 [${span.start},${span.end + 1})`
+    const missing = { ...span, start: span.end, end: span.end + 1 }
+    const partial = (await ctx.commands.execute(reopened, wider, [], ordinary()))?.result
+    expect(partial?.text).toContain(`Presentation unconfirmed for visible ranges ${formatRecallSpan(span)}.`)
+    expect(partial?.text).toContain(`Missing from the current tool evidence: ${formatRecallSpan(missing)}.`)
+    expect(partial?.text).toContain(`${historyToolName}(${JSON.stringify(missing)})`)
+    expect(model.requests).toHaveLength(calls + 1)
+    expect(reopened.inbox.nextStep).toHaveLength(0)
+
+    await send(reopened, 'Continue the calibration review')
     expect(model.requests).toHaveLength(calls + 2)
     const continuation = model.requests.at(-1)
     expect(continuation?.messages).toContainEqual(
@@ -66,9 +94,16 @@ it('points a human recall at the verified tool channel and recovers the exact sa
     )
     const events = await reopened.session.readEvents()
     expect(events.filter((row) => row.type === 'compaction/start')).toHaveLength(1)
-    expect((await ctx.commands.execute(reopened, recall, [], ordinary()))?.result).toMatchObject({
-      kind: 'success',
-      text: expect.stringContaining('Already visible'),
-    })
+    const confirmed = (await ctx.commands.execute(reopened, recall, [], ordinary()))?.result
+    expect(confirmed).toMatchObject({ kind: 'success', text: expect.stringContaining(`Presentation confirmed for ${formatRecallSpan(span)}.`) })
+    expect(confirmed?.text).toContain('Already visible')
+    expect(confirmed?.text).not.toContain('Presentation unconfirmed')
+    expect(events.filter((row) => row.type === 'tool/result' && row.data.message.toolCallId === callId)).toEqual([transfer])
+
+    await resumed.dispose()
+    const { agent: restored } = await resume(sessionId, capacityPresets.managed)
+    expect((await ctx.commands.execute(restored, recall, [], ordinary()))?.result).toEqual(unconfirmed)
+    expect(restored.inbox.nextStep).toHaveLength(0)
+    expect(model.requests).toHaveLength(calls + 2)
   }, modules)
 })
