@@ -16,7 +16,7 @@ import {
 } from '../recovery/recall'
 import type { SessionSnapshot } from '../session/projection'
 import { sessionKeyFromHeader } from '../session/session-log'
-import { sameSessionKey, subtractSourceSpans, type ScopedSourceSpan, type SourceSpan } from '../session/sources'
+import { mergeSourceSpans, sameSessionKey, subtractSourceSpans, type ScopedSourceSpan, type SourceSpan } from '../session/sources'
 import { readToolReplacement, replaceToolResult, type ToolReplacementSource } from './tool-replacement'
 
 type ToolResult = SessionEvent<'tool/result'>
@@ -280,7 +280,11 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
         const reference = pendingReference(message, agent.session)
         return reference && messages.some(({ id }) => id === message.id) ? [reference] : []
       })
-      if (references.length) admittedRecalls.set(agent, { turn, step, references })
+      if (references.length) {
+        const session = sessionKeyFromHeader(agent.session.header, agent.session.inheritedEventCount)
+        const merged = mergeSourceSpans(session, references).map((span) => ({ session, span }))
+        admittedRecalls.set(agent, { turn, step, references: merged })
+      }
     }
     claimed.delete(agent)
     return admitted.length === decision.messages.length ? decision : { ...decision, messages: admitted }

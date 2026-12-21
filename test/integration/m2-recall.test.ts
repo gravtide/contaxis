@@ -15,7 +15,7 @@ const signal = () => new AbortController().signal
 const history = 'abc\r\n𠮷/contaxis recall rest of original output '.repeat(10)
 const slice = (start: number, end: number) => Array.from(history).slice(start, end).join('')
 
-async function setup(ctx: Context, canManage = (_agent: Agent) => true) {
+async function setup(ctx: Context, canManage = (_agent: Agent) => true, toolText = history) {
   await loadContaxis(ctx)
   const handlers = new WeakMap<Agent, ReturnType<typeof createRecallHandler>>()
   ctx.loader.builtins['fixture-recall'] = {
@@ -42,7 +42,7 @@ async function setup(ctx: Context, canManage = (_agent: Agent) => true) {
       { id: 'compaction', name: 'cordis:fixture-compaction', isolate: { compaction: true } },
     ],
   })
-  registerReadTool(ctx, history)
+  registerReadTool(ctx, toolText)
   return {
     protects: (agent: Agent) => handlers.get(agent)?.protects(agent),
     async recall(agent: Agent, seq: number, start: number, end: number) {
@@ -248,6 +248,61 @@ it('supersedes an orphaned shadow price when the original result still occupies 
     await expect(recall(agent, original.seq, 3, 8)).resolves.toMatchObject({ text: expect.stringContaining('Presentation is unconfirmed') })
     await send(agent, 'Deliver on a regular request')
     await expect(recall(agent, original.seq, 3, 8)).resolves.toMatchObject({ text: expect.stringContaining('Presentation was confirmed') })
+  })
+})
+
+it('commits overlapping queued ranges as one contiguous excerpt without duplicating delivered text', async () => {
+  await withDshFixture(async ({ ctx, create, model }) => {
+    const line = 'A𠮷BC😺D-中!'
+    const { recall } = await setup(ctx, undefined, 'x'.repeat(4649) + '\r\n' + line + '\r\n')
+    const { agent } = await create('recall-queued-overlap')
+    const { session } = agent
+    model.enqueue(agent, { outcome: 'tool' })
+    await send(agent, 'Read the original line')
+    const original = await originalResult(agent)
+    const placeholder = text('Historical duplicate')
+    const stop = ctx.on('agent/pre-step', ({ agent: subject }, next) => {
+      if (subject === agent) {
+        replaceToolResult(session, ctx.tokenMeter, {
+          current: original,
+          content: [placeholder],
+          expectedGeneration: session.surface.contentGeneration,
+          originalSeq: original.seq,
+          retained: [],
+        })
+      }
+      return next()
+    })
+    await send(agent, 'Keep a reference to the original line')
+    stop()
+
+    await expect(recall(agent, original.seq, 4654, 4656)).resolves.toMatchObject({ text: expect.stringContaining('Queued recall') })
+    await expect(recall(agent, original.seq, 4651, 4660)).resolves.toMatchObject({ text: expect.stringContaining('Queued recall') })
+    await expect(recall(agent, original.seq, 4652, 4660)).resolves.toMatchObject({ text: expect.stringContaining('Pending recall') })
+    expect(agent.inbox.nextStep).toHaveLength(3)
+    const boundary = session.seq
+    const calls = model.requests.length
+    await send(agent, 'Use the complete line')
+
+    const edits = (await session.readEvents(boundary)).filter((event) => event.type === 'compaction/prune' || event.type === 'tool/result')
+    expect(edits.map(({ type }) => type)).toEqual(['compaction/prune', 'tool/result'])
+    const replacement = edits[1]
+    assert.ok(replacement?.type === 'tool/result')
+    const source = await readToolReplacement(session, replacement)
+    expect(source?.retained).toEqual([{ seq: original.seq, block: 0, start: 4651, end: 4660 }])
+    const received = model.requests.at(-1)?.messages.find(({ id }) => id === original.data.message.id)
+    expect(received).toMatchObject({
+      role: 'tool',
+      content: [placeholder, text(expect.stringContaining(`#${original.seq} block 0 [4651,4660)`)), text(line)],
+    })
+    expect(model.requests).toHaveLength(calls + 1)
+
+    await expect(recall(agent, original.seq, 4652, 4660)).resolves.toMatchObject({ text: expect.stringContaining('Presentation was confirmed') })
+    expect(agent.inbox.nextStep).toHaveLength(0)
+    await send(agent, 'Continue with the delivered line')
+    const latest = model.requests.at(-1)?.messages.find(({ id }) => id === original.data.message.id)
+    expect(latest?.content).toEqual(received?.content)
+    expect((await session.readEvents(boundary)).filter((event) => event.type === 'compaction/prune' || event.type === 'tool/result')).toEqual(edits)
   })
 })
 
