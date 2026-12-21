@@ -22,6 +22,9 @@ describe('first-read recovery contract', () => {
     'What’s line 16 from the first read of record.txt?',
     '首次读取record.txt的第16行是什么？',
     '请逐字核对第一次读到 record.txt 时的第 16 行。',
+    '请问' + designRequest,
+    '请问，' + designRequest,
+    '请问, ' + designRequest,
   ])('recognizes a direct request %s', (request) => {
     expect(explicitReadTargets(request)).toEqual([target])
   })
@@ -48,6 +51,10 @@ describe('first-read recovery contract', () => {
     englishRequest + ' Only test the new version.',
     'If you needed the original text, ' + englishRequest,
     '假如需要旧结果，' + designRequest,
+    '请问，如果需要旧结果，' + designRequest,
+    '请问，“' + designRequest + '”这句话的标点对吗？',
+    '同事问：“请问，' + designRequest + '”只改标点。',
+    '请问，首次读取 record.txt 的第 16 行。',
     '同事问：“' + designRequest + '”只改标点。',
     '“' + designRequest + '”',
     'Use proper punctuation in: "' + englishRequest + '"',
