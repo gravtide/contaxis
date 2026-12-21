@@ -179,6 +179,18 @@ async function visibleTransfers(agent: Agent, view: View, candidate: HistoryCand
   return { visible, presented }
 }
 
+const historyToolAvailability = new WeakMap<ToolDefinition, (agent: Agent) => boolean>()
+
+/** Resolve a live Contaxis-owned definition using the same authorization as tool execution. */
+export function availableHistoryTool(agent: Agent): ToolDefinition | undefined {
+  try {
+    const tool = agent.ctx.get('tools')?.get(historyToolName, agent)
+    if (tool && historyToolAvailability.get(tool)?.(agent)) return tool
+  } catch {
+    // A missing or ambiguous tool scope cannot authorize historical retrieval.
+  }
+}
+
 /** Install in the managed preset scope. Its read-only helpers never return a tool body. */
 export function registerHistoryTool(ctx: Context, canManage: (agent: Agent) => boolean) {
   const registry = ctx.get('tools')
@@ -329,6 +341,10 @@ export function registerHistoryTool(ctx: Context, canManage: (agent: Agent) => b
     },
   }
   registry.register(tool)
+  historyToolAvailability.set(tool, available)
+  ctx.effect(() => () => {
+    historyToolAvailability.delete(tool)
+  })
 
   async function locations(agent: Agent, signal: AbortSignal, span?: SourceSpan): Promise<HistoryLocation[]> {
     try {

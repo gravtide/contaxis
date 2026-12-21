@@ -4,9 +4,9 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { isDeepStrictEqual } from 'node:util'
 import { renderResultPage } from '../context/paging'
-import { historyToolName } from '../recovery/evidence'
 import { readOriginalCall, readRecallEvent } from '../recovery/recall'
 import type { VisibleNode } from '../session/projection'
+import { availableHistoryTool } from './history-tool'
 import { loadReadIdentity } from './read-identity'
 import type { ContaxisObserver } from './observer'
 import { readToolReplacement } from './tool-replacement'
@@ -31,7 +31,7 @@ export function hasPresentedPage(agent: Agent, view: View, seq: number): boolean
   if (!page || proof?.generation !== agent.session.surface.contentGeneration || !isDeepStrictEqual(page.receipt, view.presented.get(seq))) return false
   const tools = agent.ctx.get('tools')
   try {
-    return tools?.get(historyToolName, agent) === page.historyTool && tools.get(page.sourceTool.name, agent) === page.sourceTool
+    return availableHistoryTool(agent) === page.historyTool && tools?.get(page.sourceTool.name, agent) === page.sourceTool
   } catch {
     return false
   }
@@ -90,7 +90,7 @@ export async function verifyPresentedPages(ctx: Context, agent: Agent, view: Vie
   const { snapshot } = view
   if (!snapshot || snapshot.uncertain) return
   try {
-    const historyTool = agent.ctx.get('tools')?.get(historyToolName, agent)
+    const historyTool = availableHistoryTool(agent)
     if (!historyTool || !snapshot.visible.some((node) => node.role === 'tool' && node.replaced.length === 1 && view.presented.has(node.seq))) return
     let identity = readIdentities.get(ctx)
     if (!identity) readIdentities.set(ctx, (identity = loadReadIdentity()))

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { expect, it } from 'vitest'
 import ContaxisEngine from '../../src/dsh/engine'
 import * as preset from '../../src/dsh/preset'
@@ -112,3 +113,32 @@ it.each(['failed-continuation', 'cold-reopen', 'explicit-retention'] as const)(
     }, modules)
   }
 )
+
+it('keeps delivered pages when a third-party tool owns the history name', async () => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    const conflicting = defineTool({
+      name: historyToolName,
+      description: 'Unrelated tool with the historical recall name.',
+      parameters: {},
+      output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
+      async execute() {
+        return 'This tool has no access to Contaxis history.'
+      },
+    })
+    ctx.tools.register(conflicting)
+    model.setRoute('fixture', { contextWindow: window, maxInputTokens: window })
+    for (const path of paths) await writeFile(join(workspace, path), rows.join('\n') + '\n')
+    const { agent } = await create('page-conflicting-history-tool', capacityPresets.managed)
+    expect(agent.ctx.tools.get(historyToolName, agent)).toBe(conflicting)
+    model.enqueue(agent, { outcome: 'tool', tools: paths.map((file_path) => ({ name: 'read', arguments: { file_path } })) })
+    await send(agent, 'Read both reports')
+    expect(model.requests[1]?.outcome).toBe('answer')
+    const pages = (await agent.session.readEvents()).filter((event) => event.type === 'tool/result' && event.surfaceOp !== 'append')
+    expect(pages).toHaveLength(2)
+    for (const { seq } of pages) expect(read(ctx, agent.session).presented.get(seq)).toMatchObject({ complete: false })
+
+    await send(agent, 'Continue with the report now.')
+    expect((await agent.session.readEvents()).some(({ type }) => type === 'compaction/summary')).toBe(false)
+    for (const { seq } of pages) expect(agent.session.surface.nodes).toContain(seq)
+  }, modules)
+})
