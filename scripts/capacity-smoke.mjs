@@ -140,6 +140,30 @@ async function worker(phase, root, fixtureUrl) {
         assert.ok(JSON.stringify(model.requests[0].messages).includes(latestRequirement))
         const reopenedAdoptions = (await session.readEvents()).filter(({ type }) => type === 'compaction/summary')
         assert.ok(reopenedAdoptions.length >= seed.compactions)
+
+        const toolName = 'contaxis_recall'
+        assert.ok(model.requests[0].toolNames.includes(toolName), 'The packed preset must advertise the historical read tool')
+        const args = { seq: seed.originalSeq, block: 0, ...seed.span }
+        for (const [callId, prompt] of [
+          ['cold-recall', 'Recover the original observation for the active handoff.'],
+          ['repeat-cold-recall', 'Request the same historical range again.'],
+        ]) {
+          model.enqueue(agent, { outcome: 'tool', tool: { name: toolName, callId, arguments: args } })
+          await send(agent, prompt)
+          const result = model.requests.at(-1).messages.find((message) => message.role === 'tool' && message.toolCallId === callId)
+          assert.ok(result, 'The adapter must receive the actual tool result for ' + callId)
+          assert.equal(result.isError, false)
+          const textBlocks = result.content.filter(({ type }) => type === 'text').map(({ text }) => text)
+          if (callId === 'cold-recall') {
+            assert.ok(textBlocks.includes(sourceLine), 'The historical slice must match the original Unicode text')
+            assert.ok(!textBlocks.join('\n').includes(diskUpdate))
+          } else {
+            assert.ok(textBlocks.some((text) => text.includes('Already visible')))
+            assert.ok(!textBlocks.join('\n').includes(sourceLine), 'Repeated recovery must not duplicate the historical text')
+          }
+        }
+        assert.equal(model.requests.length, 5)
+        assert.ok(model.requests.every(({ model: route, purpose, outcome }) => route === restoredModel && purpose === undefined && outcome !== 'overflow'))
         return
       }
 
