@@ -1,3 +1,4 @@
+import { captureRecallSystem } from './automatic-recall-system'
 import { assembleCapacityCut, canSeparateHandoffSources, compileCapacityHandoff } from '../context/assembly'
 import { assessPressure, type PressureDecision } from '../compaction/pressure'
 import type { CompiledHandoff, HandoffSource } from '../compaction/handoff'
@@ -542,6 +543,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         // The host restores a registered complete section after middleware. Use one known
         // literal active section, without charging superseded journal system text.
         const sections = fixed ? [fixed] : result.sections
+        captureRecallSystem(agent, signal, sections, result.variables)
         let systemText = ''
         for (const section of sections) {
           if (section.retire || (section.interpolate !== false && section.text.includes('{{'))) continue
