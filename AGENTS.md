@@ -16,7 +16,8 @@
 ## CI 与发布
 
 - `.github/workflows/test.yml` 为 `main` 的推送和 PR 配置 Linux、Windows、macOS 验证，也支持手动触发。配置、本地验证和远端运行分别报告，远端结论以实际运行记录为准。
-- `pnpm release` 更新版本和 changelog，提交和标签由发布操作者按授权处理。发布标签格式为 `dsh-contaxis@<version>`，版本须与包清单一致。正式版使用 `latest`，预发布频道使用 `alpha`、`beta`、`rc` 或 `next`。发布工作流校验标签、运行全量检查，将通过验证的 tarball 发布到 npm，再创建 GitHub Release。
+- 正式版用 `pnpm run release`，预发布用 `pnpm run release --prerelease rc`，也可将 `rc` 换为 `alpha`、`beta` 或 `next`。命令更新版本和 changelog。创建标签前运行 `node scripts/validate-release.ts "dsh-contaxis@<version>"`（替换为包清单版本）和 `pnpm check`。发布工作流复核标签和打包产物，以 `latest` 或对应的预发布频道发布通过验证的 tarball，再创建 GitHub Release。
+- 若 npm 已发布而 GitHub Release 创建失败，先核对注册表上的包名和版本、provenance 对应的仓库及提交，以及 `dist.integrity` 与该次发布的 tarball 是否一致。确认后按授权从已有标签单独补建 GitHub Release，避免重跑 npm 发布。
 - 在授权范围内执行本地验证与发布准备。推送、触发正式发布、修改 GitHub 或 npm 发布设置分别遵循用户的明确授权。npm Trusted Publishing 需要为对应仓库和工作流配置 OIDC 信任。只读核查使用公开或已授权的元数据。
 
 ## 架构与行为边界
