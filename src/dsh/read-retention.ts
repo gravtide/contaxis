@@ -73,7 +73,6 @@ function completeReadPath(call: ToolCall, result: Result): string | undefined {
 
 /** Replay the live retention rule from committed, child-owned inputs and closed tool groups. */
 export interface ReadRetentionFacts {
-  watches(message: UserMessage): boolean
   accepted(event: SessionEvent<'user/message'>, request: RequestKey): void
   closed(reads: readonly { readonly call: ToolCallBlock; readonly result: Result }[], event: SessionEvent<'step/end'>): void
   ended(turn: number): void
@@ -83,6 +82,7 @@ export function createReadRetentionFold(session: Session, facts?: ReadRetentionF
   const inherited = session.inheritedEventCount
   const queues: Record<'next-turn' | 'next-step', (UserMessage | undefined)[]> = { 'next-turn': [], 'next-step': [] }
   const protectedSeqs = new Set<number>()
+  const admissions = new Map<UserMessage['id'], number>()
   let pending: UserMessage[] = []
   let lastBatch: ReadResult[] = []
   let retainingTurn: number | undefined
@@ -93,12 +93,9 @@ export function createReadRetentionFold(session: Session, facts?: ReadRetentionF
         const { target, start, removedCount = 0, inserted, outcome } = event.data
         const queue = queues[target]
         if (start < 0 || removedCount < 0 || start + removedCount > queue.length) return false
-        // Only directives need their payload stored across reads; every other message still occupies a queue position.
-        const removed = queue.splice(
-          start,
-          removedCount,
-          ...inserted.map((message) => (requestsOriginalRetention(message) || facts?.watches(message) ? message : undefined))
-        )
+        // Retain only open ordinary claims. A previously accepted ordinary input
+        // also owns its ID if a later replay gives it directive text.
+        const removed = queue.splice(start, removedCount, ...inserted.map((message) => (message.source.kind === 'user' ? message : undefined)))
         if (outcome !== 'canceled') {
           for (const message of removed) if (message) pending.push(message)
         } else {
@@ -121,13 +118,16 @@ export function createReadRetentionFold(session: Session, facts?: ReadRetentionF
         break
       case 'user/message':
         if (
-          event.seq >= inherited &&
           step &&
+          !admissions.has(event.data.id) &&
           event.surfaceOp === 'append' &&
           !event.sourceEventSeqs &&
           event.data.source.kind === 'user' &&
           step.claims.some((message) => message.id === event.data.id && isDeepStrictEqual(message, event.data))
         ) {
+          // Reserve the identity on actual admission, never on queuing or claim.
+          admissions.set(event.data.id, event.seq)
+          if (event.seq < inherited) break
           if (requestsOriginalRetention(event.data)) {
             for (const { seq } of lastBatch) protectedSeqs.add(seq)
             retainingTurn = step.turn
@@ -198,7 +198,11 @@ export function createReadRetentionFold(session: Session, facts?: ReadRetentionF
     return true
   }
 
-  return { observe, snapshot: (): RestoredReadRetention => ({ protectedSeqs: [...protectedSeqs], previousBatch: lastBatch.map(({ seq }) => seq) }) }
+  return {
+    observe,
+    admittedAt: (id: UserMessage['id']) => admissions.get(id),
+    snapshot: (): RestoredReadRetention => ({ protectedSeqs: [...protectedSeqs], previousBatch: lastBatch.map(({ seq }) => seq) }),
+  }
 }
 
 /** Replay the same committed input and tool boundaries used by live memory. */
