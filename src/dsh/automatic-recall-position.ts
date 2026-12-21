@@ -1,8 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolResultMessage } from '@deepseek-ai/dsh-llm'
-import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { inOwnSession, readOriginalCall, readRecallEvent, readRecallOriginal, validVisibleSpan } from '../recovery/recall'
+import { sessionKeyFromHeader } from '../session/session-log'
 import { sameSessionKey, subtractSourceSpans, type ScopedSourceSpan, type SourceSpan } from '../session/sources'
 import { readToolReplacement, type ToolReplacementSource } from './tool-replacement'
 
@@ -177,4 +178,65 @@ async function verifyAutomaticPosition(agent: Agent, reference: ScopedSourceSpan
     calls[0].block.arguments === original.call.data.arguments
   )
     return original
+}
+
+/** Map active read obligations to this surface. Archived reads leave no positional lock. */
+export async function verificationReadPositions(ctx: Context, agent: Agent, originals: readonly number[], signal: AbortSignal): Promise<number[] | undefined> {
+  if (!originals.length) return []
+  const { session } = agent
+  const snapshot = ctx.get('contaxisHost')?.read(session).snapshot
+  if (
+    !snapshot ||
+    snapshot.uncertain ||
+    session.header.version !== SESSION_FORMAT_VERSION ||
+    !sameSessionKey(snapshot.key, sessionKeyFromHeader(session.header, session.inheritedEventCount))
+  )
+    return undefined
+  const { contentGeneration: generation } = session.surface
+  const cursor = session.seq
+  const current = () => !signal.aborted && agent.session === session && session.seq === cursor && session.surface.contentGeneration === generation
+  const visible = snapshot.visible.filter(({ empty }) => !empty)
+  const messages = session.deriveMessages()
+  const tools = visible.filter(({ role }) => role === 'tool')
+  const protectedSeqs = new Set<number>()
+  for (const seq of new Set(originals)) {
+    if (!current() || seq < session.inheritedEventCount || seq >= cursor) return undefined
+    const original = await readRecallEvent(session, seq)
+    if (original?.type !== 'tool/result' || original.surfaceOp !== 'append' || original.data.error) return undefined
+    const { message, turn, step } = original.data
+    if (message.isError !== false || message.source.callId !== message.toolCallId) return undefined
+    const call = await readOriginalCall(session, seq, original.sourceEventSeqs, message.toolCallId)
+    if (call?.data.name !== 'read' || call.data.turn !== turn || call.data.step !== step) return undefined
+
+    const results = tools.filter((node) => node.seq === seq || node.messageId === message.id || node.sources.includes(seq))
+    const calls = messages.flatMap((entry, index) =>
+      entry.role === 'assistant' &&
+      entry.content.some(
+        (block) => block.type === 'tool-call' && block.id === message.toolCallId && block.name === call.data.name && block.arguments === call.data.arguments
+      )
+        ? [visible[index].seq]
+        : []
+    )
+    if (!results.length && !calls.length) continue
+
+    // Protect possible visible positions even when their attribution is incomplete.
+    // M3 separately verifies balanced groups and the remaining representative proofs.
+    protectedSeqs.add(seq)
+    for (const position of calls) protectedSeqs.add(position)
+    for (const result of results) {
+      protectedSeqs.add(result.seq)
+      if (!result.replaced.length) continue
+      const event = await readRecallEvent(session, result.seq)
+      if (event?.type !== 'tool/result' || event.data.message.id !== message.id) continue
+      const proof = await findReplacementSource(session, event, seq)
+      const representative = proof?.representativeSeq
+      if (representative === undefined) continue
+      protectedSeqs.add(representative)
+      if (tools.some((node) => node.seq === representative)) continue
+      const prior = await readRecallEvent(session, representative)
+      if (prior?.type !== 'tool/result' || prior.data.message.isError !== false) continue
+      for (const node of tools) if (node.messageId === prior.data.message.id || node.sources.includes(representative)) protectedSeqs.add(node.seq)
+    }
+  }
+  if (current()) return [...protectedSeqs]
 }

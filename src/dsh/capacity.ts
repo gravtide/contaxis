@@ -1,3 +1,4 @@
+import { verificationReadPositions } from './automatic-recall-position'
 import { captureRecallSystem } from './automatic-recall-system'
 import { assembleCapacityCut, canSeparateHandoffSources, compileCapacityHandoff } from '../context/assembly'
 import { assessPressure, type PressureDecision } from '../compaction/pressure'
@@ -219,8 +220,9 @@ export async function capacityCuts(
   view: View,
   step: CapacityStep | undefined,
   retained: readonly number[],
-  hard: boolean
-): Promise<CapacityCut[]> {
+  hard: boolean,
+  verification?: VerificationLocks
+): Promise<CapacityCut[] | undefined> {
   const { session } = agent
   const { snapshot } = view
   if (!snapshot || snapshot.uncertain || !snapshot.visible.length) return []
@@ -262,32 +264,43 @@ export async function capacityCuts(
     boundary.lastStepBoundary.seq < boundary.openTurnStartSeq &&
     step.admitted.some((message) => message.source.kind === 'user') &&
     toolPairingBalancedAfter(session, seqs[seqs.length - 1])
-  const sentinel = session.seq
-  if (incoming) nodes.push({ seq: sentinel, boundary: 'user-turn', protected: true })
-  if (generation !== session.surface.contentGeneration || cursor !== session.seq) return []
-  // A hard limit may release an already presented, closed tool group after the
-  // protected current user message. The ordinary path only exits old history.
-  const cuts = enumerateSafeCuts(nodes, startIndex, hard)
-  if (hard && step !== undefined) {
-    const currentGroup = visible.findIndex((node) => closed.has(node.seq) && node.role === 'assistant')
-    if (currentGroup > startIndex) cuts.push(...enumerateSafeCuts(nodes, currentGroup, true).filter((cut) => cut.kind === 'tool-group'))
+  if (incoming) nodes.push({ seq: cursor, boundary: 'user-turn', protected: true })
+  const enumerate = () => {
+    // A hard limit may also release an already presented, closed tool group.
+    const cuts = enumerateSafeCuts(nodes, startIndex, hard)
+    if (hard && step !== undefined) {
+      const currentGroup = visible.findIndex((node) => closed.has(node.seq) && node.role === 'assistant')
+      if (currentGroup > startIndex) cuts.push(...enumerateSafeCuts(nodes, currentGroup, true).filter((cut) => cut.kind === 'tool-group'))
+    }
+    const ordinary = cuts.map((cut) => ({
+      kind: cut.kind,
+      startSeq: cut.startSeq,
+      endSeq: cut.endSeq,
+      removedCount: cut.removedCount,
+      closed,
+      get removed() {
+        return cut.removed
+      },
+      get retained() {
+        return incoming ? cut.retained.slice(0, -1) : cut.retained
+      },
+    }))
+    return hard ? [...ordinary, ...isolatedHistoryCuts(session, nodes.slice(0, visible.length), events, userTurns)] : ordinary
   }
-  const ordinary = cuts.map((cut) => ({
-    kind: cut.kind,
-    startSeq: cut.startSeq,
-    endSeq: cut.endSeq,
-    removedCount: cut.removedCount,
-    closed,
-    get removed() {
-      return cut.removed
-    },
-    get retained() {
-      return incoming ? cut.retained.slice(0, -1) : cut.retained
-    },
-  }))
-  if (!hard) return ordinary
-  const isolated = isolatedHistoryCuts(session, nodes.slice(0, visible.length), events, userTurns)
-  return [...ordinary, ...isolated]
+  const candidates = enumerate()
+  if (!candidates.length || !verification) return candidates
+  const verified = await verification()
+  if (!verified || generation !== session.surface.contentGeneration || cursor !== session.seq) return undefined
+  if (!verified.length) return candidates
+  for (const seq of verified) locks.add(seq)
+  // Reuse the verified boundaries and log reads. Re-enumeration can discover an
+  // isolated run after the newly protected group.
+  for (const [index, node] of visible.entries()) {
+    if (!nodes[index].protected && !mayExit(node, view, agent, boundary.openTurnStartSeq, locks, closed)) {
+      nodes[index] = { ...nodes[index], protected: true }
+    }
+  }
+  return enumerate()
 }
 
 /** A retained M2 placeholder must continue to have its proven representative. */
@@ -382,6 +395,8 @@ export interface CapacityOptions {
   readonly engine: EngineClass
   protects(agent: Agent, input?: readonly UserMessage[]): boolean
   retainedReadSeqs(agent: Agent): readonly number[]
+  /** Original read results still needed for verification. Undefined means their scope is unverified. */
+  verificationReads?(agent: Agent, signal: AbortSignal): Promise<readonly number[] | undefined>
   pageFirstResults?(request: PageFirstResultsInput): Promise<FirstResultPaging>
   previewFirstResults?(request: PageFirstResultsInput): Promise<FirstPageFloor | undefined>
   /** A zero reservation represents no missing recall. Undefined means the obligations could not be verified. */
@@ -417,6 +432,9 @@ function switchNoticeTokens(agent: Agent, previous: EpochHeader['config'] | unde
   return meter.estimateMessage(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
 }
 
+const unresolvedVerification = 'Capacity management blocked: the original reads needed for verification could not be resolved.'
+type VerificationLocks = () => Promise<readonly number[] | undefined>
+
 const protectedWindowConflict =
   'Capacity management blocked: the request cannot fit the current model window while required originals must remain visible. Select a larger context window, or split the work into requests that need fewer protected results.'
 
@@ -428,7 +446,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
   const admissionErrors = new WeakMap<Agent, string>()
   const protectionErrors = new WeakMap<Agent, string>()
   const admissionPrompts = new WeakMap<Agent, AdmissionPrompt & { readonly session: Session; readonly signal: AbortSignal }>()
-  const manualRecallLocks = new WeakMap<Agent, readonly number[]>()
+  const manualLocks = new WeakMap<Agent, readonly number[]>()
   const growth = createGrowthTracker(ctx, { excludeToolNames: ['contaxis_recall', 'contaxis_request_compaction'] })
 
   function currentEngine(agent: Agent): PolicyEngine | undefined {
@@ -446,8 +464,70 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     protectionErrors.delete(agent)
     admissionPrompts.delete(agent)
     pending.delete(agent)
-    manualRecallLocks.delete(agent)
+    manualLocks.delete(agent)
     binding.dispose()
+  }
+
+  async function resolveVerificationLocks(agent: Agent, signal: AbortSignal): Promise<readonly number[] | undefined> {
+    if (!options.verificationReads) return []
+    const { session } = agent
+    const engine = currentEngine(agent)
+    const { contentGeneration: generation } = session.surface
+    const revision = session.seq
+    const current = () =>
+      !signal.aborted &&
+      agent.session === session &&
+      currentEngine(agent) === engine &&
+      session.seq === revision &&
+      session.surface.contentGeneration === generation
+    if (!engine || !current()) return undefined
+    try {
+      const originals = await options.verificationReads(agent, signal)
+      if (!current()) return undefined
+      const positions = originals && (await verificationReadPositions(ctx, agent, originals, signal))
+      if (!current()) return undefined
+      if (positions) {
+        if (blocked.get(agent) === unresolvedVerification) blocked.delete(agent)
+        return positions
+      }
+    } catch {
+      // An unavailable source projection leaves the proposed exit unverified.
+    }
+    if (current()) blocked.set(agent, unresolvedVerification)
+  }
+
+  /** Resolve only when a candidate exists, retaining prior locks through retries in this admission. */
+  function verificationWindow(agent: Agent, signal: AbortSignal): VerificationLocks | undefined {
+    if (!options.verificationReads) return undefined
+    const locks = new Set<number>()
+    let measured: { revision: number; result: Promise<readonly number[] | undefined> } | undefined
+    return () => {
+      const revision = agent.session.seq
+      if (measured?.revision === revision) return measured.result
+      const result = resolveVerificationLocks(agent, signal).then((positions) => {
+        if (!positions) return undefined
+        for (const seq of positions) locks.add(seq)
+        return [...locks]
+      })
+      measured = { revision, result }
+      return result
+    }
+  }
+
+  function hasPageCandidate(agent: Agent, { turn, step }: CapacityStep) {
+    const { session } = agent
+    const boundary = ctx.get('agents')?.turnBoundaryOf(session)
+    const start = boundary?.lastStepStartSeq
+    const end = boundary?.lastStepBoundary
+    const view = ctx.contaxisHost.read(session)
+    return (
+      start != null &&
+      end?.kind === 'end' &&
+      view.latest?.outcome === 'returned' &&
+      view.latest.turn === turn &&
+      view.latest.step === step - 1 &&
+      view.snapshot?.visible.some((node) => node.role === 'tool' && node.seq > start && node.seq < end.seq && !view.presented.has(node.seq))
+    )
   }
 
   function bind(agent: Agent): PolicyEngine | undefined {
@@ -457,7 +537,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     release(agent)
     if (!engine) return undefined
 
-    function canCommit(input: EngineInput): boolean {
+    function canCommit(input: EngineInput, verified: readonly number[] = []): boolean {
       if (input.agent !== agent || input.session !== agent.session || input.signal.aborted || currentEngine(agent) !== engine) return false
       if (input.contentGeneration !== agent.session.surface.contentGeneration || !isDeepStrictEqual(input.surfaceSeqs, agent.session.surface.nodes))
         return false
@@ -472,13 +552,13 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       )
         return false
       if (options.protects(agent, input.trigger === 'manual' ? [] : proposal?.step.admitted)) return false
-      const locks = input.trigger === 'manual' ? manualRecallLocks.get(agent) : proposal?.protectedSeqs
+      const locks = input.trigger === 'manual' ? manualLocks.get(agent) : proposal?.protectedSeqs
       return canExitCapacityRange(
         ctx,
         agent,
         ctx.contaxisHost.read(agent.session),
         input.shadowedSeqs,
-        [...options.retainedReadSeqs(agent), ...(locks ?? [])],
+        [...options.retainedReadSeqs(agent), ...(locks ?? []), ...verified],
         proposal?.closed
       )
     }
@@ -487,8 +567,10 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       async prepareManual(input) {
         const recall = await options.recallPlan?.(agent, input.signal)
         if (options.recallPlan && !recall) throw new ManualCompactionError('changed', 'Contaxis could not verify the protected recall ranges')
-        const locks = recall?.protectedSeqs ?? []
-        manualRecallLocks.set(agent, locks)
+        const verified = options.verificationReads ? await resolveVerificationLocks(agent, input.signal) : []
+        if (!verified) throw new ManualCompactionError('changed', unresolvedVerification)
+        const locks = [...(recall?.protectedSeqs ?? []), ...verified]
+        manualLocks.set(agent, locks)
         await verifyPresentedPages(ctx, agent, ctx.contaxisHost.read(input.session), new Set([...options.retainedReadSeqs(agent), ...locks]))
       },
       canCommit,
@@ -508,15 +590,21 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
           handoff = compileCapacityHandoff(sources)
         }
         if (!handoff || !canCommit(input) || !(await ctx.get('sessions')?.flush(input.session)) || !canCommit(input)) return undefined
+        if (options.verificationReads) {
+          const verified = await resolveVerificationLocks(agent, input.signal)
+          if (!verified || !canCommit(input, verified)) {
+            throw new ManualCompactionError('changed', 'Contaxis could not verify that the cut preserves the reads needed for verification')
+          }
+        }
         return { summary: [{ type: 'text', text: handoff.text }], rawOutput: handoff.rawOutput }
       },
       onAdopt(receipt) {
-        manualRecallLocks.delete(agent)
+        manualLocks.delete(agent)
         adoptions.set(agent, receipt)
         if (receipt.durability === 'confirmed') blocked.delete(agent)
       },
       onFailure(failure) {
-        if (failure.trigger === 'manual') manualRecallLocks.delete(agent)
+        if (failure.trigger === 'manual') manualLocks.delete(agent)
         if (failure.kind === 'unknown') blocked.set(agent, 'The last compaction outcome is unverified.')
         if (failure.kind === 'adopted-pending') blocked.set(agent, 'The last checkpoint is visible and still needs a durability check.')
       },
@@ -569,12 +657,22 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     retained: readonly number[],
     budget: CapacityBudget,
     pressure: Extract<PressureDecision, { kind: 'evaluate' }>,
-    current: () => boolean
+    current: () => boolean,
+    verification?: VerificationLocks
   ) {
     const { session } = agent
     const view = ctx.contaxisHost.read(session)
-    const cuts = await capacityCuts(ctx, agent, view, step, retained, pressure.hard)
-    if (!current()) return undefined
+    let verificationSeqs: readonly number[] = []
+    const verify =
+      verification &&
+      (async () => {
+        const verified = await verification()
+        if (verified) verificationSeqs = verified
+        return verified
+      })
+    const cuts = await capacityCuts(ctx, agent, view, step, retained, pressure.hard, verify)
+    if (!cuts || !current()) return undefined
+    retained = [...retained, ...verificationSeqs]
     const meter = agent.ctx.get('tokenMeter')
     if (!meter || !view.snapshot) return undefined
     const { visible } = view.snapshot
@@ -652,10 +750,10 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       }
     }
     const first = await assemble(prefix, history)
-    if (first.kind === 'selected') return { ...first, closed }
+    if (first.kind === 'selected') return { ...first, closed, verificationSeqs }
     if (first.kind === 'cancelled' || !current()) return first
     const later = interior.length ? await assemble(interior) : first
-    if (later.kind === 'selected') return { ...later, closed }
+    if (later.kind === 'selected') return { ...later, closed, verificationSeqs }
     if (!pressure.hard || later.kind === 'cancelled' || !current()) return later
 
     const trials = isolatedTrials(
@@ -698,7 +796,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         return canIsolateHandoffSources(sourcesAt(visible.slice(0, start)), original, sourcesAt(visible.slice(end + 1)))
       },
     })
-    return isolated.kind === 'selected' ? { ...isolated, closed: undefined } : isolated
+    return isolated.kind === 'selected' ? { ...isolated, closed: undefined, verificationSeqs } : isolated
   }
 
   async function manageHistory(
@@ -710,7 +808,8 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     pressure: PressureDecision,
     trigger: CapacityTrigger,
     measure: () => Promise<CapacityBudget | undefined>,
-    recall?: RecallPlan
+    recall?: RecallPlan,
+    verification?: VerificationLocks
   ): Promise<CapacityWork> {
     const { session } = agent
     const generation = session.surface.contentGeneration
@@ -725,7 +824,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     if (pressure.kind !== 'evaluate' || !current()) return { kind: 'unverified', budget }
     const protectedSeqs = recall?.protectedSeqs ?? []
     const retained = [...options.retainedReadSeqs(agent), ...protectedSeqs]
-    let selected = await selectHistory(agent, step, signal, retained, budget, pressure, current)
+    let selected = await selectHistory(agent, step, signal, retained, budget, pressure, current, verification)
     if (!selected || !current()) return { kind: 'unverified', budget }
 
     let floor: FirstPageFloor | undefined
@@ -735,8 +834,12 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       step.step > 1 &&
       trigger !== 'context-overflow' &&
       options.pageFirstResults &&
-      options.previewFirstResults
+      options.previewFirstResults &&
+      (!verification || hasPageCandidate(agent, step))
     ) {
+      const verified = verification ? await verification() : []
+      if (!verified || !current()) return { kind: 'unverified', budget }
+      const pageLocks = [...retained, ...verified]
       floor = await options.previewFirstResults({
         agent,
         signal,
@@ -745,7 +848,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         step: step.step,
         oldHistoryExhausted: true,
         canCommit: current,
-        protectedSeqs: retained,
+        protectedSeqs: pageLocks,
         required: recall?.required,
       })
       if (!current()) return { kind: 'unverified', budget }
@@ -754,7 +857,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         const { savedTokens } = floor
         const limits = pressure.limits.map((limit) => limit + savedTokens)
         const jointPressure = { ...pressure, limits }
-        selected = await selectHistory(agent, step, signal, [...retained, ...floor.protectedSeqs], budget, jointPressure, current)
+        selected = await selectHistory(agent, step, signal, [...pageLocks, ...floor.protectedSeqs], budget, jointPressure, current, verification)
         if (!selected || !current()) return { kind: 'unverified', budget }
         if (selected.kind === 'selected' && (!(await floor.confirm()) || !current())) return { kind: 'unverified', budget }
       }
@@ -771,7 +874,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       handoff: selected.candidate.value,
       step,
       closed: selected.closed,
-      protectedSeqs: [...protectedSeqs, ...(floor?.protectedSeqs ?? [])],
+      protectedSeqs: [...protectedSeqs, ...selected.verificationSeqs, ...(floor?.protectedSeqs ?? [])],
     }
     pending.set(agent, proposal)
     try {
@@ -870,12 +973,24 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       // An explicit recall reserves space. Automatic recall locks its source while
       // selecting history and can spend only the headroom left by this admission.
       if (!options.recallPlan || recall) {
+        const verification = verificationWindow(agent, signal)
         const recover = async (budget: CapacityBudget) => {
           const pressure = assessPressure(budget, samples)
-          const result = await manageHistory(agent, step, signal, engine, budget, pressure, switching ? 'model-switch' : 'pressure', measure, recall)
+          const result = await manageHistory(
+            agent,
+            step,
+            signal,
+            engine,
+            budget,
+            pressure,
+            switching ? 'model-switch' : 'pressure',
+            measure,
+            recall,
+            verification
+          )
           let after = result.budget
           if (pressure.kind === 'evaluate' && pressure.hard && (result.kind === 'no-safe-cut' || (result.kind === 'adopted' && after.U > after.B))) {
-            after = (await pageFirstResults(agent, step, signal, engine, after, measure, recall)) ?? after
+            after = (await pageFirstResults(agent, step, signal, engine, after, measure, recall, verification)) ?? after
           }
           return { ...result, budget: after }
         }
@@ -924,9 +1039,10 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     engine: PolicyEngine,
     budget: CapacityBudget,
     measure: () => Promise<CapacityBudget | undefined>,
-    recall?: RecallPlan
+    recall?: RecallPlan,
+    verification?: VerificationLocks
   ): Promise<CapacityBudget | undefined> {
-    if (step.step <= 1 || !options.pageFirstResults) return undefined
+    if (step.step <= 1 || !options.pageFirstResults || (verification && !hasPageCandidate(agent, step))) return undefined
     const { session } = agent
     const generation = session.surface.contentGeneration
     const canCommit = () =>
@@ -938,6 +1054,8 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       session.seq === budget.measurement.logRevision &&
       session.surface.contentGeneration === generation
     if (!canCommit()) return undefined
+    const verified = verification ? await verification() : []
+    if (!verified || !canCommit()) return undefined
     const result = await options.pageFirstResults({
       agent,
       signal,
@@ -946,7 +1064,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       step: step.step,
       oldHistoryExhausted: true,
       canCommit,
-      protectedSeqs: [...options.retainedReadSeqs(agent), ...(recall?.protectedSeqs ?? [])],
+      protectedSeqs: [...options.retainedReadSeqs(agent), ...(recall?.protectedSeqs ?? []), ...verified],
       required: recall?.required,
     })
     if (result.kind === 'blocked') {
@@ -982,7 +1100,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       const pressure = assessPressure(budget, [])
       if (pressure.kind !== 'evaluate' || options.protects(agent, [])) return false
       const locks = [...options.retainedReadSeqs(agent), ...protectedSeqs]
-      const result = await selectHistory(agent, undefined, signal, locks, budget, pressure, current)
+      const result = await selectHistory(agent, undefined, signal, locks, budget, pressure, current, verificationWindow(agent, signal))
       return result?.kind === 'selected' && current()
     } catch {
       return false
@@ -1003,7 +1121,18 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     const before = await measure()
     if (!before || session.seq !== attemptSeq + 1 || currentEngine(agent) !== engine) return false
     const pressure = assessPressure(before, [], 'overflow')
-    const result = await manageHistory(agent, position, signal, engine, before, pressure, 'context-overflow', measure, recall)
+    const result = await manageHistory(
+      agent,
+      position,
+      signal,
+      engine,
+      before,
+      pressure,
+      'context-overflow',
+      measure,
+      recall,
+      verificationWindow(agent, signal)
+    )
     return result.kind === 'adopted' && result.budget.U <= result.budget.B
   }
 
