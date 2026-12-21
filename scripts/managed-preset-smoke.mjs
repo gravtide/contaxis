@@ -8,148 +8,24 @@ import { fileURLToPath } from 'node:url'
 import { loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
 import { PACKAGE_NAME, PACKAGE_VERSION, PRESET_ID, PRESET_ROW_ID, STANDARD_PATCH_SHA256 } from './managed-preset.mjs'
 
+const USAGE = 'Usage: node scripts/managed-preset-smoke.mjs <path/to/standard.patch.yml>\n'
+const sampleArgs = process.argv.slice(2)
+if (sampleArgs.length !== 1) {
+  process.stderr.write(USAGE)
+  process.exit(1)
+}
+
+// The caller supplies the real DSH 0.3.0-rc.3 Standard patch. Read it without
+// writing to that path and pin its identity before copying it into temp workspaces.
+const STANDARD_PATCH = readFileSync(sampleArgs[0], 'utf8').replaceAll('\r\n', '\n')
+assert.equal(
+  createHash('sha256').update(STANDARD_PATCH, 'utf8').digest('hex'),
+  STANDARD_PATCH_SHA256,
+  'The supplied file is not the verified DSH 0.3.0-rc.3 Standard patch'
+)
+assert.equal(Buffer.byteLength(STANDARD_PATCH, 'utf8'), 7247)
+
 const generatorScript = fileURLToPath(new URL('./managed-preset.mjs', import.meta.url))
-
-// The exact standard.patch.yml shipped in @deepseek-ai/dsh-web-app 0.3.0-rc.3.
-// The assertions below pin its bytes before using it as the deterministic fixture.
-const STANDARD_PATCH = `# Agent preset standard: one ${'`'}@deepseek-ai/dsh-agent-preset${'`'} declaration inserted
-# after the web patch. Edits saved from the Web editor override this row's
-# ${'`'}config.plugins${'`'} by id from the profile patch.
-- insert:
-    - id: preset-standard
-      name: '@deepseek-ai/dsh-agent-preset'
-      config:
-        id: standard
-        order: 1
-        plugins:
-          - id: persona
-            name: '@deepseek-ai/dsh-persona'
-            config:
-              prefix: You are a coding agent powered by the {{model}} model.
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: tool-bash
-            name: '@deepseek-ai/dsh-tool-bash'
-            disabled: !!js process.platform === 'win32'
-          - id: tool-pwsh
-            name: '@deepseek-ai/dsh-tool-pwsh'
-            disabled: !!js process.platform !== 'win32'
-          - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-          - id: tool-fs-search
-            name: '@deepseek-ai/dsh-tool-fs-search'
-            config:
-              sampleOverCapGlobResults: false
-          - id: tool-jobs
-            name: '@deepseek-ai/dsh-tool-jobs'
-          - id: tool-schedule
-            name: '@deepseek-ai/dsh-tool-schedule'
-          - id: skill-filesystem
-            name: '@deepseek-ai/dsh-skill-filesystem'
-            config:
-              customSkillDirs:
-                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
-          - id: tool-skill
-            name: '@deepseek-ai/dsh-tool-skill'
-          - id: command-goal
-            name: '@deepseek-ai/dsh-command-goal'
-          - id: tool-goal
-            name: '@deepseek-ai/dsh-tool-goal'
-          - id: planning
-            name: cordis:group
-            group: true
-            isolate:
-              planMode: true
-            config:
-              - id: plan-mode
-                name: '@deepseek-ai/dsh-plan-mode'
-                config:
-                  section: |
-                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
-
-                    Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
-
-                    The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
-
-                    Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
-
-                    Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
-
-                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
-          - id: compaction
-            name: cordis:group
-            group: true
-            isolate:
-              compaction: true
-              toolResultPruner: true
-            config:
-              - id: compaction-basic
-                name: '@deepseek-ai/dsh-compaction-basic'
-              - id: command-compact
-                name: '@deepseek-ai/dsh-command-compact'
-              - id: tool-result-pruner
-                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
-                config:
-                  thresholdChars: 8192
-                  headChars: 4096
-                  tailChars: 1024
-          - id: delegation
-            name: cordis:group
-            group: true
-            isolate:
-              workflowEngine: true
-            config:
-              - id: tool-subagent-control
-                name: '@deepseek-ai/dsh-tool-subagent-control'
-                config:
-                  interrupt: false
-              - id: tool-subagent
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: spawn
-                  toolName: subagent
-                  modelSelection: true
-                  modelDiscovery: true
-              - id: tool-subagent-fork
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: fork
-                  toolName: subagent_fork
-              - id: workflow-ptc
-                name: '@deepseek-ai/dsh-workflow-ptc'
-                config:
-                  provider: spawn
-              - id: tool-workflow
-                name: '@deepseek-ai/dsh-tool-workflow'
-          - id: tool-ask-user
-            name: '@deepseek-ai/dsh-tool-ask-user'
-          - id: tool-todo
-            name: '@deepseek-ai/dsh-tool-todo'
-            config:
-              allowParallelInProgress: true
-          - id: tool-web
-            name: '@deepseek-ai/dsh-tool-web'
-            config:
-              fetch: true
-              searchTimeoutMs: 60000
-          - id: tool-cordis
-            name: '@deepseek-ai/dsh-tool-cordis'
-          - id: present
-            name: '@deepseek-ai/dsh-tool-present'
-          - id: tool-document
-            name: '@deepseek-ai/dsh-tool-document'
-          - id: tool-plugin-manager
-            name: '@deepseek-ai/dsh-plugin-manager/tools'
-            disabled: !!js "!ctx.get('profileContext')"
-          - id: tool-plugin-market
-            name: '@deepseek-ai/dsh-plugin-market/tools'
-            disabled: true
-`
-
 const roots = []
 
 function workspace() {
@@ -158,6 +34,10 @@ function workspace() {
   mkdirSync(join(root, 'scripts'))
   copyFileSync(generatorScript, join(root, 'scripts', 'managed-preset.mjs'))
   return root
+}
+
+function outputDirectory(root) {
+  return join(root, '.cache', 'contaxis-managed')
 }
 
 function runGenerator(root, args = [], input) {
@@ -170,6 +50,11 @@ function runGenerator(root, args = [], input) {
 
 function succeeded(result, label) {
   assert.equal(result.status, 0, `${label}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`)
+}
+
+function failed(result, label, pattern) {
+  assert.notEqual(result.status, 0, label)
+  if (pattern !== undefined) assert.match(result.stderr, pattern, label)
 }
 
 function collectJsExpressions(value, found = []) {
@@ -189,18 +74,13 @@ function walkRows(rows, visit) {
   }
 }
 
-const fixtureDigest = createHash('sha256').update(STANDARD_PATCH, 'utf8').digest('hex')
-assert.equal(fixtureDigest, STANDARD_PATCH_SHA256, 'The embedded DSH 0.3.0-rc.3 Standard fixture changed')
-assert.equal(Buffer.byteLength(STANDARD_PATCH, 'utf8'), 7247)
-
 try {
   const root = workspace()
-  const output = join(root, '.cache', 'contaxis-managed')
+  const output = outputDirectory(root)
   const source = join(root, 'standard.patch.yml')
   writeFileSync(source, STANDARD_PATCH)
 
-  const first = runGenerator(root, [], STANDARD_PATCH)
-  succeeded(first, 'stdin generation')
+  succeeded(runGenerator(root, [], STANDARD_PATCH), 'stdin generation')
   assert.deepEqual(readdirSync(output).sort(), ['cordis.patch.yml', 'package.json'])
   const patchBytes = readFileSync(join(output, 'cordis.patch.yml'))
   const manifestBytes = readFileSync(join(output, 'package.json'))
@@ -282,8 +162,7 @@ try {
     rows.some((row) => row.name === '@deepseek-ai/dsh-compaction-basic'),
     false
   )
-  const added = generatedDeclaration.config.plugins.at(-1)
-  assert.deepEqual(added, {
+  assert.deepEqual(generatedDeclaration.config.plugins.at(-1), {
     id: 'contaxis',
     name: 'dsh-contaxis/preset',
     config: { localManagement: true, capacityManagement: true },
@@ -306,14 +185,13 @@ try {
   assert.deepEqual(readdirSync(output).sort(), ['cordis.patch.yml', 'package.json'])
 
   const crlfRoot = workspace()
-  const crlf = runGenerator(crlfRoot, [], STANDARD_PATCH.replaceAll('\n', '\r\n'))
-  succeeded(crlf, 'CRLF transport variant')
-  assert.deepEqual(readFileSync(join(crlfRoot, '.cache', 'contaxis-managed', 'cordis.patch.yml')), patchBytes)
+  succeeded(runGenerator(crlfRoot, [], STANDARD_PATCH.replaceAll('\n', '\r\n')), 'CRLF transport variant')
+  assert.deepEqual(readFileSync(join(outputDirectory(crlfRoot), 'cordis.patch.yml')), patchBytes)
 
   const help = runGenerator(root, ['--help'])
   succeeded(help, 'help')
   assert.match(help.stdout, /^Usage: node scripts\/managed-preset\.mjs/u)
-  assert.notEqual(runGenerator(root, ['one', 'two']).status, 0)
+  failed(runGenerator(root, ['one', 'two']), 'too many arguments')
 
   const rejectedRoot = workspace()
   const rejects = [
@@ -340,48 +218,40 @@ try {
     ],
   ]
   for (const [label, input] of rejects) {
-    const result = runGenerator(rejectedRoot, [], input)
-    assert.notEqual(result.status, 0, label)
-    assert.match(result.stderr, /managed-preset: refusing Standard patch/u, label)
-    assert.equal(existsSync(join(rejectedRoot, '.cache', 'contaxis-managed')), false, label)
+    failed(runGenerator(rejectedRoot, [], input), label, /managed-preset: refusing Standard patch/u)
+    assert.equal(existsSync(outputDirectory(rejectedRoot)), false, label)
   }
 
   const userFileRoot = workspace()
-  const userFileOutput = join(userFileRoot, '.cache', 'contaxis-managed')
+  const userFileOutput = outputDirectory(userFileRoot)
   mkdirSync(userFileOutput, { recursive: true })
   writeFileSync(join(userFileOutput, 'keep.txt'), 'user-owned\n')
-  const userFileRun = runGenerator(userFileRoot, [], STANDARD_PATCH)
-  assert.notEqual(userFileRun.status, 0)
-  assert.match(userFileRun.stderr, /refusing to overwrite/u)
+  failed(runGenerator(userFileRoot, [], STANDARD_PATCH), 'refuse an extra user file', /refusing to overwrite/u)
   assert.deepEqual(readdirSync(userFileOutput), ['keep.txt'])
   assert.equal(readFileSync(join(userFileOutput, 'keep.txt'), 'utf8'), 'user-owned\n')
 
-  const conflictingFileRoot = workspace()
-  const conflictingFileOutput = join(conflictingFileRoot, '.cache', 'contaxis-managed')
-  mkdirSync(conflictingFileOutput, { recursive: true })
-  writeFileSync(join(conflictingFileOutput, 'package.json'), '{"user":true}\n')
-  const conflictingRun = runGenerator(conflictingFileRoot, [], STANDARD_PATCH)
-  assert.notEqual(conflictingRun.status, 0)
-  assert.match(conflictingRun.stderr, /refusing to overwrite/u)
-  assert.deepEqual(readdirSync(conflictingFileOutput), ['package.json'])
-  assert.equal(readFileSync(join(conflictingFileOutput, 'package.json'), 'utf8'), '{"user":true}\n')
+  const conflictingRoot = workspace()
+  const conflictingOutput = outputDirectory(conflictingRoot)
+  mkdirSync(conflictingOutput, { recursive: true })
+  writeFileSync(join(conflictingOutput, 'package.json'), '{"user":true}\n')
+  failed(runGenerator(conflictingRoot, [], STANDARD_PATCH), 'refuse a conflicting generated file', /refusing to overwrite/u)
+  assert.deepEqual(readdirSync(conflictingOutput), ['package.json'])
+  assert.equal(readFileSync(join(conflictingOutput, 'package.json'), 'utf8'), '{"user":true}\n')
 
   const cacheFileRoot = workspace()
   writeFileSync(join(cacheFileRoot, '.cache'), 'not a directory\n')
-  const cacheFileRun = runGenerator(cacheFileRoot, [], STANDARD_PATCH)
-  assert.notEqual(cacheFileRun.status, 0)
+  failed(runGenerator(cacheFileRoot, [], STANDARD_PATCH), 'refuse a non-directory cache')
   assert.equal(readFileSync(join(cacheFileRoot, '.cache'), 'utf8'), 'not a directory\n')
 
   const targetFileRoot = workspace()
-  const targetFile = join(targetFileRoot, '.cache', 'contaxis-managed')
+  const targetFile = outputDirectory(targetFileRoot)
   mkdirSync(join(targetFileRoot, '.cache'))
   writeFileSync(targetFile, 'user-owned target\n')
-  const targetFileRun = runGenerator(targetFileRoot, [], STANDARD_PATCH)
-  assert.notEqual(targetFileRun.status, 0)
+  failed(runGenerator(targetFileRoot, [], STANDARD_PATCH), 'refuse a non-directory output target')
   assert.equal(readFileSync(targetFile, 'utf8'), 'user-owned target\n')
 
   const emptyTargetRoot = workspace()
-  const emptyTarget = join(emptyTargetRoot, '.cache', 'contaxis-managed')
+  const emptyTarget = outputDirectory(emptyTargetRoot)
   mkdirSync(emptyTarget, { recursive: true })
   succeeded(runGenerator(emptyTargetRoot, [], STANDARD_PATCH), 'empty target generation')
   assert.deepEqual(readdirSync(emptyTarget).sort(), ['cordis.patch.yml', 'package.json'])
