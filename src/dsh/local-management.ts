@@ -11,6 +11,7 @@ import type { SessionSnapshot } from '../session/projection'
 import { sessionKeyFromHeader } from '../session/session-log'
 import { readSourceSpan, sameSessionKey, type SourceSpan } from '../session/sources'
 import type { ContaxisObserver } from './observer'
+import { loadReadIdentity } from './read-identity'
 import { createReadObserver, type CompleteRead, type ReadBinding, type ReadObservation } from './read-observation'
 import { matchesToolReplacementPrice, readToolReplacement, replaceToolResult } from './tool-replacement'
 
@@ -190,6 +191,8 @@ export function createLocalManagement(
   const writing = new WeakSet<Session>()
   const suspended = new WeakSet<Session>()
   const mutations = new WeakSet<object>()
+  const readIdentity = loadReadIdentity()
+  let resolveRead: Awaited<typeof readIdentity>
   let active = true
   let readDefinition: ToolDefinition | undefined
   let files: FileSystem | undefined
@@ -201,8 +204,7 @@ export function createLocalManagement(
   function bindingOf(agent: Agent): ReadBinding | undefined {
     const member = members.get(agent.session)
     if (member?.agent !== agent || !ownership(agent) || fileSystemOf(ctx) !== member.fs || fileSystemOf(agent.ctx) !== member.fs) return undefined
-    const tools = ctx.get('tools')
-    if (tools?.get('read', agent) === member.binding.readDefinition) return member.binding
+    if (resolveRead?.(ctx, agent) === member.binding.readDefinition) return member.binding
   }
 
   const reader = createReadObserver(bindingOf)
@@ -248,19 +250,11 @@ export function createLocalManagement(
     if (window === undefined) return
     let adoptionStarted = false
     try {
-      if (!ownership(agent)) return
-      const tools = ctx.get('tools')
+      if (!resolveRead) resolveRead = await readIdentity
+      if (!resolveRead || signal.aborted || windows.get(session) !== window || writing.has(session) || suspended.has(session) || !ownership(agent)) return
       const fs = fileSystemOf(ctx)
-      const definition = tools?.get('read', agent)
-      // Accept the exact effective bound definition, including the preset's own contribution.
-      if (
-        !fs ||
-        definition?.host !== 'bound' ||
-        definition.origin ||
-        definition.description !== 'Read a UTF-8 text file and return line-numbered content.' ||
-        !definition.output.presentationMeta
-      )
-        return
+      const definition = resolveRead(ctx, agent)
+      if (!fs || !definition) return
       files ??= fs
       readDefinition ??= definition
       if (fs !== files || definition !== readDefinition) return

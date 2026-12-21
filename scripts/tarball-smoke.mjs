@@ -108,6 +108,7 @@ try {
   assert.equal(packed.types, './dist/index.d.ts')
   assert.deepEqual(packed.exports, manifest.exports)
   assert.deepEqual(packed.peerDependencies, manifest.peerDependencies)
+  assert.deepEqual(packed.peerDependenciesMeta, manifest.peerDependenciesMeta)
   assert(!JSON.stringify(packed).includes('workspace:'))
   for (const file of ['README.md', 'CHANGELOG.md', 'LICENSE', packed.types, packed.exports['./preset'].types]) {
     assert(existsSync(join(layer.packageDir, file)), 'Missing from tarball: ' + file)
@@ -131,7 +132,14 @@ try {
     assert.ok(packed.peerDependencies[name], 'Missing shared host peer: ' + name)
   }
   const peers = Object.keys(packed.peerDependencies)
-  linkHostPackages(root, [...peers, ...hostServices.map(({ name }) => name), '@types/node'])
+  const optionalPeers = peers.filter((name) => packed.peerDependenciesMeta?.[name]?.optional)
+  const requiredPeers = peers.filter((name) => !optionalPeers.includes(name))
+  linkHostPackages(root, [...requiredPeers, ...hostServices.map(({ name }) => name), '@types/node'])
+  verifyDeclarations(root)
+  await verifyComposition(root, layer.patches, false)
+  await verifyComposition(root, layer.patches, true)
+
+  linkHostPackages(root, optionalPeers)
   for (const name of peers) {
     const hostModule = await import(name)
     for (const entry of entries) {
@@ -140,9 +148,6 @@ try {
     }
   }
 
-  verifyDeclarations(root)
-  await verifyComposition(root, layer.patches, false)
-  await verifyComposition(root, layer.patches, true)
   process.stdout.write('DSH bundle smoke test passed for ' + packed.name + '@' + packed.version + '\n')
 } finally {
   consumer.remove()
