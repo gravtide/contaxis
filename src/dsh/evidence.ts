@@ -7,6 +7,8 @@ import { applyEvent, initSnapshot, type SessionSnapshot } from '../session/proje
 import { getLoggedMessage } from '../session/session-log'
 import type { SourceSpan } from '../session/sources'
 import { readToolReplacement } from './tool-replacement'
+import { lateQuestionKind, questionToolName } from './question-data'
+import { questionServiceFor } from './question-service'
 
 type Original = SessionEvent<'user/message' | 'assistant/message' | 'tool/result' | 'system/message' | 'developer/message'>
 type ToolResult = SessionEvent<'tool/result'>
@@ -183,7 +185,8 @@ async function extractSources(
   session: Session,
   events: readonly Original[],
   read: EventReader,
-  signal: AbortSignal | undefined
+  signal: AbortSignal | undefined,
+  verifyQuestions: boolean
 ): Promise<HandoffSource[] | undefined> {
   const sources: HandoffSource[] = []
   let group: SessionEvent<'assistant/message'> | undefined
@@ -202,7 +205,7 @@ async function extractSources(
       case 'user/message': {
         if (
           event.data.role !== 'user' ||
-          event.data.source.kind !== 'user' ||
+          (event.data.source.kind !== 'user' && event.data.source.kind !== lateQuestionKind) ||
           event.sourceEventSeqs ||
           event.data.content.some((block) => block.type !== 'text')
         ) {
@@ -210,7 +213,11 @@ async function extractSources(
         }
         const turn = await previousStepTurn(session, event.seq)
         if (turn === undefined) return undefined
-        sources.push(...extractTextBlocks(message, { seq: event.seq, turn, role: 'user' }))
+        if (event.data.source.kind === lateQuestionKind) {
+          const question = verifyQuestions && (await questionServiceFor(session)?.late(session, event, signal))
+          if (!question) return undefined
+          sources.push(...extractTextBlocks(message, { seq: event.seq, turn, role: 'user' }).map((source) => ({ ...source, question })))
+        } else sources.push(...extractTextBlocks(message, { seq: event.seq, turn, role: 'user' }))
         break
       }
       case 'assistant/message': {
@@ -266,7 +273,12 @@ async function extractSources(
         // A retrieval is a new transport for an older source. Do not reindex
         // its body as another original or quote it through a checkpoint.
         if (call.data.name !== historyToolName) {
-          sources.push(...extractTextBlocks(message, { seq: event.seq, turn, role: 'tool', toolName: call.data.name, isError: message.isError }))
+          const blocks = extractTextBlocks(message, { seq: event.seq, turn, role: 'tool', toolName: call.data.name, isError: message.isError })
+          if (verifyQuestions && call.data.name === questionToolName && !message.isError) {
+            const question = await questionServiceFor(session)?.result(session, event, signal)
+            if (!question || blocks.length !== 1) return undefined
+            sources.push({ ...blocks[0], question })
+          } else sources.push(...blocks)
         }
         break
       }
@@ -318,7 +330,7 @@ async function expandCheckpoint(
   }
   const originals = await expandOriginals(session, checkpoint.shadowed, read, signal, depth)
   if (!originals) return undefined
-  const sources = await extractSources(session, originals, read, signal)
+  const sources = await extractSources(session, originals, read, signal, checkpoint.manifest.schema === 'contaxis-handoff/4')
   if (sources && verifyHandoff(checkpoint.text, checkpoint.rawOutput, sources)) return { originals, sources }
 }
 
@@ -365,7 +377,7 @@ export async function extractEvidence(session: Session, seqs: readonly number[],
   try {
     const events = await expandOriginals(session, selection, read, signal)
     if (!events) return undefined
-    const sources = await extractSources(session, events, read, signal)
+    const sources = await extractSources(session, events, read, signal, true)
     if (!signal?.aborted && session.surface.contentGeneration === contentGeneration && matchesSurface(session, selection)) return sources
   } catch {
     // A changing, cancelled, or unavailable source view cannot authorize a cut.

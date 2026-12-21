@@ -2,6 +2,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { scopeOf, scopeParentOf } from '@deepseek-ai/dsh-scope'
+import type { createQuestionObservation } from './question-observation'
 
 interface PresetBinding {
   readonly ctx: Context
@@ -24,6 +25,7 @@ export function createQuestionService(ctx: Context) {
   const bindings = new Set<PresetBinding>()
   let scopes: { readonly scopeOf: typeof scopeOf; readonly scopeParentOf: typeof scopeParentOf } | undefined
   let ready: Promise<void> | undefined
+  let observation: Promise<Awaited<ReturnType<typeof createQuestionObservation>> | undefined> | undefined
 
   function owner(session: Session): QuestionOwner | undefined {
     const agent = ctx.get('agents')?.get(session.id)
@@ -47,6 +49,12 @@ export function createQuestionService(ctx: Context) {
 
   const service = {
     owner,
+    async result(session: Session, event: import('@deepseek-ai/dsh-session').SessionEvent<'tool/result'>, signal?: AbortSignal) {
+      return owner(session) ? (await observation)?.result(session, event, signal) : undefined
+    },
+    async late(session: Session, event: import('@deepseek-ai/dsh-session').SessionEvent<'user/message'>, signal?: AbortSignal) {
+      return owner(session) ? (await observation)?.late(session, event, signal) : undefined
+    },
     attachPreset(preset: Context, canManage: (agent: Agent) => boolean): () => void {
       if (preset[Context.root] !== ctx[Context.root]) return () => {}
       const binding = { ctx: preset, canManage }
@@ -60,8 +68,10 @@ export function createQuestionService(ctx: Context) {
         },
         () => {}
       )
+      observation ??= import('./question-observation').then(({ createQuestionObservation }) => createQuestionObservation(ctx, owner)).catch(() => undefined)
       const created = preset.on('agent/created', async ({ agent }) => {
         await ready
+        await observation
         remember(agent.session)
         return undefined
       })
@@ -81,8 +91,9 @@ export function createQuestionService(ctx: Context) {
   ctx.on('session/disposed', (session) => {
     if (services.get(session) === service) services.delete(session)
   })
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
     bindings.clear()
+    await (await observation)?.dispose()
   })
   return service
 }
