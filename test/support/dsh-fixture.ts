@@ -27,14 +27,19 @@ const agentOptions = { provider: 'fixture', model: 'fixture' }
 const toolName = 'fixture_read'
 const text = (value: string): TextBlock => ({ type: 'text', text: value })
 
-type Outcome = 'answer' | 'overflow' | 'tool'
+type Outcome = 'answer' | 'answer-without-finish' | 'empty-max-tokens' | 'overflow' | 'tool'
 interface ModelReply {
   readonly outcome: Outcome
   readonly beforeReply?: () => Promise<void>
 }
 
 class FixtureModel extends LlmAdapter {
-  readonly requests: { readonly sessionId: SessionId | undefined; readonly messages: GenerateOptions['messages']; readonly outcome: Outcome }[] = []
+  readonly requests: {
+    readonly sessionId: SessionId | undefined
+    readonly messages: GenerateOptions['messages']
+    readonly toolNames: readonly string[]
+    readonly outcome: Outcome
+  }[] = []
   private readonly pending = new Map<SessionId, ModelReply[]>()
 
   enqueue(agent: Agent, ...replies: ModelReply[]) {
@@ -45,12 +50,16 @@ class FixtureModel extends LlmAdapter {
     return { provider, id: model, name: model, context: { contextWindow: 100_000 } }
   }
 
-  async *stream({ sessionId, messages }: GenerateOptions): AsyncGenerator<StreamChunk> {
+  async *stream({ sessionId, messages, tools }: GenerateOptions): AsyncGenerator<StreamChunk> {
     const reply = sessionId === undefined ? undefined : this.pending.get(sessionId)?.shift()
     const outcome = reply?.outcome ?? 'answer'
-    this.requests.push({ sessionId, messages: structuredClone(messages), outcome })
+    this.requests.push({ sessionId, messages: structuredClone(messages), toolNames: tools?.map(({ name }) => name) ?? [], outcome })
     await reply?.beforeReply?.()
 
+    if (outcome === 'empty-max-tokens') {
+      yield { type: 'finish', reason: { kind: 'max-tokens' } }
+      return
+    }
     if (outcome === 'overflow') {
       yield {
         type: 'finish',
@@ -73,7 +82,7 @@ class FixtureModel extends LlmAdapter {
     }
     yield { type: 'block-start', index: 0, blockType: 'text' }
     yield { type: 'block-end', index: 0, block: text('Fixture answer') }
-    yield { type: 'finish', reason: { kind: 'stop' } }
+    if (outcome === 'answer') yield { type: 'finish', reason: { kind: 'stop' } }
   }
 }
 
