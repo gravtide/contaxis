@@ -109,13 +109,15 @@ export function explicitReadTargets(text: string): readonly ReadTarget[] {
   if (/^(?: {4}|\t)[ \t]*\S/mu.test(text) || /\x60{3}|~~~/u.test(text)) return []
   const targets: ReadTarget[] = []
   for (const sentence of splitOutsideQuotes(text, quotedOrSentenceEnd)) {
-    if (!sentence.trim()) continue
-    const single = requestPart(sentence)
+    const clause = sentence.trim()
+    if (!clause) continue
+    const request = clause.replace(/^请问\s*[，,]?\s*/u, '')
+    const single = requestPart(request)
     if (single?.action) {
       targets.push(single.target)
       continue
     }
-    const parts = splitOutsideQuotes(sentence, quotedOrListJoin).map(requestPart)
+    const parts = splitOutsideQuotes(request, quotedOrListJoin).map(requestPart)
     if (parts.some((part) => !part) || !parts.some((part) => part?.action)) return []
     for (const part of parts) if (part) targets.push(part.target)
   }
