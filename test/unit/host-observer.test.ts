@@ -49,37 +49,50 @@ function fixture() {
     const controller = new AbortController()
     preset.bind(agent, position, controller.signal)
     append('step/start', position)
+    function attempt(messages = session.deriveMessages()) {
+      const request: GenerateOptions = { ...route, messages, signal: controller.signal, sessionId: session.id }
+      const id = String(++revision) as AssistantStreamFrame['attemptId']
+      return {
+        announce() {
+          const frame = { type: 'start', attemptId: id, revision: ++revision, ...position } as const
+          observer.onFrame(agent, frame)
+          observer.onFrame(agent, frame)
+        },
+        stream() {
+          observer.onRequest(agent, request)
+          observer.onRequest(agent, request)
+        },
+        finish() {
+          observer.onFrame(agent, {
+            type: 'chunk',
+            attemptId: id,
+            revision: ++revision,
+            time: 0,
+            index: 0,
+            chunk: { type: 'finish', reason: { kind: 'stop' } },
+          })
+        },
+        end(event: SessionEvent<'assistant/attempt' | 'assistant/message'>) {
+          const frame = {
+            type: 'end',
+            attemptId: id,
+            revision: ++revision,
+            index: 1,
+            outcome: { kind: 'committed', eventType: event.type, seq: event.seq },
+          } as const
+          observer.onFrame(agent, frame)
+          observer.onFrame(agent, frame)
+        },
+      }
+    }
     return {
       controller,
+      attempt,
       start(messages = session.deriveMessages()) {
-        const request: GenerateOptions = { ...route, messages, signal: controller.signal, sessionId: session.id }
-        observer.onRequest(agent, request)
-        observer.onRequest(agent, request)
-        const id = String(++revision) as AssistantStreamFrame['attemptId']
-        observer.onFrame(agent, { type: 'start', attemptId: id, revision, ...position })
-        return {
-          finish() {
-            observer.onFrame(agent, {
-              type: 'chunk',
-              attemptId: id,
-              revision: ++revision,
-              time: 0,
-              index: 0,
-              chunk: { type: 'finish', reason: { kind: 'stop' } },
-            })
-          },
-          end(event: SessionEvent<'assistant/attempt' | 'assistant/message'>) {
-            const frame = {
-              type: 'end',
-              attemptId: id,
-              revision: ++revision,
-              index: 1,
-              outcome: { kind: 'committed', eventType: event.type, seq: event.seq },
-            } as const
-            observer.onFrame(agent, frame)
-            observer.onFrame(agent, frame)
-          },
-        }
+        const current = attempt(messages)
+        current.stream()
+        current.announce()
+        return current
       },
       reply(interrupted = false) {
         return append(
@@ -113,11 +126,18 @@ it('settles only the successful retry and verifies a tool result that cites its 
   const tool = createToolResultMessage({ callId, isError: false, content: [text('A🧪文')] })
   const original = f.append('tool/result', { turn: 1, step: 1, message: tool }, 'append', [call.seq])
   const step = f.begin(1)
-  step.start().end(step.fail())
+  const failed = step.attempt()
+  failed.announce()
+  expect(f.read()).toMatchObject({ requests: 0, attempts: 0 })
+  failed.stream()
+  failed.end(step.fail())
   expect(f.read()).toMatchObject({ requests: 1, attempts: 1, failed: 1, returned: 0, presented: new Map() })
   expect(f.readEvents).not.toHaveBeenCalled()
 
-  const retry = step.start()
+  const retry = step.attempt()
+  retry.stream()
+  expect(f.read()).toMatchObject({ requests: 1, attempts: 1 })
+  retry.announce()
   retry.finish()
   const reply = step.reply()
   retry.end(reply)
@@ -159,14 +179,18 @@ it('attributes a replacement only to its visible version, even when it retains t
   expect(f.read().presented.has(original.seq)).toBe(false)
 })
 
-it('keeps cancellation and unmatched requests separate from successful presentation', () => {
+it.each([true, false])('keeps cancellation separate from presentation when interrupted is %s', (interruptedMessage) => {
   const f = fixture()
   const user = createUserMessage({ content: [text('committed')], source: { kind: 'user' } })
   f.append('user/message', user, 'append')
   const first = f.begin(1)
-  const interrupted = first.start()
+  const interrupted = first.attempt()
+  interrupted.announce()
+  interrupted.stream()
+  interrupted.finish()
+  const committed = first.reply(interruptedMessage)
   first.controller.abort()
-  interrupted.end(first.reply(true))
+  interrupted.end(committed)
   first.end()
   const second = f.begin(2)
   const unmatched = second.start([{ ...user, content: [text('different body')] }])
@@ -175,6 +199,44 @@ it('keeps cancellation and unmatched requests separate from successful presentat
   second.end()
   expect(f.read()).toMatchObject({ requests: 2, attempts: 2, cancelled: 1, returned: 1, unmapped: 1, presented: new Map() })
   expect(f.readEvents).not.toHaveBeenCalled()
+})
+
+it.each(['start', 'stream'])('discards a lone %s on settlement before matching a retry', (firstHalf) => {
+  const f = fixture()
+  const user = createUserMessage({ content: [text('original')], source: { kind: 'user' } })
+  const input = f.append('user/message', user, 'append')
+  const step = f.begin(1)
+  const orphan = step.attempt()
+  if (firstHalf === 'start') orphan.announce()
+  else orphan.stream()
+  orphan.finish()
+  if (firstHalf === 'start') orphan.stream()
+  orphan.end(step.fail())
+  // An envelope arriving after an unpaired terminal is ambiguous until a fresh start opens.
+  step.attempt().stream()
+  const retry = step.attempt()
+  retry.announce()
+  expect(f.read()).toMatchObject({ requests: 0, attempts: 0 })
+  retry.stream()
+  retry.finish()
+  const reply = step.reply()
+  retry.end(reply)
+  step.end()
+  expect(f.read()).toMatchObject({ requests: 1, attempts: 1, returned: 1 })
+  expect(f.read().presented.get(input.seq)?.replySeq).toBe(reply.seq)
+})
+
+it('does not count an overlapping pair of distinct main envelopes as one attempt', () => {
+  const f = fixture()
+  const step = f.begin(1)
+  const first = step.attempt()
+  first.stream()
+  step.attempt().stream()
+  first.announce()
+  first.finish()
+  first.end(step.reply())
+  step.end()
+  expect(f.read()).toMatchObject({ requests: 0, attempts: 0, returned: 0, presented: new Map() })
 })
 
 it('requires the real step boundary and a live preset registration', () => {
