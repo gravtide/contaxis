@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
+import { evaluatePluginCompatibility, getDshRuntimeVersion, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
 import { PACKAGE_NAME, PACKAGE_VERSION, PRESET_ID, PRESET_ROW_ID, STANDARD_PATCH_SHA256 } from './managed-preset.mjs'
 
 const USAGE = 'Usage: node scripts/managed-preset-smoke.mjs <path/to/standard.patch.yml>\n'
@@ -98,6 +98,15 @@ try {
   })
   assert.equal(manifest.engines.dsh, '0.3.0-rc.3', 'The manifest must pin the exact DSH version')
   assert.equal(manifestText, JSON.stringify(manifest, null, 2) + '\n')
+  assert.equal(getDshRuntimeVersion(), manifest.engines.dsh, 'The installed DSH runtime must be the pinned version')
+  assert.equal(evaluatePluginCompatibility(manifest), undefined, 'DSH 0.3.0-rc.3 must accept the generated manifest')
+  for (const runtime of ['0.3.0-rc.4', '0.3.0', '0.4.0']) {
+    assert.deepEqual(
+      evaluatePluginCompatibility(manifest, {}, runtime)?.requirements,
+      { 'engines.dsh': manifest.engines.dsh },
+      `DSH ${runtime} must reject the generated manifest`
+    )
+  }
 
   const originalPatches = loadOverlayPatches('managed-preset-smoke', source)
   const generatedPatches = loadOverlayPatches('managed-preset-smoke', join(output, 'cordis.patch.yml'))
@@ -240,6 +249,16 @@ try {
   failed(runGenerator(conflictingRoot, [], STANDARD_PATCH), 'refuse a conflicting generated file', /refusing to overwrite/u)
   assert.deepEqual(readdirSync(conflictingOutput), ['package.json'])
   assert.equal(readFileSync(join(conflictingOutput, 'package.json'), 'utf8'), '{"user":true}\n')
+
+  const mismatchedRoot = workspace()
+  const mismatchedOutput = outputDirectory(mismatchedRoot)
+  mkdirSync(mismatchedOutput, { recursive: true })
+  writeFileSync(join(mismatchedOutput, 'cordis.patch.yml'), 'user-owned patch\n')
+  writeFileSync(join(mismatchedOutput, 'package.json'), manifestBytes)
+  failed(runGenerator(mismatchedRoot, [], STANDARD_PATCH), 'refuse a differing generated file', /refusing to overwrite/u)
+  assert.deepEqual(readdirSync(mismatchedOutput).sort(), ['cordis.patch.yml', 'package.json'])
+  assert.equal(readFileSync(join(mismatchedOutput, 'cordis.patch.yml'), 'utf8'), 'user-owned patch\n')
+  assert.deepEqual(readFileSync(join(mismatchedOutput, 'package.json')), manifestBytes)
 
   const cacheFileRoot = workspace()
   writeFileSync(join(cacheFileRoot, '.cache'), 'not a directory\n')
