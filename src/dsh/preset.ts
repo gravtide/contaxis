@@ -72,6 +72,7 @@ export function apply(ctx: Context): void {
   ctx.commands.register({
     name: 'contaxis',
     description: 'Show Contaxis status or inspect visible event positions.',
+    input: { hint: 'status | inspect' },
     recordInput: false,
     handler({ agent, rawInput }): CommandResult {
       const action = rawInput.trim()

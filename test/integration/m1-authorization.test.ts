@@ -10,6 +10,8 @@ it('resolves read commands only in a managed preset and leaves slash text in its
     const managed = (await create('managed')).agent
     const unmanaged = (await create('unmanaged', emptyPreset)).agent
     const signal = new AbortController().signal
+    expect(ctx.commands.list(managed)).toContainEqual(expect.objectContaining({ name: 'contaxis', input: { hint: 'status | inspect' } }))
+    expect(ctx.commands.list(unmanaged)).not.toContainEqual(expect.objectContaining({ name: 'contaxis' }))
     expect(ctx.commands.find(managed, 'contaxis')?.recordInput).toBe(false)
     expect(ctx.commands.find(unmanaged, 'contaxis')).toBeUndefined()
     expect(await ctx.commands.execute(unmanaged, '/contaxis status', [], signal)).toBeUndefined()
