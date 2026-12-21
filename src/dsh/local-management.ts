@@ -1,0 +1,336 @@
+import { symbols, type Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { FileSystem } from '@deepseek-ai/dsh-fs'
+import { SessionLogOffset, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { planDuplicate, planLogExcerpt, type ReadCandidate } from '../context/pruning'
+import type { SessionSnapshot } from '../session/projection'
+import { sessionKeyFromHeader } from '../session/session-log'
+import { readSourceSpan, sameSessionKey, type SourceSpan } from '../session/sources'
+import type { ContaxisObserver } from './observer'
+import { createReadObserver, type CompleteRead, type ReadBinding, type ReadObservation } from './read-observation'
+import { matchesToolReplacementPrice, readToolReplacement, replaceToolResult } from './tool-replacement'
+
+type ToolResult = SessionEvent<'tool/result'>
+type View = ReturnType<ContaxisObserver['read']>
+
+interface ManagedSession {
+  readonly agent: Agent
+  readonly fs: FileSystem
+  readonly binding: ReadBinding
+  readonly representativeBySeq: Map<number, number | null>
+  processed?: number
+}
+
+interface ProposedReplacement {
+  readonly current: ToolResult
+  readonly representative?: ToolResult
+  readonly retained: readonly SourceSpan[]
+  readonly text: string
+}
+
+async function toolEvent(session: Session, seq: number): Promise<ToolResult | undefined> {
+  const events = await session.readEvents(SessionLogOffset(seq), SessionLogOffset(seq + 1))
+  const [event] = events
+  if (events.length === 1 && event?.type === 'tool/result' && event.seq === seq) return event
+}
+
+function fileSystemOf(ctx: Context): FileSystem | undefined {
+  const fs = ctx.get('fs') as (FileSystem & { readonly [symbols.original]?: FileSystem }) | undefined
+  return fs?.[symbols.original] ?? fs
+}
+
+function estimateResult(meter: TokenMeter, event: ToolResult): (text: string) => number {
+  return (text) => meter.estimateMessage({ ...event.data.message, content: [{ type: 'text', text }] })
+}
+
+function scope(read: CompleteRead): string {
+  return JSON.stringify([read.scope.presetRevision, read.scope.fileSystem, read.writeEpoch])
+}
+
+function sameRead(left: CompleteRead, right: CompleteRead): boolean {
+  return (
+    left.targetKey === right.targetKey &&
+    left.version === right.version &&
+    left.writeEpoch === right.writeEpoch &&
+    left.scope.presetRevision === right.scope.presetRevision &&
+    left.scope.fileSystem === right.scope.fileSystem &&
+    isDeepStrictEqual(left.arguments, right.arguments)
+  )
+}
+
+function presented(view: View, read: CompleteRead): boolean {
+  const receipt = view.presented.get(read.seq)
+  return receipt?.complete === true && receipt.original.some(({ span }) => isDeepStrictEqual(span, read.source.span))
+}
+
+async function original(session: Session, snapshot: SessionSnapshot, read: CompleteRead): Promise<ToolResult | undefined> {
+  if (read.seq < session.inheritedEventCount || !sameSessionKey(read.session, snapshot.key) || !sameSessionKey(read.source.session, snapshot.key))
+    return undefined
+  const node = snapshot.visible.find(({ seq }) => seq === read.seq)
+  if (node?.role !== 'tool' || node.empty || node.replaced.length) return undefined
+  const event = await toolEvent(session, read.seq)
+  if (
+    !event ||
+    event.surfaceOp !== 'append' ||
+    event.data.message.source.callId !== read.callId ||
+    event.data.message.id !== node.messageId ||
+    event.data.message.isError ||
+    event.data.error ||
+    event.sourceEventSeqs?.length !== 1 ||
+    event.sourceEventSeqs[0] !== read.callSeq
+  )
+    return undefined
+  const { span } = read.source
+  const block = event.data.message.content[0]
+  if (
+    event.data.message.content.length !== 1 ||
+    block?.type !== 'text' ||
+    span.seq !== event.seq ||
+    span.block !== 0 ||
+    span.start !== 0 ||
+    readSourceSpan({ session: snapshot.key, seq: event.seq, block: 0, text: block.text }, read.source) !== block.text
+  )
+    return undefined
+  return event
+}
+
+function candidate(event: ToolResult, read: CompleteRead, view: View): ReadCandidate | undefined {
+  const block = event.data.message.content[0]
+  if (block?.type !== 'text') return undefined
+  return {
+    seq: read.seq,
+    callId: read.callId,
+    scope: scope(read),
+    targetKey: read.targetKey,
+    version: read.version,
+    argumentsKey: JSON.stringify(read.arguments),
+    text: block.text,
+    presented: presented(view, read),
+    protected: false,
+  }
+}
+
+async function visibleRepresentatives(
+  session: Session,
+  snapshot: SessionSnapshot,
+  cache: ManagedSession['representativeBySeq']
+): Promise<ReadonlySet<number> | undefined> {
+  const protectedNodes = new Set<number>()
+  for (const node of snapshot.visible) {
+    if (node.role !== 'tool' || !node.replaced.length) continue
+    if (!cache.has(node.seq)) {
+      const event = await toolEvent(session, node.seq)
+      if (!event) return undefined
+      const source = await readToolReplacement(session, event)
+      if (!source) {
+        // Foreign native prices need no Contaxis representative. An unreadable Contaxis price is ambiguous.
+        const [price] = await session.readEvents(SessionLogOffset(event.seq - 1), SessionLogOffset(event.seq))
+        if (!matchesToolReplacementPrice(event, price) || 'contaxisReplacement' in price.data) return undefined
+      }
+      cache.set(node.seq, source?.representativeSeq ?? null)
+    }
+    const representative = cache.get(node.seq)
+    if (representative != null) protectedNodes.add(representative)
+  }
+  return protectedNodes
+}
+
+async function propose(
+  session: Session,
+  view: View,
+  snapshot: SessionSnapshot,
+  records: readonly ReadObservation[],
+  currentEpoch: number | undefined,
+  protectedNodes: ReadonlySet<number>,
+  meter: TokenMeter
+): Promise<ProposedReplacement | undefined> {
+  const latest = records.at(-1)
+  if (latest?.kind !== 'complete' || latest.writeEpoch !== currentEpoch) return undefined
+  const latestEvent = await original(session, snapshot, latest)
+  const newest = latestEvent && candidate(latestEvent, latest, view)
+  if (!latestEvent || !newest) return undefined
+
+  // A barrier or any change of object, version, arguments or write epoch ends this run.
+  for (let index = records.length - 2; index >= 0; index--) {
+    const earlier = records[index]
+    if (earlier.kind !== 'complete' || !sameRead(earlier, latest)) break
+    const current = await original(session, snapshot, earlier)
+    const older = current && candidate(current, earlier, view)
+    if (!current || !older || older.text !== newest.text) break
+    if (protectedNodes.has(earlier.seq) || !older.presented) continue
+    const result = planDuplicate(older, newest, estimateResult(meter, current))
+    if (result) return { current, representative: latestEvent, retained: [], text: result.text }
+  }
+  if (protectedNodes.has(latest.seq)) return undefined
+  const excerpt = planLogExcerpt(newest, estimateResult(meter, latestEvent))
+  if (excerpt) return { current: latestEvent, retained: excerpt.retained, text: excerpt.text }
+}
+
+/** Install once in the managed preset; the caller runs it only for an admitted pre-step. */
+export function createLocalManagement(ctx: Context, canManage: (agent: Agent) => boolean): (agent: Agent, signal: AbortSignal) => Promise<void> {
+  const presetRevision = randomUUID()
+  const fileSystem = randomUUID()
+  const members = new WeakMap<Session, ManagedSession>()
+  const windows = new WeakMap<Session, number>()
+  const writing = new WeakSet<Session>()
+  const suspended = new WeakSet<Session>()
+  const mutations = new WeakSet<object>()
+  let active = true
+  let readDefinition: ToolDefinition | undefined
+  let files: FileSystem | undefined
+
+  function ownership(agent: Agent): boolean {
+    return active && ctx.get('agents')?.get(agent.session.id) === agent && canManage(agent)
+  }
+
+  function bindingOf(agent: Agent): ReadBinding | undefined {
+    const member = members.get(agent.session)
+    if (member?.agent !== agent || !ownership(agent) || fileSystemOf(ctx) !== member.fs || fileSystemOf(agent.ctx) !== member.fs) return undefined
+    const tools = ctx.get('tools')
+    if (tools?.get('read', agent) === member.binding.readDefinition) return member.binding
+  }
+
+  const reader = createReadObserver(bindingOf)
+  ctx.effect(() => () => {
+    active = false
+    reader.dispose()
+  })
+  ctx.on('tools/execute', reader.observeDispatch)
+  ctx.on('tools/result', (exec, result) => {
+    reader.onToolResult(exec, result)
+    if (mutations.delete(exec)) reader.invalidateFileSystem(fileSystem)
+    return undefined
+  })
+  ctx.on('fs/observed', (target, observation, actor) => {
+    if (actor && mutations.has(actor)) reader.invalidateFileSystem(fileSystem)
+    reader.onFileObservation(target, observation, actor)
+  })
+  // File tools emit intent before attempting a mutation. Observe without changing its decision.
+  function mutationIntent<T>(_target: unknown, actor: object | undefined, next: () => T): Promise<Awaited<T>> {
+    if (actor) mutations.add(actor)
+    reader.invalidateFileSystem(fileSystem)
+    return Promise.resolve(next())
+  }
+  ctx.on('fs/write-intent', mutationIntent)
+  ctx.on('fs/edit-intent', mutationIntent)
+  ctx.on('fs/delete-intent', mutationIntent)
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'turn/start' || event.type === 'step/end') windows.set(session, event.seq)
+    if (event.type === 'turn/end') windows.delete(session)
+    const member = members.get(session)
+    if (member) reader.onEvent(member.agent, session, event)
+  })
+  ctx.on('session/disposed', (session) => {
+    members.delete(session)
+    windows.delete(session)
+    reader.release(session)
+  })
+
+  return async (agent, signal) => {
+    const { session } = agent
+    if (signal.aborted || writing.has(session) || suspended.has(session)) return
+    const window = windows.get(session)
+    if (window === undefined) return
+    let adoptionStarted = false
+    try {
+      if (!ownership(agent)) return
+      const tools = ctx.get('tools')
+      const fs = fileSystemOf(ctx)
+      const definition = tools?.get('read', agent)
+      // Accept the exact effective bound definition, including the preset's own contribution.
+      if (
+        !fs ||
+        definition?.host !== 'bound' ||
+        definition.origin ||
+        definition.description !== 'Read a UTF-8 text file and return line-numbered content.' ||
+        !definition.output.presentationMeta
+      )
+        return
+      files ??= fs
+      readDefinition ??= definition
+      if (fs !== files || definition !== readDefinition) return
+      let member = members.get(session)
+      if (!member) {
+        member = { agent, fs, binding: { presetRevision, fileSystem, readDefinition }, representativeBySeq: new Map() }
+        members.set(session, member)
+      }
+      const binding = bindingOf(agent)
+      if (!binding || member.processed === window) return
+      member.processed = window
+      writing.add(session)
+
+      const meter = ctx.get('tokenMeter')
+      const sessions = ctx.get('sessions')
+      const persistence = ctx.get('sessionPersistence')
+      const host = ctx.get('contaxisHost')
+      const observations = reader.read(agent)
+      if (!meter || !sessions || !persistence || !host || observations.at(-1)?.kind !== 'complete') return
+      const view = host.read(session)
+      const { snapshot } = view
+      if (!snapshot || snapshot.uncertain) return
+      const seq = session.seq
+      const generation = session.surface.contentGeneration
+      const writeEpoch = reader.currentWriteEpoch(agent)
+      const valid = () =>
+        !signal.aborted &&
+        agent.session === session &&
+        windows.get(session) === window &&
+        bindingOf(agent) === binding &&
+        session.seq === seq &&
+        session.surface.contentGeneration === generation &&
+        reader.currentWriteEpoch(agent) === writeEpoch &&
+        ctx.get('sessionPersistence')?.identity === persistence.identity
+
+      const representatives = await visibleRepresentatives(session, snapshot, member.representativeBySeq)
+      if (!representatives || !valid()) return
+      const proposal = await propose(session, view, snapshot, observations, writeEpoch, representatives, meter)
+      if (!proposal || !valid() || !(await sessions.flush(session)) || !valid()) return
+      // Verify the exact originals on a read handle after the live writer's durability barrier.
+      const readerHandle = await persistence.open(session.id, 'read', { signal })
+      try {
+        if (!sameSessionKey(snapshot.key, sessionKeyFromHeader(readerHandle.header, readerHandle.inheritedEventCount))) return
+        for (const event of [proposal.current, proposal.representative]) {
+          if (!event) continue
+          const stored = await readerHandle.read(event.seq, 1, { signal })
+          if (stored.events.length !== 1 || !isDeepStrictEqual(stored.events[0], event)) return
+        }
+      } finally {
+        await readerHandle.close()
+      }
+      const currentSnapshot = host.read(session).snapshot
+      if (
+        !currentSnapshot ||
+        currentSnapshot.uncertain ||
+        currentSnapshot.revision !== snapshot.revision ||
+        !sameSessionKey(currentSnapshot.key, snapshot.key) ||
+        !currentSnapshot.visible.some((node) => node.seq === proposal.current.seq) ||
+        (proposal.representative && !currentSnapshot.visible.some((node) => node.seq === proposal.representative?.seq)) ||
+        !valid()
+      )
+        return
+
+      adoptionStarted = true
+      const result = replaceToolResult(session, meter, {
+        current: proposal.current,
+        content: [{ type: 'text', text: proposal.text }],
+        expectedGeneration: generation,
+        originalSeq: proposal.current.seq,
+        representativeSeq: proposal.representative?.seq,
+        retained: proposal.retained,
+      })
+      if (!result && session.seq === seq) return
+      if (!result || !session.surface.nodes.includes(result.seq) || session.surface.nodes.includes(proposal.current.seq) || !(await sessions.flush(session))) {
+        suspended.add(session)
+      }
+    } catch {
+      // Loss of observation or persistence must never reject the normal model step.
+      if (adoptionStarted) suspended.add(session)
+    } finally {
+      writing.delete(session)
+    }
+  }
+}
