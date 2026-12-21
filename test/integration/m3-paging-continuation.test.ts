@@ -7,6 +7,8 @@ import ContaxisEngine from '../../src/dsh/engine'
 import * as preset from '../../src/dsh/preset'
 import { readToolReplacement } from '../../src/dsh/tool-replacement'
 import { historyToolName } from '../../src/recovery/evidence'
+import { sessionKeyFromHeader } from '../../src/session/session-log'
+import { subtractSourceSpans } from '../../src/session/sources'
 import { capacityPresets, withCapacityFixture } from '../support/capacity-fixture'
 import { read } from '../support/contaxis-fixture'
 import { send } from '../support/dsh-fixture'
@@ -99,6 +101,9 @@ it.each(['failed-continuation', 'cold-reopen', 'explicit-retention'] as const)(
       const events = await subject.session.readEvents()
       expect(events.some(({ type }) => type === 'compaction/summary')).toBe(false)
       for (const { seq } of pages) expect(subject.session.surface.nodes.some((node) => node === seq)).toBe(true)
+      const manual = await ctx.commands.execute(subject, '/compact', [], new AbortController().signal)
+      expect(manual?.result.kind).toBe('error')
+      expect((await subject.session.readEvents()).some(({ type }) => type === 'compaction/summary')).toBe(false)
       if (scenario === 'cold-reopen') {
         model.setRoute('fixture', { contextWindow: 6000, maxInputTokens: 6000 })
         await send(subject, 'Re-establish delivery on a larger window.')
@@ -138,7 +143,74 @@ it('keeps delivered pages when a third-party tool owns the history name', async 
     for (const { seq } of pages) expect(read(ctx, agent.session).presented.get(seq)).toMatchObject({ complete: false })
 
     await send(agent, 'Continue with the report now.')
+    expect((await ctx.commands.execute(agent, '/compact', [], new AbortController().signal))?.result.kind).toBe('error')
     expect((await agent.session.readEvents()).some(({ type }) => type === 'compaction/summary')).toBe(false)
     for (const { seq } of pages) expect(agent.session.surface.nodes).toContain(seq)
+  }, modules)
+})
+
+it.each(['direct-page', 'complete-recall'] as const)('allows the official manual command after verified %s delivery', async (mode) => {
+  await withCapacityFixture(async ({ ctx, create, resume, model, workspace }) => {
+    model.setRoute('fixture', { contextWindow: window, maxInputTokens: window })
+    for (const path of paths) await writeFile(join(workspace, path), rows.join('\n') + '\n')
+    const handle = await create('manual-page-' + mode, capacityPresets.managed)
+    const { agent } = handle
+    model.enqueue(agent, { outcome: 'tool', tools: paths.map((file_path) => ({ name: 'read', arguments: { file_path } })) })
+    await send(agent, 'Read both reports')
+    expect(model.requests[1]?.outcome).toBe('answer')
+    const events = await agent.session.readEvents()
+    const originals = events.filter((event) => event.type === 'tool/result').filter((event) => event.surfaceOp === 'append')
+    const pages = events.filter((event) => event.type === 'tool/result').filter((event) => event.surfaceOp !== 'append')
+    expect(pages).toHaveLength(2)
+    const signal = new AbortController().signal
+    let subject = agent
+    if (mode === 'complete-recall') {
+      const id = agent.id
+      await handle.dispose()
+      // A larger window permits the deliberate full recall and another ordinary turn.
+      model.setRoute('fixture', { contextWindow: 10000, maxInputTokens: 10000 })
+      subject = (await resume(id, capacityPresets.managed)).agent
+      expect(read(ctx, subject.session).presented.size).toBe(0)
+      const requests: { locator: string; id: string; seq: number; end: number }[] = []
+      for (const original of originals) {
+        const block = original.data.message.content[0]
+        assert.ok(block.type === 'text')
+        const end = Array.from(block.text).length
+        const locator = '#' + original.seq + ' 0 [0,' + end + ')'
+        expect((await ctx.commands.execute(subject, '/contaxis recall ' + locator, [], signal))?.result.kind).toBe('success')
+        requests.push({ locator, id: original.data.message.id, seq: original.seq, end })
+      }
+      await send(subject, 'Review both full logs before you finish, please.')
+      expect(model.requests[2]?.outcome).toBe('answer')
+      const restored = (await subject.session.readEvents()).filter((event) => event.type === 'tool/result').slice(-originals.length)
+      expect(restored).toHaveLength(originals.length)
+      const key = sessionKeyFromHeader(subject.session.header, subject.session.inheritedEventCount)
+      for (const { locator, id, seq, end } of requests) {
+        const event = restored.find((entry) => entry.data.message.id === id)
+        assert.ok(event)
+        const proof = await readToolReplacement(subject.session, event)
+        assert.ok(proof)
+        expect(
+          subtractSourceSpans(
+            { session: key, span: { seq, block: 0, start: 0, end } },
+            proof.retained.map((span) => ({ session: key, span }))
+          )
+        ).toEqual([])
+        expect(read(ctx, subject.session).presented.get(event.seq)).toMatchObject({ complete: false })
+        const tool = model.requests[2].messages.find((message) => message.role === 'tool' && message.id === id)
+        expect(tool?.content.length).toBeGreaterThan(1)
+        const command = await ctx.commands.execute(subject, '/contaxis recall ' + locator, [], signal)
+        expect(command?.result.text).toContain('Already visible')
+      }
+      await send(subject, 'The review is done. Continue with the next schedule.')
+      expect(model.requests[3]?.outcome).toBe('answer')
+    }
+
+    const command = await ctx.commands.execute(subject, '/compact', [], signal)
+    expect(command?.result, JSON.stringify(command?.result)).toMatchObject({ kind: 'success' })
+    const summary = (await subject.session.readEvents()).find((event) => event.type === 'compaction/summary')
+    assert.ok(summary)
+    if (mode === 'direct-page') expect(summary.data.shadowedSeqs).toEqual(expect.arrayContaining(pages.map(({ seq }) => seq)))
+    expect(subject.session.deriveMessages().filter(({ role }) => role === 'tool')).toHaveLength(0)
   }, modules)
 })

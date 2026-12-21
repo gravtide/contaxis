@@ -53,6 +53,8 @@ export interface EngineFailure {
 }
 
 export interface EnginePolicy {
+  /** Resolve read-only manual facts while the host holds its maintenance window. */
+  prepareManual?(input: EngineInput): Promise<void>
   /** Recheck execution ownership and all content protection, synchronously. */
   canCommit(input: EngineInput): boolean
   /** Compile locally. An absent result declines the selection. */

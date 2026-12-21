@@ -330,7 +330,7 @@ export class ContaxisEngine extends BasicCompactionEngine {
         ...(mode.kind === 'manual' && mode.commandId !== undefined && { sourceCommandId: mode.commandId }),
       }
       operation.input = candidate
-      const validate = () => {
+      const validateOwner = () => {
         signal.throwIfAborted()
         if (
           this.bindings.get(agent) !== binding ||
@@ -343,7 +343,14 @@ export class ContaxisEngine extends BasicCompactionEngine {
         ) {
           throw error('changed', 'The Contaxis compaction basis changed before commit')
         }
+      }
+      const validate = () => {
+        validateOwner()
         if (!binding.policy.canCommit(candidate)) throw error('summary', 'The Contaxis policy rejected the selected history')
+      }
+      if (mode.kind === 'manual' && binding.policy.prepareManual) {
+        validateOwner()
+        await binding.policy.prepareManual(candidate)
       }
       validate()
       const compiled = await binding.policy.compile(candidate)
