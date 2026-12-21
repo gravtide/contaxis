@@ -47,14 +47,17 @@ const manifestFields = {
   revisions: z.array(revisionSchema),
 }
 const legacySchema = z.strictObject({ schema: z.enum([initialHandoffFormat, previousHandoffFormat]), ...manifestFields })
+// Original /3 recipes have no marker. Preserve that rendering in rebuilt and packed segments.
+const reviewRanges = z.literal(true).optional()
 const segmentSchema = z.strictObject({
   end: position,
   template: z.enum([initialHandoffFormat, previousHandoffFormat, 'rebuild', 'compact']),
   heading: z.boolean(),
   required: z.array(spanSchema),
+  reviewRanges,
 })
 const segmentedRecipe = z.strictObject({ layout: z.enum(['pack', 'combine']), segments: z.array(segmentSchema).min(2) })
-const rebuiltRecipe = z.strictObject({ layout: z.enum(['rebuild', 'compact']) })
+const rebuiltRecipe = z.strictObject({ layout: z.enum(['rebuild', 'compact']), reviewRanges })
 const recipeSchema = z.union([segmentedRecipe, rebuiltRecipe])
 const consolidatedSchema = z.strictObject({ schema: z.literal(handoffFormat), ...manifestFields, recipe: recipeSchema })
 const manifestSchema = z.union([legacySchema, consolidatedSchema])
@@ -197,7 +200,7 @@ function compileVersion({ sources, required }: CompileHandoffInput, schema: Lega
     references.push(reference(source))
     if (omitted.has(key) && !protectedKeys.has(key)) continue
     if (source.role === 'tool') {
-      const { detail, spans } = projectToolEvidence(source, recipe ? 'extended-evidence' : initial ? 'status-only' : 'evidence')
+      const { detail, spans } = projectToolEvidence(source, recipe ? 'extended-evidence' : initial ? 'status-only' : 'evidence', recipe?.reviewRanges === true)
       lines.push(`Tool #${key}${detail}`)
       entries.push({ kind: 'tool-status', spans })
     } else if (initial ? source.text.trim() : source.text.length) {
@@ -269,14 +272,22 @@ function finishHandoff(text: string, value: unknown): CompiledHandoff | undefine
 
 /** Rebuild a single checkpoint exclusively from ordered original blocks. */
 export function rebuildHandoff(input: CompileHandoffInput, layout: 'rebuild' | 'compact'): CompiledHandoff | undefined {
-  return compileVersion(input, previousHandoffFormat, { layout })
+  return compileVersion(input, previousHandoffFormat, { layout, reviewRanges: true })
 }
 
 /** Flatten the rendering recipe; verification never uses stored checkpoint text as a source. */
 export function handoffSegments(manifest: HandoffManifest): readonly HandoffSegment[] {
   if (manifest.schema !== handoffFormat) return [{ end: manifest.sources.length, template: manifest.schema, required: manifest.required, heading: true }]
   if ('segments' in manifest.recipe) return manifest.recipe.segments
-  return [{ end: manifest.sources.length, template: manifest.recipe.layout, required: manifest.required, heading: true }]
+  return [
+    {
+      end: manifest.sources.length,
+      template: manifest.recipe.layout,
+      required: manifest.required,
+      heading: true,
+      ...(manifest.recipe.reviewRanges && { reviewRanges: true }),
+    },
+  ]
 }
 
 /** Compare revision endpoints irrespective of segment or discovery order. */
@@ -297,7 +308,10 @@ export function packHandoff(sources: readonly HandoffSource[], segments: readonl
     if (segment.end <= start || segment.end > sources.length) return undefined
     const input = { sources: sources.slice(start, segment.end), required: segment.required }
     const { template } = segment
-    const compiled = template === 'compact' || template === 'rebuild' ? rebuildHandoff(input, template) : compileVersion(input, template)
+    const compiled =
+      template === 'compact' || template === 'rebuild'
+        ? compileVersion(input, previousHandoffFormat, { layout: template, ...(segment.reviewRanges && { reviewRanges: true }) })
+        : compileVersion(input, template)
     if (!compiled) return undefined
     const newline = compiled.text.indexOf('\n')
     const head = compiled.text.slice(0, newline)
@@ -332,6 +346,6 @@ export function verifyHandoff(text: string, rawOutput: unknown, sources: readonl
       ? compileVersion(input, manifest.schema)
       : 'segments' in manifest.recipe
         ? packHandoff(sources, manifest.recipe.segments, manifest.recipe.layout)
-        : rebuildHandoff(input, manifest.recipe.layout)
+        : compileVersion(input, previousHandoffFormat, manifest.recipe)
   if (compiled?.text === text && compiled.rawOutput[0].text === JSON.stringify(manifest)) return manifest
 }

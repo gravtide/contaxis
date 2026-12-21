@@ -82,7 +82,7 @@ export function reportedJob(source: HandoffSource): { key: string; state: 'open'
 const failureCue = /(?:\b(?:fail(?:ed|ure)?|error|timed?[- ]out|interrupted|pending|unsigned)\b|失败|中断|待验|未验|未签|超时)/iu
 const eol = /\r?\n/u
 
-function readEvidence(text: string, extended: boolean): ToolEvidence[] | undefined {
+function readEvidence(text: string, extended: boolean, reviewRanges: boolean): ToolEvidence[] | undefined {
   const lines = text.split(eol)
   const pathLine = lines[0]
   const path = /^<path>([^<>\r\n]+)<\/path>$/u.exec(pathLine)?.[1]
@@ -107,7 +107,10 @@ function readEvidence(text: string, extended: boolean): ToolEvidence[] | undefin
     if (!Number.isSafeInteger(number) || (previousLine !== undefined && number !== previousLine + 1)) return undefined
     const end = offset + countCodePoints(row)
     if (structuredReport(body, extended)) records.push({ text: `line ${label} reports ${body}`, start: offset, end })
-    else if (failureCue.test(body)) records.push({ text: `line ${label} needs review`, start: offset, end })
+    else if (failureCue.test(body)) {
+      const range = reviewRanges ? ' [' + offset + ',' + end + ')' : ''
+      records.push({ text: 'line ' + label + ' needs review' + range, start: offset, end })
+    }
     previousLine = number
     offset = end + 1
   }
@@ -140,7 +143,8 @@ function shellEvidence(line: string, extended: boolean): string | undefined {
 
 export function projectToolEvidence(
   source: HandoffSource,
-  mode: 'status-only' | 'evidence' | 'extended-evidence'
+  mode: 'status-only' | 'evidence' | 'extended-evidence',
+  reviewRanges: boolean
 ): { readonly detail: string; readonly spans: SourceSpan[] } {
   const { seq, block, text, isError, toolName } = source
   const operation = toolName && /^[a-zA-Z_][\w.-]{0,63}$/u.test(toolName) ? ` (${toolName})` : ''
@@ -148,7 +152,7 @@ export function projectToolEvidence(
   let records: ToolEvidence[] = []
   if (mode !== 'status-only' && isError === false && toolName && operation) {
     const extended = mode === 'extended-evidence'
-    if (toolName === 'read') records = readEvidence(text, extended) ?? []
+    if (toolName === 'read') records = readEvidence(text, extended, reviewRanges) ?? []
     else if (shellTools.has(toolName)) records = lineEvidence(text, (line) => shellEvidence(line, extended))
     else records = lineEvidence(text, (line) => (structuredReport(line, extended) ? `output reports ${line}` : undefined))
   }
