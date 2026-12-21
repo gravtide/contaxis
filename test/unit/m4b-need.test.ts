@@ -110,6 +110,19 @@ describe('first-read recovery contract', () => {
     })
   })
 
+  it.each(['./record.txt', '.\\record.txt'])('binds explicit relative path %s using exact recorded paths', (path) => {
+    const first = { path: '/work/record.txt', argument: 'record.txt', seq: 10 }
+    const annex = { path: '/work/annex/record.txt', argument: 'annex/record.txt', seq: 20 }
+    const reusedArgument = { ...annex, argument: '.\\record.txt', seq: 30 }
+    const fullRelativePath = { path: './record.txt', argument: 'alias.txt', seq: 40 }
+    const explicit = { ...target, path }
+    expect(resolveReadTarget(explicit, [first, annex])).toEqual({ kind: 'found', origin: first })
+    expect(resolveReadTarget(explicit, [annex])).toEqual({ kind: 'no-source' })
+    expect(resolveReadTarget(explicit, [annex, fullRelativePath])).toEqual({ kind: 'found', origin: fullRelativePath })
+    expect(resolveReadTarget(explicit, [first, reusedArgument])).toEqual({ kind: 'ambiguous' })
+    expect(resolveReadTarget(target, [first, annex])).toEqual({ kind: 'ambiguous' })
+  })
+
   it('locates exact numbered rows in a complete built-in tool result', () => {
     const path = '/test/📁/record.txt'
     const header = '<path>' + path + '</path>\n<type>file</type>\n<content>\n'
