@@ -1,8 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
-import { createUserMessage, type ToolResultMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type LlmCallConfig, type ToolResultMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { isDeepStrictEqual } from 'node:util'
 import {
   formatRecallSpan,
   inOwnSession,
@@ -17,6 +18,7 @@ import {
 import type { SessionSnapshot } from '../session/projection'
 import { sessionKeyFromHeader } from '../session/session-log'
 import { mergeSourceSpans, sameSessionKey, subtractSourceSpans, type ScopedSourceSpan, type SourceSpan } from '../session/sources'
+import { recallBudgetRejection, resolveRecallBudget } from './recall-budget'
 import { readToolReplacement, replaceToolResult, type ToolReplacementSource } from './tool-replacement'
 
 type ToolResult = SessionEvent<'tool/result'>
@@ -35,8 +37,8 @@ type Inspection =
       provenance: ToolReplacementSource
     }
 
-function missing(reference: ScopedSourceSpan, reason: string, gaps: readonly SourceSpan[] = [reference.span]): CommandResult {
-  return { kind: 'error', text: `Unavailable ${gaps.map(formatRecallSpan).join(', ')}. ${reason}` }
+function missing(reference: ScopedSourceSpan, reason: string, gaps: readonly SourceSpan[] = [reference.span]) {
+  return { kind: 'error' as const, text: `Unavailable ${gaps.map(formatRecallSpan).join(', ')}. ${reason}` }
 }
 
 function pendingReference(message: UserMessage, session: Session): ScopedSourceSpan | undefined {
@@ -197,7 +199,8 @@ export async function inspectRecallRanges(ctx: Context, agent: Agent, snapshot: 
 export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => boolean) {
   const commands = new WeakMap<Agent, Promise<CommandResult>>()
   const claimed = new WeakMap<Agent, UserMessage[]>()
-  const admittedRecalls = new WeakMap<Agent, { turn: number; step: number; references: ScopedSourceSpan[] }>()
+  const admittedRecalls = new WeakMap<Agent, { turn: number; step: number; references: ScopedSourceSpan[]; input: UserMessage[] }>()
+  const budgetIssues = new WeakMap<Agent, string>()
   const protectedView = new WeakMap<
     Agent,
     {
@@ -283,7 +286,7 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
       if (references.length) {
         const session = sessionKeyFromHeader(agent.session.header, agent.session.inheritedEventCount)
         const merged = mergeSourceSpans(session, references).map((span) => ({ session, span }))
-        admittedRecalls.set(agent, { turn, step, references: merged })
+        admittedRecalls.set(agent, { turn, step, references: merged, input: admitted })
       }
     }
     claimed.delete(agent)
@@ -296,12 +299,17 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
     if (!owns(agent) || signal.aborted) return config
     const admitted = admittedRecalls.get(agent)
     if (admitted?.turn === turn && admitted.step === step) {
+      budgetIssues.delete(agent)
       for (const reference of admitted.references) {
         try {
           const prepared = await inspect(ctx, agent, reference)
           if (prepared.kind === 'replace') {
-            const replacement = await applyRecall(ctx, agent, reference, prepared, signal, owns)
-            if (replacement) protect(agent, reference.span.seq, replacement.seq)
+            const replacement = await applyRecall(ctx, agent, reference, prepared, config, admitted.input, signal, owns)
+            if (replacement && 'reason' in replacement) {
+              const text = missing(reference, replacement.reason).text
+              budgetIssues.set(agent, text)
+              ctx.logger.warn(text)
+            } else if (replacement) protect(agent, reference.span.seq, replacement.seq)
           }
           if (prepared.kind === 'visible') protect(agent, reference.span.seq, prepared.seq)
           if (prepared.kind === 'missing') ctx.logger.debug(missing(reference, prepared.reason, prepared.gaps).text)
@@ -331,9 +339,26 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
         const receipt = prepared.presented ? ' Presentation was confirmed.' : ' Presentation is unconfirmed.'
         return { kind: 'success', text: `Already visible ${formatRecallSpan(span)}.${receipt}` }
       }
-      if (!agent.ctx.get('tokenMeter')) return missing(reference, 'The tool-result meter is unavailable.')
-      const uncovered = subtractSourceSpans(reference, [...prepared.visible, ...pending(agent)]) ?? []
+      const queued = pending(agent)
+      const uncovered = subtractSourceSpans(reference, [...prepared.visible, ...queued]) ?? []
       if (uncovered.length === 0) return { kind: 'success', text: `Pending recall for ${formatRecallSpan(span)}.` }
+      const budget = await resolveRecallBudget(agent, signal)
+      const prices: { before: ToolResultMessage; after: ToolResultMessage }[] = []
+      for (const span of mergeSourceSpans(reference.session, queued)) {
+        const queuedRange = { session: reference.session, span }
+        const existing = await inspect(ctx, agent, queuedRange)
+        if (existing.kind !== 'replace') continue
+        const ranges = subtractSourceSpans(queuedRange, existing.visible)
+        const after = ranges?.length ? await recallMessage(existing, ranges) : undefined
+        if (after) prices.push({ before: existing.message, after })
+      }
+      const after = await recallMessage(prepared, uncovered)
+      if (!owns(agent) || signal.aborted) return missing(reference, 'Recall is no longer active.')
+      if (!after || prepared.generation !== session.surface.contentGeneration || !isDeepStrictEqual(queued, pending(agent))) {
+        return missing(reference, 'The source view or queued recalls changed during verification. Retry the recall.', uncovered)
+      }
+      const reason = recallBudgetRejection(agent, budget, [...prices, { before: prepared.message, after }])
+      if (reason) return missing(reference, reason, uncovered)
       for (const span of uncovered) {
         agent.inject(
           createUserMessage({
@@ -352,39 +377,56 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
     return command
   }
   return Object.assign(handler, {
+    lastIssue: (agent: Agent): string | undefined => (owns(agent) ? budgetIssues.get(agent) : undefined),
     protects: (agent: Agent): boolean => owns(agent) && (protectedView.has(agent) || pending(agent).length > 0),
   })
+}
+
+async function recallMessage(
+  { original, message }: Extract<Inspection, { kind: 'replace' }>,
+  ranges: readonly SourceSpan[]
+): Promise<ToolResultMessage | undefined> {
+  const content = [...message.content]
+  const time = new Date(original.event.time).toISOString()
+  for (const range of ranges) {
+    const text = await original.read(range)
+    if (text === undefined) return undefined
+    content.push({ type: 'text', text: `\nHistorical tool evidence from ${original.call.data.name} at ${time}, ${formatRecallSpan(range)}:\n` })
+    content.push({ type: 'text', text })
+  }
+  return { ...message, content }
 }
 
 async function applyRecall(
   ctx: Context,
   agent: Agent,
   reference: ScopedSourceSpan,
-  { original, current, message, visible, generation, provenance }: Extract<Inspection, { kind: 'replace' }>,
+  prepared: Extract<Inspection, { kind: 'replace' }>,
+  config: LlmCallConfig,
+  admitted: readonly UserMessage[],
   signal: AbortSignal,
   owns: (agent: Agent) => boolean
 ) {
   const { session } = agent
+  const { original, current, message, visible, generation, provenance } = prepared
   const meter = agent.ctx.get('tokenMeter')
-  if (!meter) return
   const ranges = subtractSourceSpans(reference, visible)
   if (!ranges?.length) return
-  const blocks = [...message.content]
-  for (const range of ranges) {
-    const text = await original.read(range)
-    if (text === undefined) {
-      ctx.logger.debug('Contaxis could not verify recall for %s', formatRecallSpan(range))
-      return
-    }
-    const time = new Date(original.event.time).toISOString()
-    blocks.push({ type: 'text', text: `\nHistorical tool evidence from ${original.call.data.name} at ${time}, ${formatRecallSpan(range)}:\n` })
-    blocks.push({ type: 'text', text })
+  const after = await recallMessage(prepared, ranges)
+  if (!after) {
+    ctx.logger.debug('Contaxis could not verify recall for %s', formatRecallSpan(reference.span))
+    return
   }
+  const budget = await resolveRecallBudget(agent, signal, config)
   if (signal.aborted || !owns(agent) || !agent.ctx.get('tools')?.get(original.call.data.name, agent)) return
+  if (session.surface.contentGeneration !== generation) return { reason: 'The source view changed before recall could be applied. Retry the recall.' }
+  const reason = recallBudgetRejection(agent, budget, [{ before: message, after }], admitted)
+  if (reason) return { reason }
+  if (!meter) return
 
   const replacement = replaceToolResult(session, meter, {
     current,
-    content: blocks,
+    content: after.content,
     expectedGeneration: generation,
     originalSeq: original.event.seq,
     representativeSeq: provenance.representativeSeq,
