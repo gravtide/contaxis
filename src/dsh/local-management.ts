@@ -203,11 +203,7 @@ async function propose(
 }
 
 /** Install once in the managed preset; the caller runs it only for an admitted pre-step. */
-export function createLocalManagement(
-  ctx: Context,
-  canManage: (agent: Agent) => boolean,
-  canObserve: (agent: Agent) => boolean = canManage
-): (agent: Agent, signal: AbortSignal, step?: AdmittedStep) => Promise<void> {
+export function createLocalManagement(ctx: Context, canManage: (agent: Agent) => boolean, canObserve: (agent: Agent) => boolean = canManage) {
   const presetRevision = randomUUID()
   const fileSystem = randomUUID()
   const members = new WeakMap<Session, ManagedSession>()
@@ -295,7 +291,17 @@ export function createLocalManagement(
     reader.release(session)
   })
 
-  return async (agent, signal, step) => {
+  function protects(agent: Agent, input: readonly UserMessage[] = []): boolean {
+    const member = members.get(agent.session)
+    return (member?.agent === agent && member.retainingTurn !== undefined) || pendingRetention(agent) || input.some(requestsOriginalRetention)
+  }
+
+  function retainedReadSeqs(agent: Agent): readonly number[] {
+    const member = members.get(agent.session)
+    return member?.agent === agent ? [...member.retainedReads] : []
+  }
+
+  async function manage(agent: Agent, signal: AbortSignal, step?: AdmittedStep): Promise<void> {
     const { session } = agent
     if (signal.aborted || writing.has(session) || suspended.has(session)) return
     const window = windows.get(session)
@@ -324,7 +330,7 @@ export function createLocalManagement(
           return
         }
       }
-      if (member.retainingTurn !== undefined || pendingRetention(agent) || !canManage(agent) || member.processed === window) return
+      if (protects(agent) || !canManage(agent) || member.processed === window) return
       member.processed = window
       writing.add(session)
 
@@ -358,7 +364,7 @@ export function createLocalManagement(
         windows.get(session) === window &&
         bindingOf(agent) === binding &&
         canManage(agent) &&
-        !pendingRetention(agent) &&
+        !protects(agent) &&
         session.seq === seq &&
         session.surface.contentGeneration === generation &&
         reader.currentWriteEpoch(agent) === writeEpoch &&
@@ -366,7 +372,7 @@ export function createLocalManagement(
 
       const representatives = await visibleRepresentatives(session, snapshot, member.representativeBySeq)
       if (!representatives || !valid()) return
-      const protectedReads = new Set([...representatives, ...member.retainedReads])
+      const protectedReads = new Set([...representatives, ...retainedReadSeqs(agent)])
       const proposal = await propose(session, view, snapshot, reader.read(agent), latest, protectedReads, meter)
       if (proposal === 'settled') {
         if (valid()) member.evaluated = evaluation
@@ -419,4 +425,6 @@ export function createLocalManagement(
       writing.delete(session)
     }
   }
+
+  return Object.assign(manage, { protects, retainedReadSeqs })
 }

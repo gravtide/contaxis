@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Contaxis",
-    "description": "加载 Contaxis Host 后，受管预设须显式引入 dsh-contaxis/preset，才会启用只读命令 /contaxis status 和 /contaxis inspect，用于查看会话状态、可见事件的来源和已确认的呈现范围。满足接管条件且启用 localManagement 的预设还可精简冗余结果，并从会话日志精确回访原文范围。"
+    "description": "加载 Contaxis Host 后，受管预设须显式引入 dsh-contaxis/preset，才会启用只读命令 /contaxis status 和 /contaxis inspect，用于查看会话状态、可见事件的来源和已确认的呈现范围。满足接管条件且启用 localManagement 的预设还可精简冗余结果，并从会话日志精确回访原文范围。使用隔离 Contaxis 引擎的预设可启用容量管理，压缩较早的会话历史。"
   }
 }

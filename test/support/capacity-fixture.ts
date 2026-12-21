@@ -11,7 +11,8 @@ import { withReadFixture, type ReadFixture } from './read-fixture'
 
 interface CapacityComposition {
   readonly engine: typeof BasicCompactionEngine
-  readonly preset: Plugin<{ localManagement: true; capacityManagement: true }>
+  readonly bindPresetPolicy?: boolean
+  readonly preset: Plugin<{ localManagement?: boolean; capacityManagement?: boolean }>
 }
 
 export const capacityPresets = {
@@ -59,7 +60,7 @@ export async function withCapacityFixture(run: (fixture: ReadFixture) => Promise
         id: capacityPresets.managed,
         plugins: [
           group('cordis:capacity-engine', false),
-          { id: 'contaxis', name: 'cordis:capacity-preset', config: { localManagement: true, capacityManagement: true } },
+          { id: 'contaxis', name: 'cordis:capacity-preset', config: { localManagement: true, capacityManagement: managed.bindPresetPolicy ?? true } },
         ],
       })
     }

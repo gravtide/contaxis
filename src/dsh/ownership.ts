@@ -12,6 +12,10 @@ export type LocalManagementStatus =
   | 'blocked: no isolated manual compaction'
   | 'blocked: metering or persistence unavailable'
 
+type ManagementAccess =
+  | { readonly status: 'ready'; readonly engine: Context['compaction'] }
+  | { readonly status: Exclude<LocalManagementStatus, 'ready'>; readonly engine?: undefined }
+
 function isManualCompaction(engine: unknown): boolean {
   return (engine as Pick<BasicCompactionEngine, 'config'> | undefined)?.config?.auto === false
 }
@@ -23,8 +27,8 @@ function withinFiber(fiber: Fiber, root: Fiber): boolean {
   }
 }
 
-export function localManagementStatus(ctx: Context, agent: Agent, enabled: boolean): LocalManagementStatus {
-  if (!enabled) return 'off'
+export function localManagementAccess(ctx: Context, agent: Agent, enabled: boolean): ManagementAccess {
+  if (!enabled) return { status: 'off' }
 
   const root = ctx[Context.root]
   const registry = root.get('agentPresets')
@@ -32,11 +36,11 @@ export function localManagementStatus(ctx: Context, agent: Agent, enabled: boole
   const registryFiber = store[root[Context.isolate].agentPresets]?.ctx.fiber
   const presetFiber = ctx.fiber.entry?.parent.tree.ctx.fiber
   if (!registry || !registryFiber || !presetFiber || presetFiber.parent.fiber !== registryFiber || root.get('agents')?.get(agent.id) !== agent) {
-    return 'blocked: preset scope unknown'
+    return { status: 'blocked: preset scope unknown' }
   }
   const engine = registry.serviceFor(agent, 'compaction')
-  if (!engine || !isManualCompaction(engine)) return 'blocked: no isolated manual compaction'
-  if (registry.serviceFor(agent, 'toolResultPruner')) return 'blocked: competing compaction or pruning'
+  if (!engine || !isManualCompaction(engine)) return { status: 'blocked: no isolated manual compaction' }
+  if (registry.serviceFor(agent, 'toolResultPruner')) return { status: 'blocked: competing compaction or pruning' }
   const engineInstance = (engine as typeof engine & { [symbols.original]?: typeof engine })[symbols.original] ?? engine
 
   // serviceFor returns the first match in the retained revision. Check every provider
@@ -54,23 +58,23 @@ export function localManagementStatus(ctx: Context, agent: Agent, enabled: boole
         root[Context.isolate].compaction === key ||
         !impl.ctx.get('compaction')
       ) {
-        return 'blocked: competing compaction or pruning'
+        return { status: 'blocked: competing compaction or pruning' }
       }
       ownsEngine = true
     } else {
       const otherPreset = fiber.entry?.parent.tree.ctx.fiber
       const exposed = key === root[Context.isolate][impl.name] || key === agent.ctx[Context.isolate][impl.name]
       if (!exposed && otherPreset?.parent.fiber === registryFiber && withinFiber(fiber, otherPreset) && !withinFiber(fiber, agent.ctx.fiber)) continue
-      if (impl.name === 'toolResultPruner' || !isManualCompaction(impl.value)) return 'blocked: competing compaction or pruning'
+      if (impl.name === 'toolResultPruner' || !isManualCompaction(impl.value)) return { status: 'blocked: competing compaction or pruning' }
     }
   }
-  if (!ownsEngine) return 'blocked: preset scope unknown'
+  if (!ownsEngine) return { status: 'blocked: preset scope unknown' }
 
   const { session } = agent
   const requiredServices = ['tokenMeter', 'sessionPersistence', 'sessionData', 'sessions'] as const
   const unavailable = requiredServices.some((name) => !ctx.get(name) || ctx[Context.isolate][name] !== agent.ctx[Context.isolate][name])
   if (unavailable || ctx.get('sessions')?.get(session.id) !== session) {
-    return 'blocked: metering or persistence unavailable'
+    return { status: 'blocked: metering or persistence unavailable' }
   }
-  return 'ready'
+  return { status: 'ready', engine }
 }

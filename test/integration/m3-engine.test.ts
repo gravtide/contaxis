@@ -8,7 +8,7 @@ import * as preset from '../../src/dsh/preset'
 import { capacityPresets, withCapacityFixture } from '../support/capacity-fixture'
 import { send } from '../support/dsh-fixture'
 
-const composition = { engine: ContaxisEngine, preset: { inject: preset.inject, apply: preset.apply } }
+const composition = { engine: ContaxisEngine, preset, bindPresetPolicy: false }
 
 const command = (ctx: Context, agent: Agent, signal = new AbortController().signal) => ctx.commands.execute(agent, '/compact', [], signal)
 const history = 'Historical project context and verified work. '.repeat(400)

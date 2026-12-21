@@ -5,7 +5,7 @@ import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { z } from 'zod'
 import { createLocalManagement } from './local-management'
 import type { ContaxisObserver } from './observer'
-import { localManagementStatus, type LocalManagementStatus } from './ownership'
+import { localManagementAccess, type LocalManagementStatus } from './ownership'
 import { createRecallHandler, inspectRecallRanges } from './recall'
 
 export const name = 'contaxis-preset'
@@ -13,11 +13,12 @@ export const inject = ['contaxisHost', 'commands']
 
 interface PresetConfig {
   readonly localManagement?: boolean
+  readonly capacityManagement?: boolean
 }
 
 export const Config: NonNullable<Plugin.Base<PresetConfig>['Config']> = z
-  .object({ localManagement: z.boolean().default(false) })
-  .default({ localManagement: false })
+  .object({ localManagement: z.boolean().default(false), capacityManagement: z.boolean().default(false) })
+  .default({ localManagement: false, capacityManagement: false })
 
 type ReadView = ReturnType<ContaxisObserver['read']>
 function estimateTokens(agent: Agent, meter: TokenMeter | undefined): number | 'unknown' {
@@ -66,15 +67,17 @@ function formatInspect(view: ReadView): string {
   return [`Visible nodes ${nodes.length} of ${snapshot.visible.length} at revision ${snapshot.revision}.`, ...rows].join('\n')
 }
 
-export function apply(ctx: Context, config: PresetConfig = {}): void {
+export async function apply(ctx: Context, config: PresetConfig = {}): Promise<void> {
   const host = ctx.contaxisHost
   const preset = host.attachPreset()
   const enabled = config.localManagement === true
-  const statusFor = (agent: Agent) => localManagementStatus(ctx, agent, enabled)
-  const canManage = (agent: Agent) => statusFor(agent) === 'ready'
+  const capacityEnabled = enabled && config.capacityManagement === true
+  const accessFor = (agent: Agent) => localManagementAccess(ctx, agent, enabled)
+  const canManage = (agent: Agent) => accessFor(agent).status === 'ready'
   let manage: ReturnType<typeof createLocalManagement> | undefined
+  let capacity: ReturnType<typeof import('./capacity').createCapacityManagement> | undefined
   ctx.effect(() => preset.dispose)
-  ctx.on('agent/pre-step', async ({ agent, turn, step, signal, messages }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, turn, step, signal, messages, modelSelection }, next) => {
     const decision = await next()
     if (decision.kind !== 'enter') return decision
     try {
@@ -84,32 +87,64 @@ export function apply(ctx: Context, config: PresetConfig = {}): void {
       return decision
     }
     await manage?.(agent, signal, { turn, step, messages: decision.messages.filter((message) => messages.includes(message)) })
+    await capacity?.onStep(agent, { turn, step, admitted: decision.messages, target: modelSelection }, signal)
     return decision
   })
   const recall = enabled ? createRecallHandler(ctx, canManage) : undefined
   if (recall) manage = createLocalManagement(ctx, (agent) => canManage(agent) && !recall.protects(agent), canManage)
+  if (capacityEnabled && manage && recall) {
+    const local = manage
+    const modules = await Promise.all([import('./capacity'), import('./engine')]).catch(() => undefined)
+    if (modules) {
+      const [{ createCapacityManagement }, { default: engine }] = modules
+      capacity = createCapacityManagement(ctx, {
+        engine,
+        protects: (agent, input) => recall.protects(agent) || local.protects(agent, input),
+        retainedReadSeqs: local.retainedReadSeqs,
+      })
+    }
+  }
   ctx.commands.register({
     name: 'contaxis',
-    description: recall
-      ? 'Show status, inspect event positions, or recall an exact historical range.'
-      : 'Show Contaxis status or inspect visible event positions.',
-    input: { hint: recall ? 'status | inspect | recall #event block [start,end)' : 'status | inspect' },
+    description: capacityEnabled
+      ? 'Show status, inspect event positions, recall a range, or compact historical context.'
+      : recall
+        ? 'Show status, inspect event positions, or recall an exact historical range.'
+        : 'Show Contaxis status or inspect visible event positions.',
+    input: {
+      hint: capacityEnabled
+        ? 'status | inspect | recall #event block [start,end) | compact'
+        : recall
+          ? 'status | inspect | recall #event block [start,end)'
+          : 'status | inspect',
+    },
     recordInput: false,
     async handler(invocation): Promise<CommandResult> {
       const { agent, rawInput } = invocation
       const action = rawInput.trim()
+      if (capacityEnabled && /^compact(?:\s|$)/u.test(action)) {
+        if (action !== 'compact') return { kind: 'error', text: 'Usage: /contaxis compact (no arguments)' }
+        return capacity?.compact(invocation) ?? { kind: 'error', text: 'Capacity management is unavailable in this preset.' }
+      }
       if (recall && /^recall(?:\s|$)/u.test(action)) return recall(invocation)
       if (action !== 'status' && action !== 'inspect') {
         return {
           kind: 'error',
-          text: recall ? 'Use /contaxis status, /contaxis inspect, or /contaxis recall #18 0 [6,15).' : 'Use /contaxis status or /contaxis inspect.',
+          text: capacityEnabled
+            ? 'Use /contaxis status, /contaxis inspect, /contaxis recall #18 0 [6,15), or /contaxis compact.'
+            : recall
+              ? 'Use /contaxis status, /contaxis inspect, or /contaxis recall #18 0 [6,15).'
+              : 'Use /contaxis status or /contaxis inspect.',
         }
       }
       const view = host.read(agent.session)
       if (action === 'status') {
-        const status = formatStatus(agent, view, estimateTokens(agent, ctx.get('tokenMeter')), statusFor(agent))
+        const status = formatStatus(agent, view, estimateTokens(agent, ctx.get('tokenMeter')), accessFor(agent).status)
         const issue = recall?.lastIssue(agent)
-        return { kind: 'success', text: issue ? status + '\nRecall blocked: ' + issue : status }
+        const rows = [status]
+        if (capacityEnabled) rows.push(capacity?.status(agent) ?? 'Capacity management blocked: controlled engine unavailable.')
+        if (issue) rows.push('Recall blocked: ' + issue)
+        return { kind: 'success', text: rows.join('\n') }
       }
       const text = formatInspect(view)
       const ranges = recall && canManage(agent) && view.snapshot ? await inspectRecallRanges(ctx, agent, view.snapshot) : []

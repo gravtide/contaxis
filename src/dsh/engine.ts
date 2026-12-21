@@ -303,10 +303,18 @@ export class ContaxisEngine extends BasicCompactionEngine {
     if (!operation || operation.agent !== agent || !signal) throw error('summary', 'No owned Contaxis compaction operation')
     const { binding, mode, surface } = operation
     const { session } = binding
+    let nextSeq: number = session.seq
+    let changed = false
+    const stop = this.ctx.on('session/event', (subject, event) => {
+      if (subject !== session) return
+      // Concurrent commands write a handler-free lifecycle even when they lose the
+      // maintenance window. Any separately committed effect still invalidates the plan.
+      if (event.seq !== nextSeq || (event.type !== 'command/run' && event.type !== 'command/done')) changed = true
+      nextSeq = event.seq + 1
+    })
     try {
       signal.throwIfAborted()
       if (operation.input || !this.owns(agent) || !sameSurface(session, surface)) throw error('changed', 'The Contaxis operation or surface changed')
-      const baseSeq = session.seq
       const sessionKey = sessionKeyFromHeader(session.header, session.inheritedEventCount)
       const shadowedSeqs = await matchCompactionRegion(session, surface, input.messages, signal, mode.kind === 'planned' ? mode.selected : undefined)
       const candidate: EngineInput = {
@@ -330,7 +338,8 @@ export class ContaxisEngine extends BasicCompactionEngine {
           agent.session !== session ||
           !sameSessionKey(sessionKey, sessionKeyFromHeader(session.header, session.inheritedEventCount)) ||
           !sameSurface(session, surface) ||
-          session.seq !== baseSeq
+          changed ||
+          session.seq !== nextSeq
         ) {
           throw error('changed', 'The Contaxis compaction basis changed before commit')
         }
@@ -353,6 +362,8 @@ export class ContaxisEngine extends BasicCompactionEngine {
           : new ManualCompactionError('summary', 'Contaxis failed to compile a local handoff', { cause })
       operation.controller.abort(refused)
       throw refused
+    } finally {
+      stop()
     }
   }
 }
