@@ -1,8 +1,11 @@
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { expect, it } from 'vitest'
 import { measureCapacityBudget, type CapacityBudget } from '../../src/dsh/capacity-budget'
 import { capacityPresets, withCapacityFixture } from '../support/capacity-fixture'
 import { send } from '../support/dsh-fixture'
+import { readFileThroughAgent } from '../support/read-fixture'
 
 it('matches the first normal DSH request and reprices admitted text, route and reserve once after reopening', async () => {
   await withCapacityFixture(async ({ ctx, create, resume, model }) => {
@@ -81,5 +84,66 @@ it('prices a real failed attempt without recharging the logged input or requesti
     expect(measured?.inputTokens).toBe(model.requests[0].estimatedInputTokens)
     const log = await agent.session.readEvents()
     expect(log.filter((event) => event.type === 'user/message' && event.data.source.kind === 'user')).toHaveLength(1)
+  })
+})
+
+it('previews first-time natural inputs and tool results once per logical request, then restores confirmed growth from JSONL', async () => {
+  await withCapacityFixture(async ({ ctx, create, resume, model, workspace }) => {
+    const { createGrowthTracker } = await import('../../src/dsh/growth')
+    const tracker = createGrowthTracker(ctx, { maxAgeTurns: 2 })
+    const handle = await create('growth-real-retry', capacityPresets.local)
+    const { agent } = handle
+    const previews: { turn: number; step: number; samples: readonly number[] }[] = []
+    const pre = ctx.on('agent/pre-step', async (input, next) => {
+      const decision = await next()
+      if (input.agent !== agent || decision.kind !== 'enter') return decision
+      const budget = await measureCapacityBudget({ agent, signal: input.signal, admitted: decision.messages, target: input.modelSelection })
+      if (budget) {
+        const samples = await tracker.preview(agent, input.signal, input, budget, decision.messages)
+        previews.push({ turn: input.turn, step: input.step, samples })
+      }
+      return decision
+    })
+    let retried: readonly number[] | undefined
+    const errors = ctx.on('agent/request-error', async (input, next) => {
+      if (input.agent !== agent || retried !== undefined) return next()
+      const budget = await measureCapacityBudget({ agent, signal: input.signal, admitted: [], phase: 'request-error' })
+      if (!budget) return next()
+      retried = await tracker.preview(agent, input.signal, input, budget, [])
+      return { kind: 'retry' }
+    })
+
+    model.enqueue(agent, { outcome: 'overflow' }, { outcome: 'answer' })
+    await send(agent, 'Initial prompt stays one sample across retry')
+    expect(retried).toEqual(previews[0].samples)
+    expect(retried).toHaveLength(1)
+    expect(model.requests).toHaveLength(2)
+    const first = await tracker.read(agent, new AbortController().signal)
+    expect(first?.samples).toEqual(retried)
+    errors()
+
+    await send(agent, 'Second, independent prompt')
+    await writeFile(join(workspace, 'growth-evidence.txt'), 'Fresh tool evidence that was absent from the previous request')
+    await readFileThroughAgent(model, agent, { file_path: 'growth-evidence.txt' })
+    const toolPreview = previews.find(({ turn, step }) => turn === 3 && step === 2)
+    expect(toolPreview?.samples).toHaveLength(3)
+    expect(toolPreview?.samples.at(-1)).toBeGreaterThan(0)
+    const confirmed = await tracker.read(agent, new AbortController().signal)
+    expect(confirmed?.samples).toEqual(toolPreview?.samples)
+    pre()
+
+    await ctx.sessions.flush(agent.session)
+    const id = agent.session.id
+    await handle.dispose()
+    const reopened = await resume(id, capacityPresets.local)
+    const tracked = createGrowthTracker(ctx, { maxAgeTurns: 2 })
+    expect(await tracked.read(reopened.agent, new AbortController().signal)).toEqual(confirmed)
+    const signal = new AbortController().signal
+    const budget = (await measureCapacityBudget({ agent: reopened.agent, signal, admitted: [] }))!
+    expect(await tracked.preview(reopened.agent, signal, { turn: 6, step: 1 }, budget, [])).toEqual([])
+    model.setRoute('new-growth-route', { contextWindow: 1900 })
+    reopened.agent.model.select({ provider: 'fixture', model: 'new-growth-route' })
+    const switched = (await measureCapacityBudget({ agent: reopened.agent, signal, admitted: [] }))!
+    expect(await tracked.preview(reopened.agent, signal, { turn: 4, step: 1 }, switched, [])).toEqual([])
   })
 })

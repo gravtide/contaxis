@@ -12,6 +12,8 @@ export interface CutNode {
 }
 
 export interface SafeCut {
+  /** Optional for caller-constructed ranges; enumerated ranges expose a constant-time count. */
+  readonly removedCount?: number
   readonly kind: 'user-turn' | 'tool-group'
   readonly startSeq: number
   readonly endSeq: number
@@ -39,15 +41,24 @@ export function enumerateSafeCuts(nodes: readonly CutNode[], startIndex: number,
     if (!boundary || unsafeBefore || (boundary === 'tool-group' && !hard)) continue
     const cut = {
       kind: boundary,
+      removedCount: index - startIndex,
       startSeq: order[startIndex],
       endSeq: order[index - 1],
-      removed: order.slice(startIndex, index),
-      retained: [...order.slice(0, startIndex), ...order.slice(index)],
+      get removed() {
+        return order.slice(startIndex, index)
+      },
+      get retained() {
+        return [...order.slice(0, startIndex), ...order.slice(index)]
+      },
     }
     if (boundary === 'user-turn') turns.push(cut)
     else tools.push(cut)
   }
   return [...turns, ...tools]
+}
+
+function prefixSize(cut: SafeCut): number {
+  return cut.removedCount ?? cut.removed.length
 }
 
 export interface CompiledCut<T> {
@@ -81,11 +92,11 @@ export async function selectSafeCut<T>(
   const seen = new Set<number>()
   for (const kind of ['user-turn', 'tool-group'] as const) {
     if (kind === 'tool-group' && !pressure.hard) break
-    const group = cuts.filter((cut) => cut.kind === kind).sort((a, b) => a.removed.length - b.removed.length)
+    const group = cuts.filter((cut) => cut.kind === kind).sort((a, b) => prefixSize(a) - prefixSize(b))
     const fits = new Map<number, Selected>()
     for (const cut of group) {
-      if (seen.has(cut.removed.length)) continue
-      seen.add(cut.removed.length)
+      if (seen.has(prefixSize(cut))) continue
+      seen.add(prefixSize(cut))
       const candidates = await compile(cut)
       if (options.signal?.aborted) return { kind: 'cancelled' }
       for (const candidate of candidates) {
