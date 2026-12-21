@@ -368,15 +368,16 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     }
 
     const dispose = engine.bindPolicy(agent, {
+      async prepareManual(input) {
+        const recall = await options.recallPlan?.(agent, input.signal)
+        if (options.recallPlan && !recall) throw new ManualCompactionError('changed', 'Contaxis could not verify the protected recall ranges')
+        const locks = recall?.protectedSeqs ?? []
+        manualRecallLocks.set(agent, locks)
+        await verifyPresentedPages(ctx, agent, ctx.contaxisHost.read(input.session), new Set([...options.retainedReadSeqs(agent), ...locks]))
+      },
       canCommit,
       async compile(input) {
         if (!canCommit(input)) return undefined
-        if (input.trigger === 'manual' && options.recallPlan) {
-          const recall = await options.recallPlan(agent, input.signal)
-          if (!recall) return undefined
-          manualRecallLocks.set(agent, recall.protectedSeqs)
-          if (!canCommit(input)) return undefined
-        }
         let handoff = input.trigger === 'manual' ? undefined : pending.get(agent)?.handoff
         if (!handoff) {
           const removed = new Set(input.shadowedSeqs)
