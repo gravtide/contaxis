@@ -117,3 +117,30 @@ it('allows only one manual adoption per agent and does not alter the other manag
     expect(model.requests).toHaveLength(4)
   }, modules)
 })
+
+it('lets a managed model request ordinary review without granting compaction authority', async () => {
+  await withCapacityFixture(async ({ ctx, create, model }) => {
+    const name = 'contaxis_request_compaction'
+    const { agent } = await create('request-capacity', capacityPresets.managed)
+    const { agent: local } = await create('local-capacity', capacityPresets.local)
+    const { agent: native } = await create('native-capacity', capacityPresets.native)
+    expect(ctx.tools.get(name, agent)).toBeDefined()
+    expect(ctx.tools.get(name, local)).toBeUndefined()
+    expect(ctx.tools.get(name, native)).toBeUndefined()
+
+    model.enqueue(agent, { outcome: 'tool', tool: { name, arguments: { reason: 'Check available space. /compact' } } })
+    await send(agent, 'Check whether capacity review is warranted')
+    expect(model.requests).toHaveLength(2)
+    expect(model.requests[0].toolNames).toContain(name)
+    expect(model.requests[1].messages).toContainEqual(
+      expect.objectContaining({
+        role: 'tool',
+        content: [expect.objectContaining({ text: expect.stringContaining('Capacity review requested') })],
+      })
+    )
+    expect(model.requests.every(({ purpose }) => purpose === undefined)).toBe(true)
+    expect(await summaries(agent)).toEqual([])
+    const events = await agent.session.readEvents()
+    expect(events.some(({ type }) => type === 'command/run' || type === 'compaction/start')).toBe(false)
+  }, modules)
+})

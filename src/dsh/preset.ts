@@ -1,4 +1,4 @@
-import type { Context, Plugin } from '@deepseek-ai/cordis'
+import { Context, type Plugin } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
@@ -67,6 +67,69 @@ function formatInspect(view: ReadView): string {
   return [`Visible nodes ${nodes.length} of ${snapshot.visible.length} at revision ${snapshot.revision}.`, ...rows].join('\n')
 }
 
+async function installCapacityRequestTool(ctx: Context, canManage: (agent: Agent) => boolean) {
+  const api = await import('@deepseek-ai/dsh-tools').catch(() => undefined)
+  if (!api) return undefined
+  const requested = new WeakSet<Agent>()
+  const installed = new Map<Agent, () => void>()
+  const name = 'contaxis_request_compaction'
+  const tool = api.defineTool({
+    name,
+    description: 'Request an ordinary capacity review at the next model step. This does not force compaction.',
+    host: 'independent',
+    parameters: { reason: { type: 'string', required: true, description: 'Brief reason for checking capacity.' } },
+    output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
+    async execute({ reason }, { agent, toolStep, parent, signal }) {
+      if (!agent || !canManage(agent) || toolStep?.agent !== agent || parent || signal.aborted || !installed.has(agent)) {
+        return 'Capacity review is unavailable for this call.'
+      }
+      if (!reason.trim() || reason.length > 400) return 'Provide a brief reason of at most 400 characters.'
+      if (requested.has(agent)) return 'Capacity review is already requested for the next normal step.'
+      requested.add(agent)
+      return 'Capacity review requested for the next normal step, subject to pressure and protection checks.'
+    },
+  })
+
+  function release(agent: Agent) {
+    installed.get(agent)?.()
+    installed.delete(agent)
+    requested.delete(agent)
+  }
+
+  function register(agent: Agent) {
+    if (!canManage(agent)) {
+      release(agent)
+      return
+    }
+    if (installed.has(agent)) return
+    try {
+      const tools = agent.ctx.get('tools')
+      if (!tools || tools.get(name, agent)) return
+      installed.set(agent, tools.register(tool))
+    } catch {
+      // An unavailable tool registry leaves the ordinary Agent unchanged.
+    }
+  }
+
+  ctx.on('agent/created', ({ agent }) => {
+    register(agent)
+  })
+  ctx.effect(() => ctx[Context.root].on('agent/disposed', ({ agent }) => release(agent)))
+  ctx.effect(() =>
+    ctx[Context.root].on('session/event', (session, event) => {
+      const agent = ctx.get('agents')?.get(session.id)
+      if (agent?.session !== session) return
+      if (event.type === 'agent-preset/selected') register(agent)
+      if (event.type === 'step/start') requested.delete(agent)
+    })
+  )
+  ctx.effect(() => () => {
+    for (const agent of installed.keys()) release(agent)
+  })
+  for (const agent of ctx.get('agents')?.list() ?? []) register(agent)
+  return (agent: Agent) => requested.has(agent)
+}
+
 export async function apply(ctx: Context, config: PresetConfig = {}): Promise<void> {
   const host = ctx.contaxisHost
   const preset = host.attachPreset()
@@ -76,6 +139,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
   const canManage = (agent: Agent) => accessFor(agent).status === 'ready'
   let manage: ReturnType<typeof createLocalManagement> | undefined
   let capacity: ReturnType<typeof import('./capacity').createCapacityManagement> | undefined
+  let reviewRequested: Awaited<ReturnType<typeof installCapacityRequestTool>>
   ctx.effect(() => preset.dispose)
   ctx.on('agent/pre-step', async ({ agent, turn, step, signal, messages, modelSelection }, next) => {
     const decision = await next()
@@ -102,6 +166,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
         protects: (agent, input) => recall.protects(agent) || local.protects(agent, input),
         retainedReadSeqs: local.retainedReadSeqs,
       })
+      reviewRequested = await installCapacityRequestTool(ctx, (agent) => accessFor(agent).engine instanceof engine)
     }
   }
   ctx.commands.register({
@@ -143,6 +208,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
         const issue = recall?.lastIssue(agent)
         const rows = [status]
         if (capacityEnabled) rows.push(capacity?.status(agent) ?? 'Capacity management blocked: controlled engine unavailable.')
+        if (reviewRequested?.(agent)) rows.push('Capacity review requested for the next normal step.')
         if (issue) rows.push('Recall blocked: ' + issue)
         return { kind: 'success', text: rows.join('\n') }
       }
