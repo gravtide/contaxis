@@ -27,6 +27,7 @@ function outermost<K extends Waterfall>(
   let revision = 0
   let globalPrepend = 0
   let boundAt = 0
+  let binding = false
   let listener: Events[K] | undefined
   let unbind: (() => boolean) | undefined
 
@@ -37,7 +38,7 @@ function outermost<K extends Waterfall>(
   ctx.on(
     'internal/listener',
     function (name, _listener, options: unknown) {
-      if (name !== event) return
+      if (name !== event || (binding && this.fiber === ctx.fiber)) return
       const flags = options as { prepend?: boolean; global?: boolean } | undefined
       if (options !== true && flags?.prepend !== true) return
       const key = scopeOf(this)
@@ -49,10 +50,15 @@ function outermost<K extends Waterfall>(
 
   function bind() {
     if (!listener) return
-    const unsubscribe = ctx.on(event, listener, { prepend: true })
-    unbind?.()
-    unbind = unsubscribe
-    boundAt = revision
+    binding = true
+    try {
+      const unsubscribe = ctx.on(event, listener, { prepend: true })
+      unbind?.()
+      unbind = unsubscribe
+      boundAt = revision
+    } finally {
+      binding = false
+    }
   }
 
   ctx.on('internal/dispatch', (mode, name, args, carrier) => {

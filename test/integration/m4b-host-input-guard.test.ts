@@ -91,6 +91,7 @@ function guardedPreset() {
     consumed,
     modules: {
       engine: Engine,
+      bindPresetPolicy: false,
       preset: {
         ...preset,
         async apply(ctx: Context, config: NonNullable<Parameters<typeof preset.apply>[1]>) {
@@ -202,5 +203,29 @@ it('discards a cancelled batch and consumes the next genuine request only', asyn
     await send(agent, 'Continue normally.')
     expect(consumed.map(({ input }) => input.text)).toEqual(['Continue normally.'])
     expect(model.requests).toHaveLength(1)
+  }, modules)
+})
+
+it('keeps an in-flight request valid when a sibling rebinds the shared preset listener', async () => {
+  const { consumed, modules } = guardedPreset()
+  await withCapacityFixture(async ({ ctx, create }) => {
+    const { agent } = await create('guard-first-sibling', capacityPresets.managed)
+    const { agent: sibling } = await create('guard-second-sibling', capacityPresets.managed)
+    let offSibling: (() => boolean) | undefined
+    const off = ctx.on('agent/request', async ({ agent: subject }, next) => {
+      const result = await next()
+      if (subject === agent) {
+        offSibling = sibling.ctx.on('agent/request', (_request, proceed) => proceed(), { prepend: true })
+        await send(sibling, 'Sibling request.')
+      }
+      return result
+    })
+    try {
+      await send(agent, query)
+      expect(consumed.map(({ input }) => input.text)).toEqual(['Sibling request.', query])
+    } finally {
+      offSibling?.()
+      off()
+    }
   }, modules)
 })

@@ -196,7 +196,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
     }
     if (input && capacity && recall && manage) {
       try {
-        const located = await manage.locateAutomatic(agent, turn, input, signal)
+        const located = await manage.locateAutomatic(agent, { turn, step }, input, signal)
         if (located?.valid()) await recall.stageAutomatic(agent, { turn, step, input: decision.messages, ...located }, signal)
       } catch (error) {
         ctx.logger.debug('Contaxis could not verify automatic read recovery for the current step.', error)
@@ -297,9 +297,13 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
       const historicalRanges =
         tools && history ? history.locations.slice(0, 3).map((location) => tools.describe({ ...location, missing: location.missing.slice(0, 3) })) : []
       const issue = recall?.lastIssue(agent)
+      const lookup = manage?.lastReadLookupIssue(agent)
+      const lookupRows = lookup ? ['Automatic read lookup: ' + lookup] : []
       return {
         kind: 'success',
-        text: [text, ...ranges, ...historicalRanges, ...memory, ...(history?.memory ?? []), ...(issue ? ['Recall blocked: ' + issue] : [])].join('\n'),
+        text: [text, ...ranges, ...historicalRanges, ...memory, ...(history?.memory ?? []), ...lookupRows, ...(issue ? ['Recall blocked: ' + issue] : [])].join(
+          '\n'
+        ),
       }
     },
   })
