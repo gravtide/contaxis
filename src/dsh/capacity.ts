@@ -374,6 +374,7 @@ export interface RecallPlan {
   readonly recallTokens: number
   readonly protectedSeqs: readonly number[]
   readonly required?: readonly SourceSpan[]
+  readonly releaseAutomatic?: () => boolean
 }
 
 export interface CapacityOptions {
@@ -847,7 +848,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         if (!signal.aborted && owns()) admissionErrors.delete(agent)
         return
       }
-      const recall = await options.recallPlan?.(agent, signal)
+      let recall = await options.recallPlan?.(agent, signal)
       if (options.recallPlan && !recall) {
         blocked.set(agent, 'Capacity planning could not verify the recall budget and its protected sources.')
       }
@@ -864,14 +865,36 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         )
       if (switching && hard) conflict = noFit()
       const samples = await growth.preview(agent, signal, step, base, step.admitted)
-      // The admitted recall may create pressure. A cut still needs positive savings,
-      // verified original evidence, and a safe retained view even if recall never sends.
+      // An explicit recall reserves space. Automatic recall locks its source while
+      // selecting history and can spend only the headroom left by this admission.
       if (!options.recallPlan || recall) {
-        const pressure = assessPressure(before, samples)
-        const result = await manageHistory(agent, step, signal, engine, before, pressure, switching ? 'model-switch' : 'pressure', measure, recall)
-        let budget = result.budget
-        if (hard && (result.kind === 'no-safe-cut' || (result.kind === 'adopted' && budget.U > budget.B))) {
-          budget = (await pageFirstResults(agent, step, signal, engine, budget, measure, recall)) ?? budget
+        const recover = async (budget: CapacityBudget) => {
+          const pressure = assessPressure(budget, samples)
+          const result = await manageHistory(agent, step, signal, engine, budget, pressure, switching ? 'model-switch' : 'pressure', measure, recall)
+          let after = result.budget
+          if (pressure.kind === 'evaluate' && pressure.hard && (result.kind === 'no-safe-cut' || (result.kind === 'adopted' && after.U > after.B))) {
+            after = (await pageFirstResults(agent, step, signal, engine, after, measure, recall)) ?? after
+          }
+          return { ...result, budget: after }
+        }
+        const { kind, budget: protectedBudget } = await recover(before)
+        let budget = protectedBudget
+        if (
+          hard &&
+          budget.U > budget.B &&
+          kind !== 'unverified' &&
+          !signal.aborted &&
+          owns() &&
+          session.seq === budget.measurement.logRevision &&
+          recall?.releaseAutomatic?.()
+        ) {
+          recall = await options.recallPlan?.(agent, signal)
+          if (recall) {
+            const afterRelease = await measure()
+            if (afterRelease && !signal.aborted && owns()) {
+              budget = (await recover(afterRelease)).budget
+            }
+          }
         }
         if (budget.U <= budget.B) {
           conflict = undefined

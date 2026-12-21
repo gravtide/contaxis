@@ -1,41 +1,28 @@
 import type { Context, Events } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
-import { createUserMessage, type LlmCallConfig, type ToolResultMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { createUserMessage, type LlmCallConfig, type UserMessage } from '@deepseek-ai/dsh-llm'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { isDeepStrictEqual } from 'node:util'
-import {
-  formatRecallSpan,
-  inOwnSession,
-  parseRecallInput,
-  readOriginalCall,
-  readRecallEvent,
-  readRecallOriginal,
-  recallRequest,
-  recallSourceKind,
-  validVisibleSpan,
-} from '../recovery/recall'
+import { historyTransfer } from '../recovery/evidence'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { formatRecallSpan, inOwnSession, parseRecallInput, readRecallEvent, recallRequest, recallSourceKind } from '../recovery/recall'
 import type { SessionSnapshot } from '../session/projection'
 import { sessionKeyFromHeader } from '../session/session-log'
 import { mergeSourceSpans, sameSessionKey, subtractSourceSpans, type ScopedSourceSpan, type SourceSpan } from '../session/sources'
-import { assessRecallBudget, recallTokenDelta, resolveRecallBudget, type RecallPrice } from './recall-budget'
-import { readToolReplacement, replaceToolResult, type ToolReplacementSource } from './tool-replacement'
-
-type ToolResult = SessionEvent<'tool/result'>
-type Original = NonNullable<Awaited<ReturnType<typeof readRecallOriginal>>>
-
-type Inspection =
-  | { kind: 'visible'; seq: number; presented: boolean; representative?: number }
-  | { kind: 'missing'; reason: string; gaps?: readonly SourceSpan[]; retired?: boolean }
-  | {
-      kind: 'replace'
-      generation: number
-      original: Original
-      current: ToolResult
-      message: ToolResultMessage
-      visible: ScopedSourceSpan[]
-      provenance: ToolReplacementSource
-    }
+import { sameRoute } from './capacity-budget'
+import {
+  assessAutomaticRecallBudget,
+  assessRecallBudget,
+  measureAutomaticRecallBudget,
+  recallTokenDelta,
+  resolveRecallBudget,
+  unknownRecallBudget,
+  type RecallPrice,
+} from './recall-budget'
+import { inspectRecall } from './automatic-recall-position'
+import { extendRecall, recallDifference, recallMessage, withRecallWrite, type RecallWrite } from './automatic-recall-render'
+import { readToolReplacement, replaceToolResults } from './tool-replacement'
 
 function missing(reference: ScopedSourceSpan, reason: string, gaps: readonly SourceSpan[] = [reference.span]) {
   return { kind: 'error' as const, text: `Unavailable ${gaps.map(formatRecallSpan).join(', ')}. ${reason}` }
@@ -56,130 +43,6 @@ function queueRecall(agent: Agent, reference: ScopedSourceSpan): void {
   )
 }
 
-/** Walk only replacements with Contaxis provenance for the same tool result. */
-async function findReplacementSource(session: Session, current: ToolResult, seq: number): Promise<ToolReplacementSource | undefined> {
-  let event = current
-  let latest: ToolReplacementSource | undefined
-  while (event.seq > seq && event.surfaceOp !== 'append') {
-    const { startSeq, endSeq } = event.surfaceOp
-    if (
-      startSeq !== endSeq ||
-      startSeq < seq ||
-      startSeq >= event.seq ||
-      !event.sourceEventSeqs?.includes(startSeq) ||
-      event.data.message.id !== current.data.message.id ||
-      event.data.message.toolCallId !== current.data.message.toolCallId ||
-      event.data.message.isError !== false ||
-      event.data.turn !== current.data.turn ||
-      event.data.step !== current.data.step
-    )
-      return undefined
-
-    const source = await readToolReplacement(session, event)
-    if (source?.originalSeq !== seq) return undefined
-    latest ??= source
-    if (startSeq === seq) return latest
-    const previous = await readRecallEvent(session, startSeq)
-    if (previous?.type !== 'tool/result') return undefined
-    event = previous
-  }
-}
-
-async function inspect(ctx: Context, agent: Agent, reference: ScopedSourceSpan): Promise<Inspection> {
-  const { session } = agent
-  const { span } = reference
-  const view = ctx.get('contaxisHost')?.read(session)
-  const snapshot = view?.snapshot
-  if (!snapshot || snapshot.uncertain || !inOwnSession(session, reference) || !sameSessionKey(snapshot.key, reference.session)) {
-    return { kind: 'missing', reason: 'The current session does not have a verified source view.' }
-  }
-  const { contentGeneration: generation } = session.surface
-  const nodes = snapshot.visible.filter(({ empty }) => !empty)
-  const messages = session.deriveMessages()
-  const originalIndex = nodes.findIndex(({ seq }) => seq === span.seq)
-  if (originalIndex >= 0) {
-    const node = nodes[originalIndex]
-    const message = messages[originalIndex]
-    const block = message?.content[span.block]
-    if (
-      node.replaced.length === 0 &&
-      message?.role === 'tool' &&
-      message.id === node.messageId &&
-      message.isError === false &&
-      message.toolCallId === message.source.callId &&
-      block?.type === 'text' &&
-      validVisibleSpan(block.text, reference) &&
-      (await readOriginalCall(session, node.seq, node.sources, message.toolCallId))
-    ) {
-      if (generation === session.surface.contentGeneration) {
-        const receipt = view?.presented.get(span.seq)
-        const remains = subtractSourceSpans(reference, receipt?.original.map(({ span }) => ({ session: reference.session, span })) ?? [])
-        return { kind: 'visible', seq: span.seq, presented: remains?.length === 0 }
-      }
-      return { kind: 'missing', reason: 'The source view changed during verification. Retry the recall.' }
-    }
-    return { kind: 'missing', reason: 'The requested range is not an original tool-result text span.' }
-  }
-
-  const index = nodes.findIndex((node) => node.role === 'tool' && node.replaced.length === 1 && node.sources.includes(span.seq))
-  if (index < 0) {
-    const original = await readRecallOriginal(session, reference)
-    return {
-      kind: 'missing',
-      retired: Boolean(original),
-      reason: original
-        ? 'The original is in the log, but there is no verified replacement position for it in the model view.'
-        : 'The exact original tool result could not be verified in this session log.',
-    }
-  }
-  const message = messages[index]
-  const current = await readRecallEvent(session, nodes[index].seq)
-  const provenance = current?.type === 'tool/result' ? await findReplacementSource(session, current, span.seq) : undefined
-  if (message.role !== 'tool' || current?.type !== 'tool/result' || current.data.message !== message || !provenance) {
-    return { kind: 'missing', reason: 'The visible replacement does not have a verified pruning history for this result.' }
-  }
-  const callIndex = messages.findIndex(
-    (candidate) => candidate.role === 'assistant' && candidate.content.some((block) => block.type === 'tool-call' && block.id === message.toolCallId)
-  )
-  const assistant = callIndex >= 0 && callIndex < index ? await readRecallEvent(session, nodes[callIndex].seq) : undefined
-  if (assistant?.type !== 'assistant/message' || assistant.data.turn !== current.data.turn || assistant.data.step !== current.data.step) {
-    return { kind: 'missing', reason: 'The original model tool call no longer has a verified position in the model view.' }
-  }
-
-  const visible = provenance.retained.map((span) => ({ session: reference.session, span }))
-  const remains = subtractSourceSpans(reference, visible)
-  if (generation !== session.surface.contentGeneration) {
-    return { kind: 'missing', reason: 'The source view changed during verification. Retry the recall.' }
-  }
-  // M1 emits this receipt only after the exact visible replacement message
-  // matches the request and the attempt returns normally.
-  if (remains?.length === 0) {
-    return { kind: 'visible', seq: current.seq, presented: view?.presented.has(current.seq) === true, representative: provenance.representativeSeq }
-  }
-  const original = await readRecallOriginal(session, reference)
-  if (
-    !original ||
-    original.event.data.message.id !== message.id ||
-    original.event.data.message.toolCallId !== message.toolCallId ||
-    !assistant.data.message.content.some(
-      (block) =>
-        block.type === 'tool-call' &&
-        block.id === message.toolCallId &&
-        block.name === original.call.data.name &&
-        block.arguments === original.call.data.arguments
-    )
-  ) {
-    return { kind: 'missing', reason: 'The uncovered original text could not be verified in this session log.', gaps: remains }
-  }
-  if (generation !== session.surface.contentGeneration) {
-    return { kind: 'missing', reason: 'The source view changed during verification. Retry the recall.' }
-  }
-  if (!agent.ctx.get('tools')?.get(original.call.data.name, agent)) {
-    return { kind: 'missing', reason: 'The original tool is unavailable in this agent scope.', gaps: remains }
-  }
-  return { kind: 'replace', generation, original, current, message, visible, provenance }
-}
-
 /** Describe verified ranges for recent visible replacements without returning source text. */
 export async function inspectRecallRanges(ctx: Context, agent: Agent, snapshot: SessionSnapshot): Promise<string[]> {
   if (snapshot.uncertain) return []
@@ -198,7 +61,7 @@ export async function inspectRecallRanges(ctx: Context, agent: Agent, snapshot: 
     for (const [block, content] of original.data.message.content.entries()) {
       if (content.type !== 'text' || !content.text) continue
       const span = { seq: original.seq, block, start: 0, end: Array.from(content.text).length }
-      const result = await inspect(ctx, agent, { session: snapshot.key, span })
+      const result = await inspectRecall(ctx, agent, { session: snapshot.key, span })
       if (result.kind !== 'missing') ranges.push(formatRecallSpan(span))
       if (ranges.length === 3) break
     }
@@ -210,6 +73,8 @@ export async function inspectRecallRanges(ctx: Context, agent: Agent, snapshot: 
 export interface RecallCapacityDemand {
   readonly recallTokens: number
   readonly protectedSeqs: readonly number[]
+  /** Release pre-step automatic locks only if hard pressure cannot be resolved with them. */
+  readonly releaseAutomatic?: () => boolean
 }
 
 export interface AutomaticRecallStep {
@@ -222,9 +87,23 @@ export interface AutomaticRecallStep {
 
 interface StagedAutomaticRecall {
   readonly position: AutomaticRecallStep
+  readonly session: Session
+  readonly selection: Readonly<ModelSelection>
+  readonly read: ToolDefinition
   readonly references: readonly ScopedSourceSpan[]
   readonly signal: AbortSignal
   readonly locks: Set<number>
+  attempted: boolean
+}
+
+interface AutomaticIssue {
+  readonly span: SourceSpan
+  readonly text: string
+  readonly retired?: true
+}
+
+function sameSelection(before: ModelSelection, current: Readonly<ModelSelection> | undefined) {
+  return sameRoute(before, current) && before.reasoningEffort === current?.reasoningEffort
 }
 
 type RecallCapacityPreview = (agent: Agent, recallTokens: number, protectedSeqs: readonly number[], signal: AbortSignal) => Promise<boolean>
@@ -245,6 +124,8 @@ export function createRecallHandler(
   const admittedRecalls = new WeakMap<Agent, { position?: { turn: number; step: number; input: readonly UserMessage[] }; references: ScopedSourceSpan[] }>()
   const budgetIssues = new WeakMap<Agent, string>()
   const automatic = new WeakMap<Agent, StagedAutomaticRecall>()
+  const automaticIssues = new WeakMap<Agent, { batch: StagedAutomaticRecall; generation: number; issues: AutomaticIssue[]; refresh: boolean }>()
+  const blockedPrices = new WeakMap<Session, Map<string, number>>()
   const protectedView = new WeakMap<
     Agent,
     {
@@ -274,9 +155,18 @@ export function createRecallHandler(
     ...(admittedRecalls.get(agent)?.references ?? []),
   ]
 
-  function currentAutomatic(agent: Agent, batch = automatic.get(agent)): batch is StagedAutomaticRecall {
+  function currentAutomatic(agent: Agent, batch: StagedAutomaticRecall | undefined): batch is StagedAutomaticRecall {
     try {
-      return !!batch && automatic.get(agent) === batch && owns(agent) && !batch.signal.aborted && batch.position.valid()
+      return (
+        !!batch &&
+        automatic.get(agent) === batch &&
+        agent.session === batch.session &&
+        owns(agent) &&
+        sameSelection(batch.selection, agent.model.current()) &&
+        !batch.signal.aborted &&
+        agent.ctx.get('tools')?.get('read', agent) === batch.read &&
+        batch.position.valid()
+      )
     } catch {
       return false
     }
@@ -285,19 +175,31 @@ export function createRecallHandler(
   async function stageAutomatic(agent: Agent, position: AutomaticRecallStep, signal: AbortSignal): Promise<void> {
     if (!canFitRecall || !position.spans.length || signal.aborted || !owns(agent)) return
     const { session } = agent
+    const selection = agent.model.current()
+    const read = agent.ctx.get('tools')?.get('read', agent)
+    if (!selection || !read) return
     const key = sessionKeyFromHeader(session.header, session.inheritedEventCount)
     const references = mergeSourceSpans(
       key,
       position.spans.filter((span) => inOwnSession(session, { session: key, span })).map((span) => ({ session: key, span: { ...span } }))
     ).map((span) => ({ session: key, span }))
     if (!references.length) return
-    const batch = { position: { ...position, input: [...position.input] }, references, signal, locks: new Set<number>() }
+    const batch = {
+      position: { ...position, input: [...position.input] },
+      session,
+      selection: { ...selection },
+      read,
+      references,
+      signal,
+      locks: new Set<number>(),
+      attempted: false,
+    }
     automatic.set(agent, batch)
     const generation = session.surface.contentGeneration
     for (const reference of references) {
       if (!currentAutomatic(agent, batch) || generation !== session.surface.contentGeneration) break
       try {
-        const prepared = await inspect(ctx, agent, reference)
+        const prepared = await inspectRecall(ctx, agent, reference, true)
         if (!currentAutomatic(agent, batch) || generation !== session.surface.contentGeneration) break
         if (prepared.kind === 'missing') continue
         batch.locks.add(reference.span.seq)
@@ -311,16 +213,14 @@ export function createRecallHandler(
     if (generation !== session.surface.contentGeneration && automatic.get(agent) === batch) automatic.delete(agent)
   }
 
-  function lockedSeqs(agent: Agent, additional: readonly ScopedSourceSpan[] = []): readonly number[] | undefined {
+  function manualLockedSeqs(agent: Agent, additional: readonly ScopedSourceSpan[] = []): readonly number[] | undefined {
     if (!owns(agent)) return undefined
     const held = protectedView.get(agent)?.nodes
     const references = [...pending(agent), ...additional]
-    const batch = automatic.get(agent)
-    const stagedLocks = currentAutomatic(agent, batch) ? batch.locks : []
-    if (!held?.size && !references.length) return [...stagedLocks]
+    if (!held?.size && !references.length) return []
     const snapshot = ctx.get('contaxisHost')?.read(agent.session).snapshot
     if (!snapshot || snapshot.uncertain) return undefined
-    const locked = new Set(stagedLocks)
+    const locked = new Set<number>()
     for (const [original, { current, representative }] of held ?? []) {
       if (!snapshot.visible.some(({ seq }) => seq === current)) return undefined
       locked.add(original)
@@ -338,16 +238,36 @@ export function createRecallHandler(
     return [...locked]
   }
 
+  function lockedSeqs(agent: Agent): readonly number[] | undefined {
+    const manual = manualLockedSeqs(agent)
+    const staged = automatic.get(agent)
+    return manual && currentAutomatic(agent, staged) ? [...new Set([...manual, ...staged.locks])] : manual
+  }
+
+  function demand(agent: Agent, recallTokens: number, manual: readonly number[]): RecallCapacityDemand {
+    const staged = automatic.get(agent)
+    if (!currentAutomatic(agent, staged) || !staged.locks.size) return { recallTokens, protectedSeqs: manual }
+    return {
+      recallTokens,
+      protectedSeqs: [...new Set([...manual, ...staged.locks])],
+      releaseAutomatic() {
+        if (automatic.get(agent) !== staged || !staged.locks.size) return false
+        staged.locks.clear()
+        return true
+      },
+    }
+  }
+
   async function recallPlan(agent: Agent, signal: AbortSignal): Promise<RecallCapacityDemand | undefined> {
-    const protectedSeqs = lockedSeqs(agent)
+    const protectedSeqs = manualLockedSeqs(agent)
     if (!protectedSeqs || signal.aborted) return undefined
     const batch = admittedRecalls.get(agent)
-    if (!batch?.position) return { recallTokens: 0, protectedSeqs }
+    if (!batch?.position) return demand(agent, 0, protectedSeqs)
     const generation = agent.session.surface.contentGeneration
     const prices = new Map<number, RecallPrice>()
     const representatives = new Set<number>()
     for (const reference of batch.references) {
-      const prepared = await inspect(ctx, agent, reference)
+      const prepared = await inspectRecall(ctx, agent, reference)
       if (prepared.kind === 'missing') return undefined
       if (prepared.kind !== 'replace') continue
       const remaining = subtractSourceSpans(reference, prepared.visible)
@@ -363,11 +283,11 @@ export function createRecallHandler(
       signal.aborted ||
       admittedRecalls.get(agent) !== batch ||
       generation !== agent.session.surface.contentGeneration ||
-      !isDeepStrictEqual(protectedSeqs, lockedSeqs(agent))
+      !isDeepStrictEqual(protectedSeqs, manualLockedSeqs(agent))
     )
       return undefined
     const recallTokens = recallTokenDelta(agent, [...prices.values()])
-    if (recallTokens !== undefined) return { recallTokens, protectedSeqs: [...new Set([...protectedSeqs, ...representatives])] }
+    if (recallTokens !== undefined) return demand(agent, recallTokens, [...new Set([...protectedSeqs, ...representatives])])
   }
 
   ctx.on('agent/inbox/claimed', ({ agent, message }) => {
@@ -413,13 +333,34 @@ export function createRecallHandler(
     })
   })
   ctx.on('session/event', (session, event) => {
-    if (event.type !== 'turn/end' && event.type !== 'step/end') return
+    if (
+      event.type !== 'turn/start' &&
+      event.type !== 'turn/end' &&
+      event.type !== 'step/end' &&
+      event.type !== 'agent-preset/selected' &&
+      event.type !== 'model/selection' &&
+      event.type !== 'tool/result'
+    )
+      return
     const agent = ctx.get('agents')?.get(session.id)
     if (agent?.session !== session) return
+    if (event.type === 'turn/start' || event.type === 'agent-preset/selected' || event.type === 'model/selection') {
+      automatic.delete(agent)
+      automaticIssues.delete(agent)
+      return
+    }
+    if (event.type === 'tool/result' && event.surfaceOp === 'append') {
+      const issue = automaticIssues.get(agent)
+      const transfer = issue && historyTransfer.safeParse(event.data.meta).data
+      if (transfer && issue.issues.some(({ span, retired }) => retired && span.seq === transfer.returned.seq && span.block === transfer.returned.block))
+        issue.refresh = true
+    }
+    if (event.type !== 'turn/end' && event.type !== 'step/end') return
     const staged = automatic.get(agent)
     if (staged?.position.turn === event.data.turn && (event.type === 'turn/end' || staged.position.step === event.data.step)) automatic.delete(agent)
     if (event.type !== 'turn/end') return
     const finished = event.data.reason.kind === 'completed' || event.data.reason.kind === 'max-tokens'
+    if (!finished && automaticIssues.get(agent)?.batch.position.turn === event.data.turn) automaticIssues.delete(agent)
     const batch = admittedRecalls.get(agent)
     if (batch && (!batch.position || batch.position.turn === event.data.turn)) {
       // The claimed recalls may have been the only input to the proposed step.
@@ -458,63 +399,225 @@ export function createRecallHandler(
     claimed.delete(agent)
     return admitted.length === decision.messages.length ? decision : { ...decision, messages: admitted }
   })
-  // The reference was removed from model input. Only a step DSH would have
-  // requested anyway can apply it, including an ordinary tool continuation.
+  async function retiredIssue(agent: Agent, reference: ScopedSourceSpan, reason: string, signal: AbortSignal): Promise<AutomaticIssue | undefined> {
+    const { span } = reference
+    const location = await locateHistory?.(agent, span, signal)
+    // A genuine visible transfer already satisfies the location check. Its presentation
+    // remains owned by the history tool's verified receipt.
+    if (location?.kind === 'success') return
+    return { span, retired: true, text: location?.text ?? missing(reference, reason).text }
+  }
+
+  function automaticIssue(agent: Agent) {
+    const issue = automaticIssues.get(agent)
+    if (!issue) return undefined
+    try {
+      if (
+        issue.batch.session === agent.session &&
+        sameSelection(issue.batch.selection, agent.model.current()) &&
+        !issue.batch.signal.aborted &&
+        issue.generation === agent.session.surface.contentGeneration &&
+        agent.ctx.get('tools')?.get('read', agent) === issue.batch.read
+      )
+        return issue
+    } catch {
+      // Revoked or ambiguous tool access invalidates the displayed locator.
+    }
+  }
+
+  async function refreshRetiredIssues(agent: Agent, signal: AbortSignal) {
+    const issue = automaticIssue(agent)
+    if (!issue?.refresh || !locateHistory) return
+    const revision = agent.session.seq
+    const refreshed: AutomaticIssue[] = []
+    for (const row of issue.issues) {
+      if (signal.aborted || !owns(agent)) return
+      const location = row.retired ? await locateHistory(agent, row.span, signal) : undefined
+      if (location?.kind !== 'success') refreshed.push(location?.text ? { ...row, text: location.text } : row)
+    }
+    if (!signal.aborted && owns(agent) && automaticIssue(agent) === issue && revision === agent.session.seq) {
+      automaticIssues.set(agent, { ...issue, issues: refreshed, refresh: false })
+    }
+  }
+
+  // Request preparation precedes user admission and request freezing. Only the
+  // matching entered step may write. A later cancellation still leaves its adopted log events.
   const onRequest: Events['agent/request'] = async ({ agent, signal, turn, step }, next) => {
     const config = await next()
     const admitted = admittedRecalls.get(agent)
     const position = admitted?.position
     const consumesBatch = position?.turn === turn && position.step === step
+    const staged = automatic.get(agent)
+    const matches = !staged?.attempted && staged?.position.turn === turn && staged.position.step === step && staged.signal === signal
     if (!owns(agent) || signal.aborted) {
       if (consumesBatch) admittedRecalls.delete(agent)
+      if (matches) automatic.delete(agent)
       return config
     }
-    if (admitted && consumesBatch) {
-      budgetIssues.delete(agent)
-      for (const reference of admitted.references) {
-        try {
-          const prepared = await inspect(ctx, agent, reference)
-          if (prepared.kind === 'replace') {
-            const replacement = await applyRecall(ctx, agent, reference, prepared, config, position.input, signal, owns)
-            if (replacement && 'reason' in replacement) {
-              const text = missing(reference, replacement.reason).text
-              budgetIssues.set(agent, text)
-            } else if (replacement) protect(agent, reference.span.seq, replacement.seq, prepared.provenance.representativeSeq)
-          }
-          if (prepared.kind === 'visible') protect(agent, reference.span.seq, prepared.seq)
-          if (prepared.kind === 'missing') ctx.logger.debug(missing(reference, prepared.reason, prepared.gaps).text)
-        } catch (error) {
-          ctx.logger.debug('Contaxis could not apply queued recall for %s', formatRecallSpan(reference.span), error)
-        }
-      }
-      admittedRecalls.delete(agent)
+    if (matches) {
+      staged.attempted = true
+      automaticIssues.delete(agent)
     }
-    const staged = automatic.get(agent)
-    if (staged?.position.turn === turn && staged.position.step === step && currentAutomatic(agent, staged)) {
-      for (const reference of staged.references) {
-        try {
-          if (!currentAutomatic(agent, staged) || signal.aborted) break
-          const prepared = await inspect(ctx, agent, reference)
-          if (!currentAutomatic(agent, staged) || signal.aborted) break
-          if (prepared.kind === 'visible') {
-            continue
-          }
-          if (prepared.kind === 'replace') {
-            const replacement = await applyRecall(ctx, agent, reference, prepared, config, staged.position.input, signal, () => currentAutomatic(agent, staged))
-            if (replacement && 'seq' in replacement) protect(agent, reference.span.seq, replacement.seq, prepared.provenance.representativeSeq)
-          }
-        } catch (error) {
-          ctx.logger.debug('Contaxis could not apply automatic recall for %s', formatRecallSpan(reference.span), error)
-        }
+    if (matches || consumesBatch) {
+      if (consumesBatch) budgetIssues.delete(agent)
+      try {
+        await applyBatch(agent, config, signal, consumesBatch ? admitted : undefined, matches && currentAutomatic(agent, staged) ? staged : undefined)
+      } catch (error) {
+        ctx.logger.debug('Contaxis could not apply the recall batch', error)
+      } finally {
+        if (consumesBatch && admittedRecalls.get(agent) === admitted) admittedRecalls.delete(agent)
       }
     }
-    if (staged?.position.turn === turn && staged.position.step === step && automatic.get(agent) === staged) automatic.delete(agent)
+    try {
+      await refreshRetiredIssues(agent, signal)
+    } catch (error) {
+      ctx.logger.debug('Contaxis could not recheck the historical transfer', error)
+    }
     const guarded = protectedView.get(agent)
     if (guarded) guarded.attempt = { turn, step, unmapped: ctx.get('contaxisHost')?.read(agent.session).unmapped ?? 0 }
     return config
   }
   if (options.registerRequest) options.registerRequest(onRequest)
   else ctx.on('agent/request', onRequest)
+
+  async function applyBatch(
+    agent: Agent,
+    config: LlmCallConfig,
+    signal: AbortSignal,
+    manual: ReturnType<typeof admittedRecalls.get>,
+    staged: StagedAutomaticRecall | undefined
+  ) {
+    const { session } = agent
+    const meter = agent.ctx.get('tokenMeter')
+    const generation = session.surface.contentGeneration
+    const selection = agent.model.current()
+    if (!meter || !selection || !sameSelection(config, selection)) return
+    const current = () =>
+      !signal.aborted &&
+      owns(agent) &&
+      agent.session === session &&
+      sameSelection(config, agent.model.current()) &&
+      generation === session.surface.contentGeneration
+    const autoCurrent = () => current() && currentAutomatic(agent, staged)
+    const route = await resolveRecallBudget(agent, signal, config)
+    if (!current()) return
+    const manualWrites = new Map<number, RecallWrite>()
+    for (const reference of manual?.references ?? []) {
+      if (!current()) return
+      const prepared = await inspectRecall(ctx, agent, reference)
+      if (!current()) return
+      if (prepared.kind === 'missing') {
+        ctx.logger.debug(missing(reference, prepared.reason, prepared.gaps).text)
+      } else if (prepared.kind === 'visible') {
+        protect(agent, reference.span.seq, prepared.seq, prepared.representative)
+      } else {
+        const prior = manualWrites.get(prepared.current.seq)
+        const ranges = recallDifference(reference, prepared, prior)
+        const write = ranges?.length ? await extendRecall(agent, prepared, ranges, prior) : undefined
+        if (!write || !current()) continue
+        const changes = withRecallWrite(manualWrites, write)
+        const assessment = assessRecallBudget(agent, route, [...changes.values()], manual?.position?.input)
+        if (assessment.kind === 'fits') manualWrites.set(prepared.current.seq, write)
+        else budgetIssues.set(agent, missing(reference, assessment.reason).text)
+      }
+    }
+
+    const writes = new Map(manualWrites)
+    const issues: AutomaticIssue[] = []
+    const base = staged && autoCurrent() && route ? await measureAutomaticRecallBudget(agent, signal, route, staged.position.input) : undefined
+    const prices = blockedPrices.get(session) ?? new Map<string, number>()
+    for (const reference of staged?.references ?? []) {
+      if (!autoCurrent()) break
+      try {
+        const { span } = reference
+        const prepared = await inspectRecall(ctx, agent, reference, true)
+        if (!autoCurrent()) break
+        if (prepared.kind === 'missing') {
+          const issue = prepared.retired
+            ? await retiredIssue(agent, reference, prepared.reason, signal)
+            : { span, text: missing(reference, prepared.reason, prepared.gaps).text }
+          if (issue) issues.push(issue)
+          continue
+        }
+        if (prepared.kind !== 'replace') continue
+        const prior = writes.get(prepared.current.seq)
+        const ranges = recallDifference(reference, prepared, prior)
+        if (!ranges?.length) continue
+        if (!base || session.seq !== base.measurement.logRevision) {
+          issues.push({ span, text: missing(reference, unknownRecallBudget.reason, ranges).text })
+          continue
+        }
+        // Cache only this render's increment. Reprice the live request and the
+        // other selected ranges even when its immutable source is unchanged.
+        const used = recallTokenDelta(agent, [...writes.values()])
+        if (used === undefined) continue
+        const priceKey = JSON.stringify([base.pricingKey, prepared.current.seq, prior?.added, ranges])
+        const known = prices.get(priceKey)
+        if (known !== undefined) {
+          const assessment = assessAutomaticRecallBudget(base, used + known)
+          if (assessment.kind !== 'fits') {
+            issues.push({ span, text: missing(reference, assessment.reason, ranges).text })
+            continue
+          }
+        }
+        const write = await extendRecall(agent, prepared, ranges, prior)
+        if (!write || !autoCurrent() || base.measurement.logRevision !== session.seq) continue
+        const candidates = withRecallWrite(writes, write)
+        const tokens = recallTokenDelta(agent, [...candidates.values()])
+        if (tokens === undefined) continue
+        const assessment = assessAutomaticRecallBudget(base, tokens)
+        if (assessment.kind === 'fits') {
+          writes.set(prepared.current.seq, write)
+        } else {
+          prices.set(priceKey, tokens - used)
+          if (prices.size > 24) prices.delete(prices.keys().next().value!)
+          blockedPrices.set(session, prices)
+          issues.push({ span, text: missing(reference, assessment.reason, ranges).text })
+        }
+      } catch (error) {
+        ctx.logger.debug('Contaxis could not verify automatic recall for %s', formatRecallSpan(reference.span), error)
+      }
+    }
+
+    if (!current()) return
+    const commit = (planned: ReadonlyMap<number, RecallWrite>) => {
+      const entries = [...planned.values()]
+      if (!entries.every((entry) => agent.ctx.get('tools')?.get(entry.tool.name, agent) === entry.tool)) return false
+      const adopted = replaceToolResults(
+        session,
+        meter,
+        entries.map(({ prepared, after, added }) => ({
+          current: prepared.current,
+          content: after.content,
+          expectedGeneration: generation,
+          originalSeq: prepared.original.event.seq,
+          representativeSeq: prepared.provenance.representativeSeq,
+          retained: [...prepared.provenance.retained, ...added],
+        }))
+      )
+      if (!adopted) return false
+      for (const [index, result] of adopted.entries()) {
+        const { originalSeq, representativeSeq } = entries[index].prepared.provenance
+        protect(agent, originalSeq, result.seq, representativeSeq)
+      }
+      return true
+    }
+    const allowAutomatic = staged && autoCurrent() && (!base || base.measurement.logRevision === session.seq)
+    if (!allowAutomatic || !commit(writes)) {
+      const assessment = assessRecallBudget(agent, route, [...manualWrites.values()], manual?.position?.input)
+      if (current() && manualWrites.size > 0 && assessment.kind === 'fits') commit(manualWrites)
+      if (allowAutomatic && writes.size) {
+        automaticIssues.set(agent, {
+          batch: staged,
+          generation: session.surface.contentGeneration,
+          issues: [{ span: staged.references[0].span, text: 'Automatic recall could not verify the current tool positions for a combined replacement.' }],
+          refresh: false,
+        })
+      }
+    } else if (issues.length) {
+      automaticIssues.set(agent, { batch: staged, generation: session.surface.contentGeneration, issues, refresh: false })
+    }
+  }
 
   const handler = ({ agent, rawInput, signal }: Pick<CommandInvocation, 'agent' | 'rawInput' | 'signal'>): Promise<CommandResult> => {
     const span = parseRecallInput(rawInput)
@@ -523,7 +626,7 @@ export function createRecallHandler(
     const reference = { session: sessionKeyFromHeader(session.header, session.inheritedEventCount), span }
     const run = async (): Promise<CommandResult> => {
       if (!owns(agent) || signal.aborted) return missing(reference, 'Recall is no longer active.')
-      const prepared = await inspect(ctx, agent, reference)
+      const prepared = await inspectRecall(ctx, agent, reference)
       if (!owns(agent) || signal.aborted) return missing(reference, 'Recall is no longer active.')
       if (prepared.kind === 'missing') {
         if (prepared.retired && locateHistory) {
@@ -545,7 +648,7 @@ export function createRecallHandler(
       const prices: RecallPrice[] = []
       for (const span of mergeSourceSpans(reference.session, queued)) {
         const queuedRange = { session: reference.session, span }
-        const existing = await inspect(ctx, agent, queuedRange)
+        const existing = await inspectRecall(ctx, agent, queuedRange)
         if (existing.kind !== 'replace') continue
         const ranges = subtractSourceSpans(queuedRange, existing.visible)
         const after = ranges?.length ? await recallMessage(existing, ranges) : undefined
@@ -559,7 +662,7 @@ export function createRecallHandler(
       const assessment = assessRecallBudget(agent, budget, [...prices, { before: prepared.message, after }])
       let deferred = false
       if (assessment.kind !== 'fits') {
-        const protectedSeqs = assessment.kind === 'over-budget' && canFitRecall ? lockedSeqs(agent, [reference]) : undefined
+        const protectedSeqs = assessment.kind === 'over-budget' && canFitRecall ? manualLockedSeqs(agent, [reference]) : undefined
         if (assessment.kind === 'over-budget' && canFitRecall && protectedSeqs) {
           const representative = prepared.provenance.representativeSeq
           const locks = representative === undefined ? protectedSeqs : [...new Set([...protectedSeqs, representative])]
@@ -569,7 +672,7 @@ export function createRecallHandler(
             signal.aborted ||
             prepared.generation !== session.surface.contentGeneration ||
             !isDeepStrictEqual(queued, pending(agent)) ||
-            !isDeepStrictEqual(protectedSeqs, lockedSeqs(agent, [reference]))
+            !isDeepStrictEqual(protectedSeqs, manualLockedSeqs(agent, [reference]))
           ) {
             return missing(reference, 'The source view or queued recalls changed during verification. Retry the recall.', uncovered)
           }
@@ -596,66 +699,23 @@ export function createRecallHandler(
   }
   return Object.assign(handler, {
     stageAutomatic,
-    lockedSeqs,
+    lockedSeqs: (agent: Agent) => lockedSeqs(agent),
     recallPlan,
-    lastIssue: (agent: Agent): string | undefined => (owns(agent) ? budgetIssues.get(agent) : undefined),
+    lastIssue(agent: Agent): string | undefined {
+      if (!owns(agent)) return undefined
+      const issue = automaticIssue(agent)
+      const automaticText =
+        issue && !issue.refresh
+          ? issue.issues
+              .slice(0, 3)
+              .map(({ text }) => text)
+              .join(' ')
+          : undefined
+      return [budgetIssues.get(agent), automaticText].filter(Boolean).join(' ') || undefined
+    },
     protects: (agent: Agent): boolean => {
       const staged = automatic.get(agent)
       return owns(agent) && (protectedView.has(agent) || pending(agent).length > 0 || (currentAutomatic(agent, staged) && staged.locks.size > 0))
     },
   })
-}
-
-async function recallMessage(
-  { original, message }: Extract<Inspection, { kind: 'replace' }>,
-  ranges: readonly SourceSpan[]
-): Promise<ToolResultMessage | undefined> {
-  const content = [...message.content]
-  const time = new Date(original.event.time).toISOString()
-  for (const range of ranges) {
-    const text = await original.read(range)
-    if (text === undefined) return undefined
-    content.push({ type: 'text', text: `\nHistorical tool evidence from ${original.call.data.name} at ${time}, ${formatRecallSpan(range)}:\n` })
-    content.push({ type: 'text', text })
-  }
-  return { ...message, content }
-}
-
-async function applyRecall(
-  ctx: Context,
-  agent: Agent,
-  reference: ScopedSourceSpan,
-  prepared: Extract<Inspection, { kind: 'replace' }>,
-  config: LlmCallConfig,
-  admitted: readonly UserMessage[],
-  signal: AbortSignal,
-  owns: (agent: Agent) => boolean
-) {
-  const { session } = agent
-  const { original, current, message, visible, generation, provenance } = prepared
-  const meter = agent.ctx.get('tokenMeter')
-  const ranges = subtractSourceSpans(reference, visible)
-  if (!ranges?.length) return
-  const after = await recallMessage(prepared, ranges)
-  if (!after) {
-    ctx.logger.debug('Contaxis could not verify recall for %s', formatRecallSpan(reference.span))
-    return
-  }
-  const budget = await resolveRecallBudget(agent, signal, config)
-  if (signal.aborted || !owns(agent) || !agent.ctx.get('tools')?.get(original.call.data.name, agent)) return
-  if (session.surface.contentGeneration !== generation) return { reason: 'The source view changed before recall could be applied. Retry the recall.' }
-  const assessment = assessRecallBudget(agent, budget, [{ before: message, after }], admitted)
-  if (assessment.kind !== 'fits') return { reason: assessment.reason }
-  if (!meter) return
-
-  const replacement = replaceToolResult(session, meter, {
-    current,
-    content: after.content,
-    expectedGeneration: generation,
-    originalSeq: original.event.seq,
-    representativeSeq: provenance.representativeSeq,
-    retained: [...visible.map(({ span }) => span), ...ranges],
-  })
-  if (!replacement) ctx.logger.debug('Contaxis could not commit recall for %s', formatRecallSpan(reference.span))
-  return replacement
 }
