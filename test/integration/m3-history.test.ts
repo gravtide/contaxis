@@ -20,7 +20,9 @@ import { readFileThroughAgent, readFixtureLines, type ReadFixture } from '../sup
 const evidenceName = 'original-report.txt'
 const signal = () => new AbortController().signal
 
-async function withHistoryFixture(run: (fixture: ReadFixture, history: NonNullable<ReturnType<typeof registerHistoryTool>>) => Promise<void>) {
+async function withHistoryFixture(
+  run: (fixture: ReadFixture, history: Pick<NonNullable<ReturnType<typeof registerHistoryTool>>, 'inspect' | 'locate'>) => Promise<void>
+) {
   let history: ReturnType<typeof registerHistoryTool>
   const managedPreset = {
     ...preset,

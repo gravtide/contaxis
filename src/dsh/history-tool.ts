@@ -12,6 +12,7 @@ import { sessionKeyFromHeader } from '../session/session-log'
 import { mergeSourceSpans, sameSessionKey, subtractSourceSpans, type ScopedSourceSpan, type SourceSpan } from '../session/sources'
 import { measureCapacityBudget } from './capacity-budget'
 import { readCheckpointEvidence } from './evidence'
+import { inspectCheckpointMemory } from './memory-inspect'
 
 const maximumCodePoints = 1024
 const maximumResultTokens = 512
@@ -224,7 +225,13 @@ export function registerHistoryTool(ctx: Context, canManage: (agent: Agent) => b
     !signal.aborted && available(agent) && agent.session.surface.contentGeneration === generation
   const canReadSource = (agent: Agent, candidate: HistoryCandidate) => agent.ctx.get('tools')?.get(candidate.sourceTool.name, agent) === candidate.sourceTool
 
-  async function candidates(agent: Agent, view: View, signal: AbortSignal, span?: SourceSpan): Promise<HistoryCandidate[]> {
+  async function candidates(
+    agent: Agent,
+    view: View,
+    signal: AbortSignal,
+    span?: SourceSpan,
+    visitCheckpoint?: (seq: number, sources: readonly HandoffSource[]) => void
+  ): Promise<HistoryCandidate[]> {
     const found: HistoryCandidate[] = []
     const seen = new Set<string>()
     const visible = view.snapshot?.visible ?? []
@@ -233,6 +240,7 @@ export function registerHistoryTool(ctx: Context, canManage: (agent: Agent) => b
       if (node.role !== 'user' || node.replaced.length === 0 || (span && node.seq <= span.seq)) continue
       const sources = await readCheckpointEvidence(agent.session, node.seq, signal, span)
       if (!sources) continue
+      visitCheckpoint?.(node.seq, sources)
       for (const source of sources) {
         if (span && (source.seq !== span.seq || source.block !== span.block)) continue
         const key = `${source.seq}/${source.block}`
@@ -367,7 +375,12 @@ export function registerHistoryTool(ctx: Context, canManage: (agent: Agent) => b
     historyToolAvailability.delete(tool)
   })
 
-  async function locations(agent: Agent, signal: AbortSignal, span?: SourceSpan): Promise<HistoryLocation[]> {
+  async function locations(
+    agent: Agent,
+    signal: AbortSignal,
+    span?: SourceSpan,
+    visitCheckpoint?: (seq: number, sources: readonly HandoffSource[]) => void
+  ): Promise<HistoryLocation[]> {
     try {
       if (signal.aborted || !available(agent)) return []
       const { session } = agent
@@ -376,7 +389,7 @@ export function registerHistoryTool(ctx: Context, canManage: (agent: Agent) => b
       if (!view?.snapshot || view.snapshot.uncertain) return []
       const sessionKey = view.snapshot.key
       const rows: { candidate: HistoryCandidate; location: HistoryLocation }[] = []
-      for (const candidate of await candidates(agent, view, signal, span)) {
+      for (const candidate of await candidates(agent, view, signal, span, visitCheckpoint)) {
         const { source, checkpointSeq } = candidate
         const end = Array.from(source.text).length
         if (span && span.end > end) return []
@@ -399,6 +412,16 @@ export function registerHistoryTool(ctx: Context, canManage: (agent: Agent) => b
 
   return {
     inspect: (agent: Agent, signal = new AbortController().signal) => locations(agent, signal),
+    async inspectWithMemory(agent: Agent, limit: number, signal = new AbortController().signal) {
+      const { session } = agent
+      const generation = session.surface.contentGeneration
+      const key = sessionKeyFromHeader(session.header, session.inheritedEventCount)
+      let memory: string[] | undefined
+      const rows = await locations(agent, signal, undefined, (seq, sources) => {
+        if (limit > 0 && memory === undefined && stable(agent, generation, signal)) memory = inspectCheckpointMemory(key, seq, sources, limit)
+      })
+      return { locations: rows, memory: memory && stable(agent, generation, signal) ? memory : [] }
+    },
     async locate(agent: Agent, span: SourceSpan, signal = new AbortController().signal) {
       if (!historySpan.safeParse(span).success) return undefined
       return (await locations(agent, signal, span))[0]

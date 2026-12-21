@@ -277,12 +277,12 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
       }
       const text = formatInspect(view)
       const ranges = recall && canManage(agent) && view.snapshot ? await inspectRecallRanges(ctx, agent, view.snapshot) : []
-      const tools = capacityTools
-      const history = await tools?.history(agent)?.inspect(agent, signal)
-      const historicalRanges =
-        tools && history ? history.slice(0, 3).map((location) => tools.describe({ ...location, missing: location.missing.slice(0, 3) })) : []
       const memory = formatMemoryInspect(manage?.memoryOf(agent) ?? [], agent.session.seq - 1)
-      return { kind: 'success', text: [text, ...ranges, ...historicalRanges, ...memory].join('\n') }
+      const tools = capacityTools
+      const history = await tools?.history(agent)?.inspectWithMemory(agent, 3 - memory.length, signal)
+      const historicalRanges =
+        tools && history ? history.locations.slice(0, 3).map((location) => tools.describe({ ...location, missing: location.missing.slice(0, 3) })) : []
+      return { kind: 'success', text: [text, ...ranges, ...historicalRanges, ...memory, ...(history?.memory ?? [])].join('\n') }
     },
   })
 }
