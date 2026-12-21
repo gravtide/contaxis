@@ -58,7 +58,7 @@ function checkedSources(seq: number, sources: readonly number[]): Set<number> | 
   return distinct
 }
 
-export const snapshotSchema = z
+export const snapshotSchema: z.ZodType<SessionSnapshot> = z
   .strictObject({
     key: sessionKeySchema,
     revision: positionSchema,
