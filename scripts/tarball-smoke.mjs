@@ -1,21 +1,97 @@
 import assert from 'node:assert/strict'
-import { execSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdtempDisposableSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { execFileSync, execSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, mkdtempDisposableSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
-import { Context } from '@deepseek-ai/cordis'
-import { boot, loadProfileDirectory, readPluginMeta, resolvePluginResource } from '@deepseek-ai/dsh-app-boot'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { auditStartupEntries, boot, loadProfileDirectory, readPluginMeta, resolvePluginResource } from '@deepseek-ai/dsh-app-boot'
 import manifest from '../package.json' with { type: 'json' }
 
-// The consumer sees the packed bundle and the host's Cordis instance, never a source alias.
+const hostServices = ['agent', 'commands', 'llm', 'session-data-persisted', 'session-projection', 'session-store'].map((id) => ({
+  id,
+  name: '@deepseek-ai/dsh-' + id,
+}))
+const presetName = manifest.name + '/preset'
+
+function linkHostPackages(root, names) {
+  // Point the isolated consumer at the same pnpm installation used by the host.
+  const hostModules = fileURLToPath(new URL('../node_modules/', import.meta.url))
+  for (const name of new Set(names)) {
+    const target = join(root, 'node_modules', name)
+    mkdirSync(dirname(target), { recursive: true })
+    symlinkSync(realpathSync(join(hostModules, name)), target, 'junction')
+  }
+}
+
+function verifyDeclarations(root) {
+  const consumerPath = join(root, 'consumer.mts')
+  writeFileSync(
+    consumerPath,
+    [
+      "import type { Context } from '@deepseek-ai/cordis'",
+      "import { apply as host } from 'dsh-contaxis'",
+      "import { apply as preset, inject } from 'dsh-contaxis/preset'",
+      'export const entries: ((ctx: Context) => void)[] = [host, preset]',
+      'export const requiredServices: string[] = inject',
+    ].join('\n')
+  )
+  const tsc = fileURLToPath(new URL('../node_modules/typescript/bin/tsc', import.meta.url))
+  execFileSync(process.execPath, [tsc, '--ignoreConfig', '--noEmit', '--module', 'nodenext', '--target', 'esnext', '--strict', consumerPath], {
+    cwd: root,
+    stdio: 'inherit',
+  })
+}
+
+async function verifyComposition(root, patches, enablePreset) {
+  const configPath = join(root, enablePreset ? 'managed.cordis.yml' : 'cordis.yml')
+  const entries = [...hostServices]
+  if (enablePreset) {
+    entries.push({
+      id: 'managed',
+      name: 'cordis:group',
+      group: true,
+      config: [{ id: 'contaxis-preset', name: presetName }],
+    })
+  }
+  writeFileSync(configPath, JSON.stringify(entries))
+
+  const ctx = await boot('contaxis-smoke', configPath, patches)
+  const fibers = []
+  try {
+    // The Host provides this service after its injected setup and imports finish.
+    const { promise, resolve, reject } = Promise.withResolvers()
+    const timeout = setTimeout(() => reject(new Error('The packed Host did not provide contaxisHost')), 5_000)
+    const waiter = ctx.inject(['contaxisHost'], () => resolve())
+    try {
+      await promise
+    } finally {
+      clearTimeout(timeout)
+      await waiter.dispose()
+    }
+    await ctx.loader.await()
+    await auditStartupEntries(ctx, 'contaxis-smoke', (message) => assert.fail(message))
+    const expected = enablePreset ? [manifest.name, presetName] : [manifest.name]
+    const plugins = [...ctx.loader.entries()].filter(({ options }) => [manifest.name, presetName].includes(options.name))
+    assert.deepEqual(plugins.map(({ options }) => options.name).sort(), expected.sort())
+    for (const { options, fiber } of plugins) {
+      assert.ok(fiber?.uid, 'The packed entry did not activate through the DSH Loader: ' + options.name)
+      fibers.push({ name: options.name, fiber })
+    }
+  } finally {
+    await ctx.fiber.dispose()
+  }
+  for (const { name, fiber } of fibers) {
+    assert.equal(fiber.uid, null, 'The DSH Loader did not release the packed entry: ' + name)
+  }
+}
+
 const consumer = mkdtempDisposableSync(join(tmpdir(), 'contaxis-smoke-'))
-const observer = new Context()
 try {
   const root = consumer.path
   const anchor = join(root, 'package.json')
   const baseUrl = pathToFileURL(anchor).href
   const profile = { private: true, dependencies: { [manifest.name]: 'file:bundle.tgz' }, dsh: { profile: { bundles: [manifest.name] } } }
+  process.env.DSH_HOME = join(root, 'home')
   writeFileSync(anchor, JSON.stringify(profile))
   copyFileSync(new URL('../.cache/dsh-contaxis.tgz', import.meta.url), join(root, 'bundle.tgz'))
   execSync('npm install --offline --ignore-scripts --legacy-peer-deps --no-audit --no-fund --no-package-lock', { cwd: root, stdio: 'inherit' })
@@ -24,57 +100,50 @@ try {
   assert.deepEqual(loaded.skippedBundles, [])
   assert.equal(loaded.layers.length, 1)
   const [layer] = loaded.layers
+  assert.deepEqual(layer.patches, [{ insert: [{ id: 'contaxis', name: manifest.name }] }])
   const packed = JSON.parse(readFileSync(join(layer.packageDir, 'package.json'), 'utf8'))
   assert.equal(packed.name, manifest.name)
   assert.equal(packed.version, manifest.version)
+  assert.equal(packed.main, './dist/index.js')
+  assert.equal(packed.types, './dist/index.d.ts')
+  assert.deepEqual(packed.exports, manifest.exports)
   assert.deepEqual(packed.peerDependencies, manifest.peerDependencies)
   assert(!JSON.stringify(packed).includes('workspace:'))
-  for (const file of ['README.md', 'CHANGELOG.md', 'LICENSE', packed.types, packed.main]) {
+  for (const file of ['README.md', 'CHANGELOG.md', 'LICENSE', packed.types, packed.exports['./preset'].types]) {
     assert(existsSync(join(layer.packageDir, file)), 'Missing from tarball: ' + file)
   }
 
-  const pluginName = layer.patches[0].insert[0].name
-  assert.equal(pluginName, manifest.name)
-  const meta = readPluginMeta(pluginName, baseUrl)
-  assert(meta && !meta.error, meta?.error)
-  assert(meta.icon?.startsWith('data:image/svg+xml;base64,'))
+  const hostMeta = readPluginMeta(manifest.name, baseUrl)
+  assert(hostMeta && !hostMeta.error, hostMeta?.error)
+  assert(hostMeta.icon?.startsWith('data:image/svg+xml;base64,'))
   for (const locale of ['en', 'zh']) {
-    assert.equal(meta.title[locale], 'Contaxis')
-    assert(meta.description[locale]?.length > 0)
+    assert.equal(hostMeta.title[locale], 'Contaxis')
+    assert(hostMeta.description[locale]?.length > 0)
   }
-  assert.equal(realpathSync(resolvePluginResource(pluginName, baseUrl)), realpathSync(join(layer.packageDir, packed.main)))
-
-  const pluginId = layer.patches[0].insert[0].id
-  const configPath = join(root, 'cordis.yml')
-  writeFileSync(configPath, '[]\n')
-  process.env.DSH_HOME = join(root, 'home')
-
-  const lifecycle = []
-  const ctx = await boot('contaxis-smoke', configPath, layer.patches, (host) => {
-    // Keep the exporter alive until the Loader has disposed all plugin fibers.
-    observer.logger = host.logger
-    observer.logger.exporter({
-      levels: { [pluginId]: 3 },
-      export({ name, args }) {
-        if (name === pluginId) lifecycle.push(args[0])
-      },
-    })
-  })
-  try {
-    const entry = [...ctx.loader.entries()].find(({ options }) => options.id === pluginId)
-    assert.ok(entry?.fiber?.uid, 'The packed entry did not activate through the DSH Loader')
-    assert.equal(entry.moduleNamespace?.name, pluginId)
-    assert.equal(typeof entry.moduleNamespace?.apply, 'function')
-    assert.deepEqual(lifecycle, ['Contaxis loaded'])
-  } finally {
-    await ctx.fiber.dispose()
+  assert.deepEqual(readPluginMeta(presetName, baseUrl), hostMeta)
+  const resolvePackedEntry = (name, file) => {
+    const entry = realpathSync(resolvePluginResource(name, baseUrl))
+    assert.equal(entry, realpathSync(join(layer.packageDir, file)))
+    return pathToFileURL(entry).href
   }
-  assert.deepEqual(lifecycle, ['Contaxis loaded', 'Contaxis unloaded'])
+  const entries = [resolvePackedEntry(manifest.name, 'dist/index.js'), resolvePackedEntry(presetName, 'dist/preset.js')]
+  for (const name of ['@deepseek-ai/cordis', '@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-session']) {
+    assert.ok(packed.peerDependencies[name], 'Missing shared host peer: ' + name)
+  }
+  const peers = Object.keys(packed.peerDependencies)
+  linkHostPackages(root, [...peers, ...hostServices.map(({ name }) => name), '@types/node'])
+  for (const name of peers) {
+    const hostModule = await import(name)
+    for (const entry of entries) {
+      const dependencyUrl = pathToFileURL(resolvePluginResource(name, entry)).href
+      assert.equal(await import(dependencyUrl), hostModule, 'The packed bundle must share the host module instance: ' + name)
+    }
+  }
+
+  verifyDeclarations(root)
+  await verifyComposition(root, layer.patches, false)
+  await verifyComposition(root, layer.patches, true)
   process.stdout.write('DSH bundle smoke test passed for ' + packed.name + '@' + packed.version + '\n')
 } finally {
-  try {
-    await observer.fiber.dispose()
-  } finally {
-    consumer.remove()
-  }
+  consumer.remove()
 }

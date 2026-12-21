@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Contaxis",
-    "description": "开发预览版，用于验证 DSH 插件的加载与卸载。上下文管理功能尚在开发中。"
+    "description": "加载 Contaxis Host 后，受管预设须显式引入 dsh-contaxis/preset，才会启用只读命令 /contaxis status 和 /contaxis inspect，用于查看会话状态、可见事件的来源和已确认的呈现范围。"
   }
 }
