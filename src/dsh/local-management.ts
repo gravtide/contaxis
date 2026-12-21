@@ -492,16 +492,19 @@ export function createLocalManagement(
     if (!plan.targets.length) return plan.complete ? { seqs: [], spans: [] } : undefined
     const seqs = index.possibleSequences(plan.targets)
     const valid = () => plan.valid() && ownership(agent) && automaticReads.get(session) === index && !invalidReplay.has(session)
-    if (!seqs.length) return plan.complete ? { seqs, spans: [] } : undefined
+    if (!seqs.length && !plan.complete) return undefined
     resolveRead ??= await readIdentity
     const definition = resolveRead?.(ctx, agent)
     if (!valid()) return undefined
-    if (!definition) return { seqs, spans: [] }
+    if (!definition) return seqs.length ? { seqs, spans: [] } : undefined
     const { name, description, parameters, deferLoading } = definition
     const schema = { name, description, parameters, ...(deferLoading === true && { deferLoading }) }
     const observed = readWitnesses.get(session)
     const located = await index.locate(plan.targets, schema, (seq) => observed?.has(seq) === true, valid)
-    if (located && valid()) return { seqs, spans: located.spans }
+    if (!located || !valid()) return undefined
+    // A failed or unverified first attempt can exist without an indexed origin.
+    if (!seqs.length && located.issues.some(({ reason }) => reason !== 'no-source')) return undefined
+    return { seqs, spans: located.spans }
   }
 
   async function verificationReads(agent: Agent, signal: AbortSignal): Promise<readonly number[] | undefined> {

@@ -92,10 +92,21 @@ function instructionAddress(text: string): string | undefined {
   return match?.[1] ?? match?.[2]
 }
 
+/** The proposed wording can be inspected for read risk even when the address is incomplete. */
+export function proposedVerificationAddress(text: string): string | undefined {
+  if (/^(?: {4}|\t)[ \t]*\S/mu.test(text) || /[\r\n]/u.test(text.trim())) return undefined
+  return instructionAddress(proposedDecisionText(text) ?? text)
+}
+
+/** User wording that can put an additional verification read at risk without binding it. */
+export function unresolvedVerificationAddress(text: string): string | undefined {
+  const unquoted = text.replace(quotedPassage, ' ')
+  if ((verificationMention.test(unquoted) || earlierPlan.test(unquoted)) && (changeCue.test(unquoted) || qualifier.test(unquoted))) return unquoted
+}
+
 /** Preview explicit targets for selection protection before the host admits the user text. */
 export function proposedVerificationTargets(text: string): readonly ReadTarget[] {
-  if (/^(?: {4}|\t)[ \t]*\S/mu.test(text) || /[\r\n]/u.test(text.trim())) return []
-  const address = instructionAddress(proposedDecisionText(text) ?? text)
+  const address = proposedVerificationAddress(text)
   return address ? (parseReadTargetList(address) ?? []) : []
 }
 
@@ -383,7 +394,7 @@ export function verificationDependency(sources: readonly DecisionSource[]): Depe
     if ((chineseCancellation.test(text) || englishCancellation.test(text)) && users.every(({ seq, block }) => seq !== user.seq || block === user.block)) {
       changes.push({ kind: 'cancel', seq: user.seq })
     } else if (
-      ((verificationMention.test(unquoted) || earlierPlan.test(unquoted)) && (changeCue.test(unquoted) || qualifier.test(unquoted))) ||
+      unresolvedVerificationAddress(text) !== undefined ||
       phaseCue.test(unquoted) ||
       newVersionOnly.test(unquoted) ||
       (proposal !== undefined && instructionAddress(proposal) !== undefined) ||
