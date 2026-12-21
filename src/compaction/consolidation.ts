@@ -12,6 +12,7 @@ import {
   type HandoffManifest,
   type HandoffSource,
 } from './handoff'
+import { questionTimeline } from './handoff-tool'
 
 export interface HistoricalHandoff {
   /** Visible checkpoint node, in surface order. The host verifies its replacement lineage. */
@@ -58,6 +59,27 @@ export interface HandoffAlternative {
   readonly value: CompiledHandoff
 }
 
+/** A successor must be in the same durable replacement before its predecessor is rewritten. */
+export function canSeparateHandoffSources(exiting: readonly HandoffSource[], retained: readonly HandoffSource[]): boolean {
+  if (!retained.length) return true
+  const scope = [...exiting, ...retained]
+  const timeline = questionTimeline(scope)
+  if (!timeline) return false
+  const exitingKeys = new Set(exiting.map(handoffSourceKey))
+  const retainedKeys = new Set(retained.map(handoffSourceKey))
+  if (retainedKeys.size + exitingKeys.size !== new Set(scope.map(handoffSourceKey)).size) return false
+  const crosses = (previous: Pick<SourceSpan, 'seq' | 'block'>, current: Pick<SourceSpan, 'seq' | 'block'>) =>
+    exitingKeys.has(handoffSourceKey(previous)) && retainedKeys.has(handoffSourceKey(current))
+  for (const [call, pending] of timeline.pending) {
+    const reply = timeline.settled.get(call)
+    if (reply && crosses(pending, reply)) return false
+  }
+  return !handoffRevisions(
+    scope.filter((source) => !source.question),
+    false
+  ).revisions.some(({ previous, current }) => crosses(previous, current))
+}
+
 /** Ordered choices for one newly exiting region. All content is replayed from original blocks. */
 export function* consolidateHandoffs(
   history: VerifiedHandoffHistory,
@@ -75,9 +97,16 @@ export function* consolidateHandoffs(
   const sources = [...history.sources.slice(0, priorSize), ...fresh]
   const tail = [...history.sources.slice(priorSize), ...retained]
   const before = [...sources, ...tail]
-  if (new Set(before.map(handoffSourceKey)).size !== before.length) return
+  if (new Set(before.map(handoffSourceKey)).size !== before.length || !canSeparateHandoffSources(sources, tail)) return
+  const timeline = questionTimeline(sources)
+  if (!timeline) return
+  const freshSources = new Set(fresh)
+  const hasCrossSegmentReply = [...timeline.pending].some(([call, pending]) => {
+    const reply = timeline.settled.get(call)
+    return reply && !freshSources.has(pending) && freshSources.has(reply)
+  })
   const sourceKeys = new Set(sources.map(handoffSourceKey))
-  const revisions = handoffRevisions(before).revisions.filter(({ previous }) => sourceKeys.has(handoffSourceKey(previous)))
+  const revisions = handoffRevisions(before.filter((source) => !source.question)).revisions.filter(({ previous }) => sourceKeys.has(handoffSourceKey(previous)))
   if (!fresh.length && required.length) return
   // A checkpoint's recipe must survive on its own original sources. A later,
   // retained correction may block the cut but cannot serve as durable evidence for it.
@@ -86,10 +115,12 @@ export function* consolidateHandoffs(
   const segment = compileHandoff({ sources: fresh, required })
   if (fresh.length && !segment) return
   const local = [...prior.map(({ manifest }) => manifest), ...(segment ? [segment.manifest] : [])]
-  const canReuse = sameHandoffRevisions(
-    revisions,
-    local.flatMap(({ revisions }) => revisions)
-  )
+  const canReuse =
+    !hasCrossSegmentReply &&
+    sameHandoffRevisions(
+      revisions,
+      local.flatMap(({ revisions }) => revisions)
+    )
   if (canReuse && segment) yield { kind: 'append', value: segment }
   const rendered = new Set<string>()
   if (canReuse && local.length >= 2) {

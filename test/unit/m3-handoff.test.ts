@@ -195,7 +195,7 @@ it.each([
   const locator = 'line 5 needs review [' + span.start + ',' + span.end + ')'
   expect(handoff.text).toContain(locator)
   const withoutRanges = handoff.text.replace(locator, 'line 5 needs review')
-  const previousV3 = { schema: handoffFormat, sources, entries, required, revisions, recipe: { layout: 'rebuild' } }
+  const previousV3 = { schema: 'contaxis-handoff/3', sources, entries, required, revisions, recipe: { layout: 'rebuild' } }
   expect(verifyHandoff(withoutRanges, JSON.stringify(previousV3), [tool])).toEqual(previousV3)
   expect(verifyHandoff(handoff.text, JSON.stringify(previousV3), [tool])).toBeUndefined()
   const legacy = { schema: 'contaxis-handoff/2', sources, entries, required, revisions }
@@ -216,7 +216,7 @@ it.each(['pack', 'combine'] as const)('preserves the old /3 rendering alongside 
   const end = start + Array.from(row).length
   const locator = 'needs review [' + start + ',' + end + ')'
   const legacyText = original.text.replace(locator, 'needs review')
-  const legacyJson = JSON.stringify({ ...original.manifest, recipe: { layout: 'compact' } })
+  const legacyJson = JSON.stringify({ ...original.manifest, schema: 'contaxis-handoff/3', recipe: { layout: 'compact' } })
   const legacy = verifyHandoff(legacyText, legacyJson, [first])
   if (!legacy) throw new Error('Original /3 compact recipe did not verify')
   const fresh = compileHandoff({ sources: [second], required: [] })!

@@ -1,24 +1,18 @@
 import { createHash } from 'node:crypto'
 import type { TextBlock } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
+import type { DecisionSource } from '../session/decisions'
 import type { SourceSpan } from '../session/sources'
-import { countCodePoints, projectToolEvidence, reportedJob } from './handoff-tool'
+import { countCodePoints, isQuestionTool, projectToolEvidence, questionReference, questionTimeline, renderQuestion, reportedJob } from './handoff-tool'
 
 const initialHandoffFormat = 'contaxis-handoff/1'
 const previousHandoffFormat = 'contaxis-handoff/2'
-export const handoffFormat = 'contaxis-handoff/3'
+const consolidatedFormat = 'contaxis-handoff/3'
+export const handoffFormat = 'contaxis-handoff/4'
 export const handoffProvider = 'local'
 export const handoffModel = 'contaxis-handoff'
 
-export interface HandoffSource {
-  readonly seq: number
-  readonly block: number
-  readonly role: 'user' | 'assistant' | 'tool'
-  readonly text: string
-  readonly turn: number
-  readonly toolName?: string
-  readonly isError?: boolean
-}
+export type HandoffSource = DecisionSource
 
 const position = z
   .number()
@@ -39,6 +33,17 @@ const entrySchema = z.strictObject({
   kind: z.enum(['quote', 'tool-status']),
   spans: z.array(spanSchema).min(1),
 })
+const questionSource = sourceSchema.extend({
+  question: z
+    .strictObject({
+      callSeq: position,
+      resultSeq: position,
+      form: z.enum(['immediate', 'pending', 'late']),
+      digest: sourceSchema.shape.digest,
+    })
+    .optional(),
+})
+const decisionEntry = entrySchema.extend({ kind: z.enum(['quote', 'tool-status', 'question']) })
 const revisionSchema = z.strictObject({ previous: spanSchema, current: spanSchema })
 const manifestFields = {
   sources: z.array(sourceSchema).min(1),
@@ -59,15 +64,26 @@ const segmentSchema = z.strictObject({
 const segmentedRecipe = z.strictObject({ layout: z.enum(['pack', 'combine']), segments: z.array(segmentSchema).min(2) })
 const rebuiltRecipe = z.strictObject({ layout: z.enum(['rebuild', 'compact']), reviewRanges })
 const recipeSchema = z.union([segmentedRecipe, rebuiltRecipe])
-const consolidatedSchema = z.strictObject({ schema: z.literal(handoffFormat), ...manifestFields, recipe: recipeSchema })
-const manifestSchema = z.union([legacySchema, consolidatedSchema])
+const consolidatedSchema = z.strictObject({ schema: z.literal(consolidatedFormat), ...manifestFields, recipe: recipeSchema })
+const decisionSegment = segmentSchema.extend({
+  template: z.enum([initialHandoffFormat, previousHandoffFormat, 'rebuild', 'compact', 'decision-rebuild', 'decision-compact']),
+})
+const decisionRecipe = z.union([segmentedRecipe.extend({ segments: z.array(decisionSegment).min(2) }), rebuiltRecipe.omit({ reviewRanges: true })])
+const decisionsSchema = z.strictObject({
+  schema: z.literal(handoffFormat),
+  ...manifestFields,
+  sources: z.array(questionSource).min(1),
+  entries: z.array(decisionEntry).min(1),
+  recipe: decisionRecipe,
+})
+const manifestSchema = z.discriminatedUnion('schema', [legacySchema, consolidatedSchema, decisionsSchema])
 
 export type HandoffManifest = z.infer<typeof manifestSchema>
 /** Tool-status spans locate the input to a field projection. They convey no verbatim tool coverage. */
-export type HandoffEntry = z.infer<typeof entrySchema>
+export type HandoffEntry = z.infer<typeof decisionEntry>
 export type HandoffRevision = z.infer<typeof revisionSchema>
-export type HandoffSourceReference = z.infer<typeof sourceSchema>
-type HandoffSegment = z.infer<typeof segmentSchema>
+export type HandoffSourceReference = z.infer<typeof questionSource>
+type HandoffSegment = z.infer<typeof decisionSegment>
 type LegacyFormat = z.infer<typeof legacySchema>['schema']
 
 export interface CompileHandoffInput {
@@ -162,14 +178,21 @@ export function compileHandoff(input: CompileHandoffInput): CompiledHandoff | un
   return rebuildHandoff(input, 'rebuild')
 }
 
-function compileVersion({ sources, required }: CompileHandoffInput, schema: LegacyFormat, recipe?: z.infer<typeof rebuiltRecipe>): CompiledHandoff | undefined {
+function compileVersion(
+  { sources, required }: CompileHandoffInput,
+  schema: LegacyFormat,
+  recipe?: z.infer<typeof rebuiltRecipe>,
+  decisions = false
+): CompiledHandoff | undefined {
   const initial = schema === initialHandoffFormat
   const entries: HandoffEntry[] = []
   const references: HandoffSourceReference[] = []
   const quoted = new Map<string, SourceSpan>()
   const seen = new Set<string>()
   const protectedKeys = new Set(required.map(sourceKey))
-  const { revisions, uncertain } = handoffRevisions(initial ? [] : sources, recipe !== undefined)
+  const questions = decisions ? questionTimeline(sources) : undefined
+  if (decisions && !questions) return undefined
+  const { revisions, uncertain } = handoffRevisions(initial ? [] : decisions ? sources.filter((source) => !source.question) : sources, recipe !== undefined)
   const omitted = recipe?.layout === 'compact' ? closedProgress(sources) : new Set<string>()
   const userBlocks = new Map<number, number>()
   for (const { role, seq } of sources) if (role === 'user') userBlocks.set(seq, (userBlocks.get(seq) ?? 0) + 1)
@@ -197,10 +220,23 @@ function compileVersion({ sources, required }: CompileHandoffInput, schema: Lega
     const key = sourceKey(source)
     if (seen.has(key) || (source.role !== 'tool' && (source.toolName !== undefined || source.isError !== undefined))) return undefined
     seen.add(key)
-    references.push(reference(source))
+    const question = questions?.evidenceBySource.get(source)
+    references.push({ ...reference(source), ...(question && { question: questionReference(question) }) })
+    if (question) {
+      const settled = question.form === 'pending' ? questions?.settled.get(question.callSeq) : undefined
+      lines.push(renderQuestion(source, question, (text) => quote(text, false), settled))
+      entries.push({ kind: 'question', spans: [spanOf(source, 0, countCodePoints(source.text))] })
+      prior = undefined
+      continue
+    }
+    if (decisions && isQuestionTool(source)) return undefined
     if (omitted.has(key) && !protectedKeys.has(key)) continue
     if (source.role === 'tool') {
-      const { detail, spans } = projectToolEvidence(source, recipe ? 'extended-evidence' : initial ? 'status-only' : 'evidence', recipe?.reviewRanges === true)
+      const { detail, spans } = projectToolEvidence(
+        source,
+        recipe ? 'extended-evidence' : initial ? 'status-only' : 'evidence',
+        decisions || recipe?.reviewRanges === true
+      )
       lines.push(`Tool #${key}${detail}`)
       entries.push({ kind: 'tool-status', spans })
     } else if (initial ? source.text.trim() : source.text.length) {
@@ -240,7 +276,7 @@ function compileVersion({ sources, required }: CompileHandoffInput, schema: Lega
   }
 
   return finishHandoff(lines.join('\n'), {
-    schema: recipe ? handoffFormat : schema,
+    schema: decisions ? handoffFormat : recipe ? consolidatedFormat : schema,
     sources: references,
     entries,
     required: required.map(({ seq, block, start, end }) => ({ seq, block, start, end })),
@@ -272,20 +308,20 @@ function finishHandoff(text: string, value: unknown): CompiledHandoff | undefine
 
 /** Rebuild a single checkpoint exclusively from ordered original blocks. */
 export function rebuildHandoff(input: CompileHandoffInput, layout: 'rebuild' | 'compact'): CompiledHandoff | undefined {
-  return compileVersion(input, previousHandoffFormat, { layout, reviewRanges: true })
+  return compileVersion(input, previousHandoffFormat, { layout }, true)
 }
 
 /** Flatten the rendering recipe; verification never uses stored checkpoint text as a source. */
 export function handoffSegments(manifest: HandoffManifest): readonly HandoffSegment[] {
-  if (manifest.schema !== handoffFormat) return [{ end: manifest.sources.length, template: manifest.schema, required: manifest.required, heading: true }]
+  if (!('recipe' in manifest)) return [{ end: manifest.sources.length, template: manifest.schema, required: manifest.required, heading: true }]
   if ('segments' in manifest.recipe) return manifest.recipe.segments
   return [
     {
       end: manifest.sources.length,
-      template: manifest.recipe.layout,
+      template: manifest.schema === handoffFormat ? `decision-${manifest.recipe.layout}` : manifest.recipe.layout,
       required: manifest.required,
       heading: true,
-      ...(manifest.recipe.reviewRanges && { reviewRanges: true }),
+      ...('reviewRanges' in manifest.recipe && manifest.recipe.reviewRanges && { reviewRanges: true }),
     },
   ]
 }
@@ -299,10 +335,20 @@ export function sameHandoffRevisions(a: readonly HandoffRevision[], b: readonly 
 }
 
 export function packHandoff(sources: readonly HandoffSource[], segments: readonly HandoffSegment[], layout: 'pack' | 'combine'): CompiledHandoff | undefined {
+  return packVersion(sources, segments, layout, false)
+}
+
+function packVersion(
+  sources: readonly HandoffSource[],
+  segments: readonly HandoffSegment[],
+  layout: 'pack' | 'combine',
+  legacy: boolean
+): CompiledHandoff | undefined {
   const plans: CompiledHandoff[] = []
   const headings = new Set<string>()
   const output: string[] = []
   const renderedSegments: HandoffSegment[] = []
+  const sectionBySource = new Map<HandoffSource, number>()
   let start = 0
   for (const segment of segments) {
     if (segment.end <= start || segment.end > sources.length) return undefined
@@ -311,8 +357,11 @@ export function packHandoff(sources: readonly HandoffSource[], segments: readonl
     const compiled =
       template === 'compact' || template === 'rebuild'
         ? compileVersion(input, previousHandoffFormat, { layout: template, ...(segment.reviewRanges && { reviewRanges: true }) })
-        : compileVersion(input, template)
+        : template === 'decision-compact' || template === 'decision-rebuild'
+          ? rebuildHandoff(input, template === 'decision-compact' ? 'compact' : 'rebuild')
+          : compileVersion(input, template)
     if (!compiled) return undefined
+    for (const source of input.sources) sectionBySource.set(source, plans.length)
     const newline = compiled.text.indexOf('\n')
     const head = compiled.text.slice(0, newline)
     const heading = layout === 'combine' ? !headings.has(head) : segment.heading
@@ -324,10 +373,20 @@ export function packHandoff(sources: readonly HandoffSource[], segments: readonl
     start = segment.end
   }
   if (start !== sources.length || new Set(sources.map(sourceKey)).size !== sources.length) return undefined
+  if (!legacy) {
+    const timeline = questionTimeline(sources)
+    if (!timeline || sources.some((source) => isQuestionTool(source) && !timeline.evidenceBySource.has(source))) return undefined
+    for (const [call, pending] of timeline.pending) {
+      const reply = timeline.settled.get(call)
+      if (reply && sectionBySource.get(pending) !== sectionBySource.get(reply)) return undefined
+    }
+    const renderedQuestions = plans.flatMap(({ manifest }) => manifest.entries).filter(({ kind }) => kind === 'question')
+    if (renderedQuestions.length !== timeline.evidenceBySource.size) return undefined
+  }
   const revisions = plans.flatMap(({ manifest }) => manifest.revisions)
   if (!sameHandoffRevisions(revisions, handoffRevisions(sources).revisions)) return undefined
   return finishHandoff(output.join('\n'), {
-    schema: handoffFormat,
+    schema: legacy ? consolidatedFormat : handoffFormat,
     sources: plans.flatMap(({ manifest }) => manifest.sources),
     entries: plans.flatMap(({ manifest }) => manifest.entries),
     required: plans.flatMap(({ manifest }) => manifest.required),
@@ -341,11 +400,10 @@ export function verifyHandoff(text: string, rawOutput: unknown, sources: readonl
   const manifest = parseHandoffManifest(rawOutput)
   if (!manifest) return undefined
   const input = { sources, required: manifest.required }
-  const compiled =
-    manifest.schema !== handoffFormat
-      ? compileVersion(input, manifest.schema)
-      : 'segments' in manifest.recipe
-        ? packHandoff(sources, manifest.recipe.segments, manifest.recipe.layout)
-        : compileVersion(input, previousHandoffFormat, manifest.recipe)
+  const compiled = !('recipe' in manifest)
+    ? compileVersion(input, manifest.schema)
+    : 'segments' in manifest.recipe
+      ? packVersion(sources, manifest.recipe.segments, manifest.recipe.layout, manifest.schema === consolidatedFormat)
+      : compileVersion(input, previousHandoffFormat, manifest.recipe, manifest.schema === handoffFormat)
   if (compiled?.text === text && compiled.rawOutput[0].text === JSON.stringify(manifest)) return manifest
 }
