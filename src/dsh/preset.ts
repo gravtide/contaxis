@@ -106,7 +106,11 @@ export function apply(ctx: Context, config: PresetConfig = {}): void {
         }
       }
       const view = host.read(agent.session)
-      if (action === 'status') return { kind: 'success', text: formatStatus(agent, view, estimateTokens(agent, ctx.get('tokenMeter')), statusFor(agent)) }
+      if (action === 'status') {
+        const status = formatStatus(agent, view, estimateTokens(agent, ctx.get('tokenMeter')), statusFor(agent))
+        const issue = recall?.lastIssue(agent)
+        return { kind: 'success', text: issue ? status + '\nRecall blocked: ' + issue : status }
+      }
       const text = formatInspect(view)
       const ranges = recall && canManage(agent) && view.snapshot ? await inspectRecallRanges(ctx, agent, view.snapshot) : []
       return { kind: 'success', text: [text, ...ranges].join('\n') }
