@@ -77,12 +77,22 @@ async function worker(root, phase, baseline) {
       const { session } = agent
       const turn = (prompt) => ordinaryTurn(model, agent, prompt)
       const observed = []
-      const check = (request, source, file, lines, absent) => {
+      const check = async (subject, request, source, file, lines, absent) => {
         const { messages } = request
         const result = pairedRead(messages, source, file)
+        const visible = new Set(subject.session.surface.nodes)
+        const output = (await toolResults(subject)).find((event) => visible.has(event.seq) && event.data.message.id === result.id)
+        assert.ok(output, 'Expected a visible persisted result for the original message')
+        assert.deepEqual(result, output.data.message, 'The adapter input must match the persisted result')
+        const receipt = ctx.contaxisHost.read(subject.session).presented.get(output.seq)
+        assert.ok(receipt, 'The normally returned request must confirm presentation of the persisted result')
+        const [reply] = await subject.session.readEvents(receipt.replySeq, receipt.replySeq + 1)
+        assert.equal(reply?.type, 'assistant/message', 'Presentation must point to a persisted assistant reply')
         for (const line of absent) assert.equal(occurrences(messages, row(line)), 0)
         observed.push({
           source: source.seq,
+          output: output.seq,
+          reply: receipt.replySeq,
           toolCallId: result.toolCallId,
           copies: Object.fromEntries([...lines, 32].map((line) => [line, occurrences([result], row(line))])),
           tokens: request.estimatedInputTokens,
@@ -98,10 +108,10 @@ async function worker(root, phase, baseline) {
         assert.equal(readFileSync(join(workspace, recordFile), 'utf8'), record(diskVersion))
         const before = (await toolResults(agent)).length
         const repeated = await turn(query(16))
-        check(repeated, source, recordFile, [16], [15, 17, 18])
+        await check(agent, repeated, source, recordFile, [16], [15, 17, 18])
         assert.equal((await toolResults(agent)).length, before, 'Cold reopen must reuse the same retained line')
         const expanded = await turn(query(18))
-        check(expanded, source, recordFile, [16, 18], [15, 17])
+        await check(agent, expanded, source, recordFile, [16, 18], [15, 17])
         assert.equal(occurrences(expanded.messages, row(18, diskVersion)), 0)
         assertRows(expanded.messages, pairedRead(expanded.messages, source), [32])
       } else {
@@ -112,11 +122,11 @@ async function worker(root, phase, baseline) {
         assertExcerpt(supplied.messages, source)
         const before = (await toolResults(agent)).length
         const first = await turn(query(16))
-        check(first, source, recordFile, [16], [15, 17, 18])
+        await check(agent, first, source, recordFile, [16], [15, 17, 18])
         const afterFirst = (await toolResults(agent)).length
         assert.equal(afterFirst - before, baseline ? 0 : 1)
         const repeated = await turn(query(16))
-        check(repeated, source, recordFile, [16], [15, 17, 18])
+        await check(agent, repeated, source, recordFile, [16], [15, 17, 18])
         assert.equal((await toolResults(agent)).length, afterFirst, 'A covered request must avoid a duplicate write')
         assertRows(repeated.messages, pairedRead(repeated.messages, source), [32])
 
@@ -137,7 +147,7 @@ async function worker(root, phase, baseline) {
           const reduced = await ordinaryTurn(model, alternate, 'Continue reviewing the diagnostic report.')
           assertExcerpt(reduced.messages, firstRead, alternateFile)
           const rephrased = await ordinaryTurn(model, alternate, paraphrase(16, alternateFile))
-          check(rephrased, firstRead, alternateFile, [16], [15, 17, 18])
+          await check(alternate, rephrased, firstRead, alternateFile, [16], [15, 17, 18])
         } finally {
           await independent.dispose()
         }
