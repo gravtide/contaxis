@@ -1,9 +1,10 @@
 import type {} from '@deepseek-ai/dsh-compaction-basic'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import { SessionLogOffset, SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, SessionSeq, type Session, type SessionEvent, type SessionEventInput } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
+import { renderResultPage } from '../context/paging'
 import { formatRecallSpan, readOriginalCall, readRecallEvent } from '../recovery/recall'
 import { sessionKeyFromHeader } from '../session/session-log'
 import { sameSessionKey, type SourceSpan } from '../session/sources'
@@ -121,7 +122,9 @@ async function verifyRetained(session: Session, replacement: ToolResult, retaine
   const baseCount = retained.length - recallCount
   if (baseCount > 0 && !(baseCount === 1 && base.text === slices[0])) {
     const points = sourceBlocks.get(0)
-    if (!points || !matchesExcerpt(base.text, points, retained.slice(0, baseCount), slices)) return false
+    const page = points && renderResultPage(original.seq, points, retained.slice(0, baseCount))
+    if (!points || (!(page?.omitted.length && page.text === base.text) && !matchesExcerpt(base.text, points, retained.slice(0, baseCount), slices)))
+      return false
   }
   if (recallCount > 0) {
     const call = await readOriginalCall(session, original.seq, original.sourceEventSeqs, data.message.toolCallId)
@@ -202,73 +205,83 @@ async function readVerifiedReplacement(session: Session, event: ToolResult, orig
   return { originalSeq, ...(representativeSeq === undefined ? {} : { representativeSeq }), retained }
 }
 
-/** Replace one still-current result and price the shadowed node in the same in-memory append. */
-export function replaceToolResult(
+/** Replace distinct still-current results with a price immediately before each replacement, in one batch. */
+export function replaceToolResults(
   session: Session,
   meter: Pick<TokenMeter, 'estimateMessage'>,
-  { current, content, expectedGeneration, originalSeq, representativeSeq, retained }: ToolReplacement
-): ToolResult | undefined {
-  const { seq } = current
-  const ownsNode = () => session.surface.contentGeneration === expectedGeneration && session.surface.nodes.includes(seq)
-  if (!ownsNode()) return undefined
-  const message = session.deriveEventMessage(current)
-  if (message?.role !== 'tool' || !session.deriveMessages().includes(message)) return undefined
+  replacements: readonly ToolReplacement[]
+): ToolResult[] | undefined {
+  if (replacements.length === 0) return []
+  const generation = session.surface.contentGeneration
+  const firstSeq = session.seq
+  const nodes = new Set<number>(session.surface.nodes)
+  const visible = new Set(session.deriveMessages())
   const key = sessionKeyFromHeader(session.header, session.inheritedEventCount)
-  const source = metadata.safeParse({
-    version: 1,
-    session: key,
-    outputSeq: session.seq + 1,
-    originalSeq,
-    ...(representativeSeq === undefined ? {} : { representativeSeq }),
-    retained,
-  })
-  if (
-    !source.success ||
-    originalSeq < session.inheritedEventCount ||
-    originalSeq > seq ||
-    retained.some((span) => span.seq !== originalSeq) ||
-    (representativeSeq !== undefined && (representativeSeq >= session.seq || representativeSeq === originalSeq))
-  )
-    return undefined
+  const inputs: SessionEventInput[] = []
+  const currentSeqs = new Set(replacements.map(({ current }) => current.seq))
+  if (currentSeqs.size !== replacements.length) return undefined
 
-  const shadowedTokenCount = meter.estimateMessage(message)
-  if (!ownsNode() || source.data.outputSeq !== session.seq + 1 || !Number.isSafeInteger(shadowedTokenCount) || shadowedTokenCount < 0) return undefined
-  const {
-    session: { cwd, ...owner },
-    representativeSeq: representative,
-    ...record
-  } = source.data
-  const sourceEventSeqs = originalSeq === seq ? [seq] : [SessionSeq(originalSeq), seq]
-  // DSH requires byte-equivalent result metadata on a replacement. Provenance
-  // travels with the native shadow price instead, in the same accepted batch.
-  const price = {
-    shadowedRange: { start: seq, end: seq },
-    shadowedSeqs: [seq],
-    shadowedTokenCount,
-    contaxisReplacement: {
-      ...record,
-      session: { ...owner, ...(cwd === undefined ? {} : { cwd }) },
-      ...(representative === undefined ? {} : { representativeSeq: representative }),
-    },
+  for (const { current, content, expectedGeneration, originalSeq, representativeSeq, retained } of replacements) {
+    const { seq } = current
+    if (generation !== expectedGeneration || !nodes.has(seq)) return undefined
+    const message = session.deriveEventMessage(current)
+    if (message?.role !== 'tool' || !visible.has(message)) return undefined
+    const source = metadata.safeParse({
+      version: 1,
+      session: key,
+      outputSeq: firstSeq + inputs.length + 1,
+      originalSeq,
+      ...(representativeSeq === undefined ? {} : { representativeSeq }),
+      retained,
+    })
+    if (
+      !source.success ||
+      originalSeq < session.inheritedEventCount ||
+      originalSeq > seq ||
+      retained.some((span) => span.seq !== originalSeq) ||
+      (representativeSeq !== undefined &&
+        (representativeSeq >= firstSeq || representativeSeq === originalSeq || currentSeqs.has(SessionSeq(representativeSeq))))
+    )
+      return undefined
+    const shadowedTokenCount = meter.estimateMessage(message)
+    if (!Number.isSafeInteger(shadowedTokenCount) || shadowedTokenCount < 0) return undefined
+    const {
+      session: { cwd, ...owner },
+      representativeSeq: representative,
+      ...record
+    } = source.data
+    const sourceEventSeqs = originalSeq === seq ? [seq] : [SessionSeq(originalSeq), seq]
+    const price = {
+      shadowedRange: { start: seq, end: seq },
+      shadowedSeqs: [seq],
+      shadowedTokenCount,
+      contaxisReplacement: {
+        ...record,
+        session: { ...owner, ...(cwd === undefined ? {} : { cwd }) },
+        ...(representative === undefined ? {} : { representativeSeq: representative }),
+      },
+    }
+    inputs.push(
+      ['compaction/prune', price],
+      [
+        'tool/result',
+        { ...current.data, message: { ...message, content } },
+        {
+          surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
+          sourceEventSeqs,
+        },
+      ]
+    )
   }
-  // A replayed price without its replacement leaves the node intact. DSH's meter
-  // arms the new price for the immediately following event, superseding that claim.
-  const [, replacement] = session.append([
-    ['compaction/prune', price],
-    [
-      'tool/result',
-      {
-        ...current.data,
-        message: { ...message, content },
-      },
-      {
-        surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
-        sourceEventSeqs,
-      },
-    ],
-  ])
-  if (replacement?.type !== 'tool/result') return undefined
-  // Start verification at publication so subsequent lookups can reuse it.
-  if (retained.length) void readToolReplacement(session, replacement)
-  return replacement
+  if (session.surface.contentGeneration !== generation || session.seq !== firstSeq) return undefined
+  const committed = session.append(inputs).filter((event): event is ToolResult => event.type === 'tool/result')
+  for (const [index, event] of committed.entries()) {
+    if (replacements[index].retained.length) void readToolReplacement(session, event)
+  }
+  return committed
+}
+
+/** Replace one still-current result and price the shadowed node in the same in-memory append. */
+export function replaceToolResult(session: Session, meter: Pick<TokenMeter, 'estimateMessage'>, replacement: ToolReplacement): ToolResult | undefined {
+  return replaceToolResults(session, meter, [replacement])?.[0]
 }
