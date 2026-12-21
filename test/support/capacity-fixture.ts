@@ -9,9 +9,10 @@ import { isAgentLoopRequest, type LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import { loadContaxis, managedDefinition } from './contaxis-fixture'
 import { withReadFixture, type ReadFixture } from './read-fixture'
 
-interface CapacityComposition {
+export interface CapacityComposition {
   readonly engine: typeof BasicCompactionEngine
   readonly bindPresetPolicy?: boolean
+  preparePreset?(fixture: ReadFixture): Promise<PresetDefinition['plugins']>
   readonly preset: Plugin<{ localManagement?: boolean; capacityManagement?: boolean }>
 }
 
@@ -56,10 +57,12 @@ export async function withCapacityFixture(run: (fixture: ReadFixture) => Promise
     if (managed) {
       ctx.loader.builtins['capacity-engine'] = managed.engine
       ctx.loader.builtins['capacity-preset'] = managed.preset
+      const additional = (await managed.preparePreset?.(fixture)) ?? []
       await ctx.agentPresets.register({
         id: capacityPresets.managed,
         plugins: [
           group('cordis:capacity-engine', false),
+          ...additional,
           { id: 'contaxis', name: 'cordis:capacity-preset', config: { localManagement: true, capacityManagement: managed.bindPresetPolicy ?? true } },
         ],
       })
