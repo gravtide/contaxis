@@ -98,7 +98,7 @@ export async function measureAutomaticRecallBudget(agent: Agent, signal: AbortSi
   return measureCapacityBudget({ agent, signal, admitted, target: route.config }, route)
 }
 
-export function assessAutomaticRecallBudget(budget: CapacityBudget | undefined, recallTokens: number): RecallBudgetAssessment {
+export function assessAutomaticRecallBudget(budget: CapacityBudget | undefined, recallTokens: number | undefined): RecallBudgetAssessment {
   if (!budget || !isTokenCount(recallTokens)) return unknownRecallBudget
   const deficit = budget.U + recallTokens - budget.B
   return deficit <= 0

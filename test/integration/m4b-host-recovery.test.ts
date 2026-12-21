@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import * as toolFs from '@deepseek-ai/dsh-tool-fs'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { expect, it } from 'vitest'
 import Engine from '../../src/dsh/engine'
@@ -14,7 +16,7 @@ import { readFileThroughAgent } from '../support/read-fixture'
 
 const modules = { engine: Engine, preset }
 const file = 'record.txt'
-const query = (line: number) => '首次读取 record.txt 的第 ' + line + ' 行原文是什么？'
+const query = (line: number, path = file) => '首次读取 ' + path + ' 的第 ' + line + ' 行原文是什么？'
 const lines = Array.from({ length: 64 }, (_, index) => 'log ' + String(index + 1).padStart(4, '0') + (index === 31 ? ' result FAIL' : ' status idle'))
 const payload = lines.join('\r\n') + '\r\n'
 const row = (line: number) => String(line) + ': ' + lines[line - 1]
@@ -116,7 +118,9 @@ it('leaves a same-name source ambiguous until the user supplies its directory', 
     const before = await results(agent)
     await send(agent, query(16))
     expect(await results(agent)).toHaveLength(before.length)
-    await send(agent, '首次读取 west/record.txt 的第 16 行原文是什么？')
+    const inspected = await ctx.commands.execute(agent, '/contaxis inspect', [], new AbortController().signal)
+    expect(inspected?.result.text).toContain('More than one source path matches.')
+    await send(agent, query(16, 'west/record.txt'))
     const recovered = (await results(agent)).at(-1)
     assert.ok(recovered)
     expect(recovered.seq).toBeGreaterThan(before.at(-1)!.seq)
@@ -291,5 +295,100 @@ it('reports the exact retired gap through inspect without changing the visible r
     expect(reopened.session.deriveMessages()).toEqual(surface)
     expect(model.requests).toHaveLength(count)
     expect((await reopened.session.readEvents(cursor)).map(({ type }) => type)).toEqual(['command/run', 'command/done'])
+  }, modules)
+})
+
+it.each(['east/record.txt', 'west/record.txt'])('resolves a qualified request after a failed read of %s', async (failed) => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    const { agent } = await create('host-failed-directory', capacityPresets.managed)
+    await readFileThroughAgent(model, agent, { file_path: failed })
+    const [failure] = await results(agent)
+    expect(failure.data.message.isError).toBe(true)
+    const path = 'west/record.txt'
+    await mkdir(join(workspace, 'west'))
+    await writeFile(join(workspace, path), payload)
+    await readFileThroughAgent(model, agent, { file_path: path })
+    const [, original] = await results(agent)
+    await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
+    await send(agent, 'Continue the review.')
+    expect(body((await results(agent)).at(-1)!.data.message)).not.toContain(row(16))
+
+    await send(agent, query(16, path))
+    const actual = model.requests.at(-1)?.messages.find(({ id }) => id === original.data.message.id)
+    assert.ok(actual)
+    expect(body(actual).includes(row(16))).toBe(failed !== path)
+  }, modules)
+})
+
+it('pauses while an unofficial read shadows the declared source and resumes after unload', async () => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    await writeFile(join(workspace, file), payload)
+    const { agent } = await create('host-shadowed-read', capacityPresets.managed)
+    await readFileThroughAgent(model, agent, { file_path: file })
+    const [original] = await results(agent)
+    await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
+    await send(agent, 'Continue.')
+    const before = await results(agent)
+    expect(body(before.at(-1)!.data.message)).not.toContain(row(16))
+
+    const delegated = {
+      ...toolFs,
+      name: 'fixture-temporarily-shadowed-read',
+      apply(scope: Context, config: toolFs.Config) {
+        toolFs.apply(scope, config)
+      },
+    }
+    const load = () => agent.ctx.plugin(delegated, { read: true, write: false, edit: false, readImage: false, applyPatch: false })
+    const official = ctx.tools.get('read', agent)
+    let shadow: ReturnType<typeof load> | undefined
+    const off = ctx.on('agent/request', async ({ agent: subject }, next) => {
+      const config = await next()
+      if (subject === agent && !shadow) await (shadow = load())
+      return config
+    })
+    try {
+      await send(agent, query(16))
+      expect(ctx.tools.get('read', agent)).not.toBe(official)
+      expect(await results(agent)).toHaveLength(before.length)
+    } finally {
+      off()
+      await shadow?.dispose()
+    }
+    expect(ctx.tools.get('read', agent)).toBe(official)
+    await send(agent, query(16))
+    expect(await results(agent)).toHaveLength(before.length + 1)
+    const actual = model.requests.at(-1)?.messages.find(({ id }) => id === original.data.message.id)
+    assert.ok(actual)
+    expect(body(actual)).toContain(row(16))
+  }, modules)
+})
+
+it('reports lookup failures only after exact admission and clears them on the next ordinary turn', async () => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    const { agent } = await create('host-lookup-notices', capacityPresets.managed)
+    const inspect = async () => (await ctx.commands.execute(agent, '/contaxis inspect', [], new AbortController().signal))?.result.text
+    const off = ctx.on(
+      'agent/request',
+      async ({ agent: subject }, next) => {
+        const result = await next()
+        if (subject === agent) agent.cancel({ kind: 'user' })
+        return result
+      },
+      { prepend: true }
+    )
+    await send(agent, query(16))
+    off()
+    expect(await inspect()).not.toContain('Automatic read lookup:')
+    expect(model.requests).toHaveLength(0)
+
+    await send(agent, query(16))
+    expect(await inspect()).toContain('No matching read was found in this session log.')
+    await send(agent, '同事问：“' + query(16) + '”')
+    expect(await inspect()).not.toContain('Automatic read lookup:')
+
+    await writeFile(join(workspace, file), payload)
+    await readFileThroughAgent(model, agent, { file_path: file })
+    await send(agent, query(65))
+    expect(await inspect()).toContain('The requested lines are outside the first complete read.')
   }, modules)
 })

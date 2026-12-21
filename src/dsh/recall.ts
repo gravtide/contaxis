@@ -17,11 +17,10 @@ import {
   measureAutomaticRecallBudget,
   recallTokenDelta,
   resolveRecallBudget,
-  unknownRecallBudget,
   type RecallPrice,
 } from './recall-budget'
 import { inspectRecall } from './automatic-recall-position'
-import { extendRecall, recallDifference, recallMessage, withRecallWrite, type RecallWrite } from './automatic-recall-render'
+import { extendAutomaticRecall, extendRecall, recallDifference, recallMessage, withRecallWrite, type RecallWrite } from './automatic-recall-render'
 import { readToolReplacement, replaceToolResults } from './tool-replacement'
 
 function missing(reference: ScopedSourceSpan, reason: string, gaps: readonly SourceSpan[] = [reference.span]) {
@@ -102,6 +101,14 @@ interface AutomaticIssue {
   readonly retired?: true
 }
 
+function registeredRead(agent: Agent): ToolDefinition | undefined {
+  try {
+    return agent.ctx.get('tools')?.get('read', agent)
+  } catch {
+    return undefined
+  }
+}
+
 function evidencePositions(session: Session): readonly Message[] {
   return session
     .deriveMessages()
@@ -175,7 +182,7 @@ export function createRecallHandler(
         owns(agent) &&
         sameSelection(batch.selection, agent.model.current()) &&
         !batch.signal.aborted &&
-        agent.ctx.get('tools')?.get('read', agent) === batch.read &&
+        registeredRead(agent) === batch.read &&
         batch.position.valid()
       )
     } catch {
@@ -187,7 +194,7 @@ export function createRecallHandler(
     if (!canFitRecall || !position.spans.length || signal.aborted || !owns(agent)) return
     const { session } = agent
     const selection = agent.model.current()
-    const read = agent.ctx.get('tools')?.get('read', agent)
+    const read = registeredRead(agent)
     if (!selection || !read) return
     const key = sessionKeyFromHeader(session.header, session.inheritedEventCount)
     const references = mergeSourceSpans(
@@ -427,7 +434,7 @@ export function createRecallHandler(
         issue.batch.session === agent.session &&
         sameSelection(issue.batch.selection, agent.model.current()) &&
         !issue.batch.signal.aborted &&
-        agent.ctx.get('tools')?.get('read', agent) === issue.batch.read
+        registeredRead(agent) === issue.batch.read
       ) {
         const visible = new Set(evidencePositions(agent.session))
         if (issue.evidence.every((message) => visible.has(message))) return issue
@@ -511,7 +518,7 @@ export function createRecallHandler(
       sameSelection(config, agent.model.current()) &&
       generation === session.surface.contentGeneration
     const autoCurrent = () => current() && currentAutomatic(agent, staged)
-    const route = await resolveRecallBudget(agent, signal, config)
+    let route = await resolveRecallBudget(agent, signal, config)
     if (!current()) return
     const manualWrites = new Map<number, RecallWrite>()
     for (const reference of manual?.references ?? []) {
@@ -536,6 +543,7 @@ export function createRecallHandler(
 
     const writes = new Map(manualWrites)
     const issues: AutomaticIssue[] = []
+    const optionalAdditions: ScopedSourceSpan[] = []
     const base = staged && autoCurrent() && route ? await measureAutomaticRecallBudget(agent, signal, route, staged.position.input) : undefined
     const prices = blockedPrices.get(session) ?? new Map<string, number>()
     for (const reference of staged?.references ?? []) {
@@ -553,44 +561,17 @@ export function createRecallHandler(
         }
         if (prepared.kind !== 'replace') continue
         const prior = writes.get(prepared.current.seq)
-        const ranges = recallDifference(reference, prepared, prior)
-        if (!ranges?.length) continue
-        if (!base || session.seq !== base.measurement.logRevision) {
-          issues.push({ span, text: missing(reference, unknownRecallBudget.reason, ranges).text })
-          continue
-        }
-        // Cache only this render's increment. Reprice the live request and the
-        // other selected ranges even when its immutable source is unchanged.
-        const used = recallTokenDelta(agent, [...writes.values()])
-        if (used === undefined) continue
-        const priceKey = JSON.stringify([base.pricingKey, prepared.current.seq, prior?.added, ranges])
-        const known = prices.get(priceKey)
-        if (known !== undefined) {
-          const assessment = assessAutomaticRecallBudget(base, used + known)
-          if (assessment.kind !== 'fits') {
-            issues.push({ span, text: missing(reference, assessment.reason, ranges).text })
-            continue
-          }
-        }
-        const write = await extendRecall(agent, prepared, ranges, prior)
-        if (!write || !autoCurrent() || base.measurement.logRevision !== session.seq) continue
-        const candidates = withRecallWrite(writes, write)
-        const tokens = recallTokenDelta(agent, [...candidates.values()])
-        if (tokens === undefined) continue
-        const assessment = assessAutomaticRecallBudget(base, tokens)
-        if (assessment.kind === 'fits') {
-          writes.set(prepared.current.seq, write)
-        } else {
-          prices.set(priceKey, tokens - used)
-          if (prices.size > 24) prices.delete(prices.keys().next().value!)
-          blockedPrices.set(session, prices)
-          issues.push({ span, text: missing(reference, assessment.reason, ranges).text })
-        }
+        const remaining = recallDifference(reference, prepared, prior)
+        if (!remaining?.length) continue
+        const gap = await extendAutomaticRecall(agent, prepared, remaining, writes, base, prices, autoCurrent)
+        if (gap) issues.push({ span, text: missing(reference, gap.reason, gap.gaps).text })
+        if (writes.get(prepared.current.seq) !== prior) optionalAdditions.push(...remaining.map((span) => ({ session: reference.session, span })))
       } catch (error) {
         ctx.logger.debug('Contaxis could not verify automatic recall for %s', formatRecallSpan(reference.span), error)
       }
     }
 
+    if (prices.size) blockedPrices.set(session, prices)
     if (!current()) return
     const commit = (planned: ReadonlyMap<number, RecallWrite>) => {
       const entries = [...planned.values()]
@@ -614,19 +595,34 @@ export function createRecallHandler(
       }
       return true
     }
-    const allowAutomatic = staged && autoCurrent() && (!base || base.measurement.logRevision === session.seq)
-    if (!allowAutomatic || !commit(writes)) {
-      const assessment = assessRecallBudget(agent, route, [...manualWrites.values()], manual?.position?.input)
-      if (current() && manualWrites.size > 0 && assessment.kind === 'fits') commit(manualWrites)
-      if (allowAutomatic && writes.size) {
-        automaticIssues.set(agent, {
-          batch: staged,
-          evidence: evidencePositions(session),
-          issues: [{ span: staged.references[0].span, text: 'Automatic recall could not verify the current tool positions for a combined replacement.' }],
-          refresh: false,
-        })
+    let priced = true
+    if (staged && autoCurrent() && optionalAdditions.length) {
+      // The provider's window or active tool declarations can change during source reads.
+      route = await resolveRecallBudget(agent, signal, config)
+      const latest = route && (await measureAutomaticRecallBudget(agent, signal, route, staged.position.input))
+      const tokens = recallTokenDelta(agent, [...writes.values()])
+      if (!current()) return
+      const assessment = assessAutomaticRecallBudget(latest?.measurement.logRevision === session.seq ? latest : undefined, tokens)
+      priced = assessment.kind === 'fits'
+      if (assessment.kind !== 'fits') {
+        for (const reference of optionalAdditions) issues.push({ span: reference.span, text: missing(reference, assessment.reason).text })
       }
-    } else if (issues.length) {
+    }
+
+    const allowAutomatic = staged && autoCurrent()
+    if (!allowAutomatic || !priced || !commit(writes)) {
+      if (allowAutomatic && priced) {
+        for (const reference of optionalAdditions) {
+          issues.push({ span: reference.span, text: missing(reference, 'The tool position changed before the combined replacement.').text })
+        }
+      }
+      const assessment = assessRecallBudget(agent, route, [...manualWrites.values()], manual?.position?.input)
+      if (manual && current() && manualWrites.size > 0) {
+        if (assessment.kind === 'fits') commit(manualWrites)
+        else budgetIssues.set(agent, missing(manual.references[0], assessment.reason).text)
+      }
+    }
+    if (staged && currentAutomatic(agent, staged) && issues.length) {
       automaticIssues.set(agent, { batch: staged, evidence: evidencePositions(session), issues, refresh: false })
     }
   }

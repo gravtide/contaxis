@@ -181,6 +181,23 @@ it('leaves an over-budget automatic increment optional, skips repeat slicing and
   }, composition)
 })
 
+it('rechecks the adapter window when it shrinks during an automatic slice read', async () => {
+  await withCapacityFixture(async (fixture) => {
+    const { ctx, model } = fixture
+    const { agent, original, span, text } = await readSource(fixture, 'assembly-window-change')
+    await duplicate(model, agent, original.seq)
+    const window = model.requests.at(-1)!.estimatedInputTokens + 220
+    const count = (await results(agent)).length
+    activate(agent, [{ ...span, start: 0, end: Array.from(text).length }])
+    slices.mockImplementationOnce(() => model.setRoute('fixture', { contextWindow: window, maxInputTokens: window }))
+    await send(agent, prompt)
+    expect(model.requests.at(-1)?.outcome).toBe('answer')
+    expect(await results(agent)).toHaveLength(count)
+    expect((await agent.session.readEvents()).some(({ type }) => type === 'compaction/summary')).toBe(false)
+    expect((await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.text).toContain('Automatic recall needs')
+  }, composition)
+})
+
 it('discards an invalidated step and distinguishes cancellation after adoption from presentation', async () => {
   await withCapacityFixture(async (fixture) => {
     const { ctx, model } = fixture

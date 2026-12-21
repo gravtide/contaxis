@@ -17,6 +17,7 @@ import type { SessionSnapshot } from '../session/projection'
 import type { RequestKey } from '../session/requests'
 import { sessionKeyFromHeader } from '../session/session-log'
 import { readSourceSpan, sameSessionKey, type SourceSpan } from '../session/sources'
+import { createAutomaticReadIssues } from './automatic-read-issues'
 import { createAutomaticReadIndex } from './automatic-read-locator'
 import { createReadLineMemory, type ReadLineMemory } from './memory-read-retention'
 import type { ContaxisObserver } from './observer'
@@ -260,6 +261,8 @@ export function createLocalManagement(
   const invalidReplay = new WeakSet<Session>()
   const replays = new WeakMap<Session, Promise<void>>()
   const lineMemory = new WeakMap<Session, ReadLineMemory>()
+  const lookupIssues = automaticRecovery ? createAutomaticReadIssues() : undefined
+  const readWitnesses = new WeakMap<Session, Set<number>>()
   const automaticReads = new WeakMap<Session, ReturnType<typeof createAutomaticReadIndex>>()
   const declarations = new WeakMap<Agent, { readonly turn: number; readonly signal: AbortSignal; readonly tools: ToolStep }>()
   const windows = new WeakMap<Session, number>()
@@ -288,7 +291,10 @@ export function createLocalManagement(
         if (!state || agent.session !== session || !ownership(agent)) return
         restored.set(session, state)
         lineMemory.set(session, memory)
-        if (index) automaticReads.set(session, index)
+        if (index) {
+          automaticReads.set(session, index)
+          readWitnesses.set(session, new Set())
+        }
         await memory.resolve(signal)
       })
       .finally(() => replays.delete(session))
@@ -312,7 +318,8 @@ export function createLocalManagement(
     await restore(agent, signal)
     return undefined
   })
-  if (automaticRecovery)
+  if (lookupIssues) {
+    ctx.on('tools/change', lookupIssues.revalidate)
     ctx.on('system-prompt/assemble', async (_input, assembly, next) => {
       const result = await next()
       const { agent, session, signal, toolStep } = assembly
@@ -322,6 +329,7 @@ export function createLocalManagement(
       }
       return result
     })
+  }
   ctx.on('agent/status', ({ agent, status }) => {
     if (status === 'idle' && ownership(agent)) return lineMemory.get(agent.session)?.resolve()
   })
@@ -349,9 +357,24 @@ export function createLocalManagement(
     if (event.type === 'turn/end') windows.delete(session)
     const fold = restored.get(session)
     if (fold?.observe(event) === false) invalidReplay.add(session)
+    lookupIssues?.observe(session, event, event.type === 'user/message' && fold?.admittedAt(event.data.id) === event.seq)
     const member = members.get(session)
     if (!member) return
     reader.onEvent(member.agent, session, event)
+    if (event.type === 'step/end') {
+      const witnessed = readWitnesses.get(session)
+      const latest = witnessed && reader.latest(member.agent)
+      if (witnessed && latest?.turn === event.data.turn && latest.step === event.data.step) {
+        // A later registration can make the live pruning observer reset.
+        // The observations already closed under the official definition remain valid.
+        const records = reader.read(member.agent)
+        for (let cursor = records.length - 1; cursor >= 0; cursor--) {
+          const record = records[cursor]
+          if (record.turn !== event.data.turn || record.step !== event.data.step) break
+          if (record.kind === 'complete') witnessed.add(record.seq)
+        }
+      }
+    }
 
     const staged = member.pendingRetention
     if (event.type === 'step/start' && staged && staged.turn === event.data.turn && staged.step === event.data.step) staged.entered = true
@@ -388,18 +411,20 @@ export function createLocalManagement(
     restored.delete(session)
     lineMemory.delete(session)
     automaticReads.delete(session)
+    readWitnesses.delete(session)
+    lookupIssues?.release(session)
     invalidReplay.delete(session)
     replays.delete(session)
     windows.delete(session)
     reader.release(session)
   })
 
-  async function locateAutomatic(agent: Agent, turn: number, input: GuardedInput, signal: AbortSignal) {
+  async function locateAutomatic(agent: Agent, request: RequestKey, input: GuardedInput, signal: AbortSignal) {
     const targets = explicitReadTargets(input.text)
     if (!automaticRecovery || !targets.length || !input.valid()) return undefined
     const { session } = agent
     const step = declarations.get(agent)
-    if (step?.turn !== turn || step.signal !== signal) return undefined
+    if (step?.turn !== request.turn || step.signal !== signal) return undefined
     await restore(agent, signal)
     const fold = restored.get(session)
     const index = automaticReads.get(session)
@@ -408,29 +433,30 @@ export function createLocalManagement(
     const definition = resolveRead?.(ctx, agent)
     if (!definition || !step.tools.declares(definition)) return undefined
     const fs = fileSystemOf(ctx)
-    const valid = () =>
-      input.valid() &&
+    const authorized = () =>
       ownership(agent) &&
+      agent.session === session &&
       !invalidReplay.has(session) &&
       automaticReads.get(session) === index &&
-      declarations.get(agent) === step &&
       fs !== undefined &&
       fileSystemOf(ctx) === fs &&
       fileSystemOf(agent.ctx) === fs &&
-      resolveRead?.(ctx, agent) === definition &&
-      step.tools.declares(definition)
+      resolveRead?.(ctx, agent) === definition
+    const valid = () => input.valid() && authorized() && declarations.get(agent) === step && step.tools.declares(definition)
     if (!valid()) return undefined
     const { name, description, parameters, deferLoading } = definition
     const schema = { name, description, parameters, ...(deferLoading === true && { deferLoading }) }
-    const observed = new Set(reader.read(agent).flatMap((record) => (record.kind === 'complete' ? [record.seq] : [])))
+    const observed = readWitnesses.get(session)
     const seq = session.seq
-    const spans = await index.locate(
+    const located = await index.locate(
       targets,
       schema,
-      (resultSeq) => observed.has(resultSeq),
+      (resultSeq) => observed?.has(resultSeq) === true,
       () => session.seq === seq && valid()
     )
-    if (spans.length) return { spans, valid }
+    if (!located) return undefined
+    lookupIssues?.stage(agent, { request, input, authorized, reasons: located.issues })
+    if (located.spans.length) return { spans: located.spans, valid, tools: step.tools.declarations }
   }
 
   function newRetentionInput(session: Session, message: UserMessage): boolean {
@@ -608,6 +634,7 @@ export function createLocalManagement(
 
   return Object.assign(manage, {
     locateAutomatic,
+    lastReadLookupIssue: (agent: Agent) => lookupIssues?.read(agent),
     protects,
     retainedReadSeqs,
     memoryOf: (agent: Agent) => (ownership(agent) ? (lineMemory.get(agent.session)?.read() ?? []) : []),

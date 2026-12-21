@@ -12,6 +12,12 @@ interface IndexedRead extends ReadOrigin {
   readonly declaration?: ToolSchema
 }
 
+type ReadStop = 'ambiguous' | 'no-source' | 'failed' | 'incomplete' | 'outside-read' | 'unverified'
+export interface ReadLookupIssue {
+  readonly target: ReadTarget
+  readonly reason: ReadStop
+}
+
 function fileArgument(call: ToolCallBlock): string | undefined {
   try {
     const input = JSON.parse(call.arguments) as { file_path?: unknown } | null
@@ -25,14 +31,43 @@ function pathFrom(meta: unknown): string | undefined {
   if (meta && typeof meta === 'object' && 'path' in meta && typeof meta.path === 'string' && meta.path.trim() && !/[\r\n\0]/u.test(meta.path)) return meta.path
 }
 
-function basename(path: string): string {
-  return path.replaceAll('\\', '/').split('/').at(-1)?.toLowerCase() ?? ''
+function uncertainPath(path: string) {
+  const slashed = path.replaceAll('\\', '/')
+  return process.platform === 'win32' ? slashed.toLowerCase() : slashed
+}
+
+function mayBeFirst(target: ReadTarget, argument: string, known?: ReadOrigin): boolean {
+  const wanted = uncertainPath(target.path)
+  const unknown = uncertainPath(argument)
+  const resolved = known ? uncertainPath(known.path) : wanted
+  const matches = (left: string, right: string) => resolveReadTarget({ ...target, path: left }, [{ path: right, argument: right, seq: 0 }]).kind === 'found'
+  if (matches(wanted, unknown) || matches(unknown, resolved) || (known && unknown === uncertainPath(known.argument))) return true
+  // A parent-relative call without a resolved path may still name this file.
+  return /(?:^|\/)\.\.(?:\/|$)/u.test(unknown) && unknown.split('/').at(-1) === resolved.split('/').at(-1)
+}
+
+function unavailableRange(target: ReadTarget, original: number, path: string, meta: unknown, text: string): ReadStop {
+  if (!meta || typeof meta !== 'object' || !('offset' in meta) || !('lines' in meta) || !('totalLines' in meta)) return 'unverified'
+  const { offset, lines, totalLines } = meta
+  if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 1 || !Array.isArray(lines) || typeof totalLines !== 'number') return 'unverified'
+  if (
+    offset > 1 ||
+    ('truncatedByBytes' in meta && meta.truncatedByBytes === true) ||
+    lines.length < totalLines ||
+    lines.some((line) => typeof line?.text === 'string' && /\.\.\. \(line truncated to [0-9]+ chars\)$/u.test(line.text))
+  )
+    return 'incomplete'
+
+  const empty = text === '<path>' + path + '</path>\n<type>file</type>\n<content>\n(End of file - total 0 lines)\n</content>'
+  if (target.last > totalLines && ((totalLines === 0 && lines.length === 0 && empty) || readTargetSpan({ ...target, first: 1, last: 1 }, original, meta, text)))
+    return 'outside-read'
+  return 'unverified'
 }
 
 /** Index call order from the retention replay, keeping locations rather than file bodies. */
 export function createAutomaticReadIndex(session: Session, liveFrom: number) {
   const origins: IndexedRead[] = []
-  const unresolved = new Map<string, number>()
+  const unresolved = new Map<string, { order: number; reason: ReadStop }>()
   const indexed = new Set<string>()
   let order = 0
 
@@ -43,8 +78,9 @@ export function createAutomaticReadIndex(session: Session, liveFrom: number) {
       if (!argument) continue
       const path = pathFrom(result?.data.meta)
       if (!path || !result) {
-        const name = basename(argument)
-        if (name && !unresolved.has(name)) unresolved.set(name, ordinal)
+        if (!unresolved.has(argument)) {
+          unresolved.set(argument, { order: ordinal, reason: result?.data.error || result?.data.message.isError ? 'failed' : 'unverified' })
+        }
         continue
       }
       const key = JSON.stringify([path, argument])
@@ -59,25 +95,29 @@ export function createAutomaticReadIndex(session: Session, liveFrom: number) {
     declared: ToolSchema,
     isObserved: (seq: number) => boolean,
     valid: () => boolean
-  ): Promise<readonly SourceSpan[]> {
+  ): Promise<{ readonly spans: readonly SourceSpan[]; readonly issues: readonly ReadLookupIssue[] } | undefined> {
     const spans: SourceSpan[] = []
+    const issues: ReadLookupIssue[] = []
     const events = new Map<number, Awaited<ReturnType<typeof readRecallEvent>>>()
-    for (const target of targets) {
-      if (!valid()) return []
+
+    async function check(target: ReadTarget): Promise<SourceSpan | ReadStop> {
       const match = resolveReadTarget(target, origins)
-      if (match.kind !== 'found') continue
-      // The resolver returns the original object. An unresolved prior call
-      // to the same filename can still be the first call to this source.
-      const origin = match.origin as IndexedRead
-      if ((unresolved.get(basename(origin.path)) ?? Infinity) < origin.order) continue
-      if (!isDeepStrictEqual(origin.declaration, declared) || (origin.seq >= liveFrom && !isObserved(origin.seq))) continue
+      if (match.kind === 'ambiguous') return 'ambiguous'
+      // The resolver returns the original object from this index.
+      const origin = match.kind === 'found' ? (match.origin as IndexedRead) : undefined
+      for (const [argument, prior] of unresolved) {
+        if (origin && prior.order >= origin.order) break
+        if (mayBeFirst(target, argument, origin)) return prior.reason
+      }
+      if (!origin) return 'no-source'
+      if (!isDeepStrictEqual(origin.declaration, declared)) return 'unverified'
       if (!events.has(origin.seq)) events.set(origin.seq, await readRecallEvent(session, origin.seq))
       const event = events.get(origin.seq)
-      if (event?.type !== 'tool/result' || event.surfaceOp !== 'append' || event.data.error) continue
-      const { message, meta } = event.data
+      if (event?.type !== 'tool/result' || event.surfaceOp !== 'append') return 'unverified'
+      const { message, meta, error } = event.data
+      if (error || message.isError) return 'failed'
       const [block] = message.content
       if (
-        message.isError !== false ||
         message.source.kind !== 'tool' ||
         message.source.callId !== origin.callId ||
         message.toolCallId !== origin.callId ||
@@ -85,11 +125,24 @@ export function createAutomaticReadIndex(session: Session, liveFrom: number) {
         block?.type !== 'text' ||
         pathFrom(meta) !== origin.path
       )
-        continue
+        return 'unverified'
       const span = readTargetSpan(target, event.seq, meta, block.text)
-      if (span) spans.push(span)
+      const observed = origin.seq < liveFrom || isObserved(origin.seq)
+      if (!span) {
+        const reason = unavailableRange(target, event.seq, origin.path, meta, block.text)
+        return reason === 'outside-read' && !observed ? 'unverified' : reason
+      }
+      if (!observed) return 'unverified'
+      return span
     }
-    return valid() ? spans : []
+
+    for (const target of targets) {
+      if (!valid()) return undefined
+      const result = await check(target)
+      if (typeof result === 'string') issues.push({ target, reason: result })
+      else spans.push(result)
+    }
+    if (valid()) return { spans, issues }
   }
 
   return { attempted, locate }
