@@ -3,6 +3,7 @@ import { deriveEventMessage, SESSION_FORMAT_VERSION, SessionLogOffset, SessionSe
 import { handoffModel, handoffProvider, parseHandoffManifest, verifyHandoff, type HandoffSource } from '../compaction/handoff'
 import { extractTextBlocks, historyToolName } from '../recovery/evidence'
 import { readRecallEvent } from '../recovery/recall'
+import { readUserOccurrence } from '../session/decisions'
 import { applyEvent, initSnapshot, type SessionSnapshot } from '../session/projection'
 import { getLoggedMessage } from '../session/session-log'
 import type { SourceSpan } from '../session/sources'
@@ -218,7 +219,12 @@ async function extractSources(
           const question = verifyQuestions && (await questionServiceFor(session)?.late(session, event, signal))
           if (!question) return undefined
           sources.push(...extractTextBlocks(message, { seq: event.seq, turn, role: 'user' }).map((source) => ({ ...source, question })))
-        } else sources.push(...extractTextBlocks(message, { seq: event.seq, turn, role: 'user' }))
+        } else {
+          const occurrence = await readUserOccurrence(session, event, signal)
+          if (!occurrence) return undefined
+          const { replay } = occurrence
+          sources.push(...extractTextBlocks(message, { seq: event.seq, turn, role: 'user', ...(replay && { userReplay: replay }) }))
+        }
         break
       }
       case 'assistant/message': {

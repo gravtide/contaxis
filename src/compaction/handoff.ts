@@ -34,6 +34,7 @@ const entrySchema = z.strictObject({
   spans: z.array(spanSchema).min(1),
 })
 const questionSource = sourceSchema.extend({
+  replayOf: position.optional(),
   question: z
     .strictObject({
       callSeq: position,
@@ -237,7 +238,7 @@ function compileVersion(
   const seen = new Set<string>()
   const protectedKeys = new Set(required.map(sourceKey))
   const questions = decisions ? questionTimeline(sources) : undefined
-  if (decisions && !questions) return undefined
+  if (decisions && (!questions || sources.some(({ userReplay }) => userReplay?.kind === 'conflict'))) return undefined
   const projection = decisions ? projectDecisionEffects(sources, true) : undefined
   const { revisions, uncertain } = projection ?? legacyRevisions(initial ? [] : sources, recipe !== undefined)
   const omitted = recipe?.layout === 'compact' ? closedProgress(sources) : new Set<string>()
@@ -283,7 +284,9 @@ function compileVersion(
     if (seen.has(key) || (source.role !== 'tool' && (source.toolName !== undefined || source.isError !== undefined))) return undefined
     seen.add(key)
     const question = questions?.evidenceBySource.get(source)
-    references.push({ ...reference(source), ...(question && { question: questionReference(question) }) })
+    const replay = decisions ? source.userReplay : undefined
+    if (replay && (question || source.role !== 'user' || replay.originalSeq >= source.seq)) return undefined
+    references.push({ ...reference(source), ...(replay && { replayOf: replay.originalSeq }), ...(question && { question: questionReference(question) }) })
     if (question) {
       const settled = question.form === 'pending' ? questions?.settled.get(question.callSeq) : undefined
       const ambiguous = new Set(
@@ -326,13 +329,15 @@ function compileVersion(
         prior = undefined
         continue
       }
-      const revision = decisions
-        ? decisionAnnotation(source, later ?? [], effects, withdrawals.get(key) ?? [], uncertain.has(key))
-        : later
-          ? ` (superseded by ${later.map(({ current }) => `#${sourceKey(current)}`).join(', ')})`
-          : uncertain.has(key)
-            ? ' (revision target unverified)'
-            : ''
+      const revision = replay
+        ? ` (historical replay of #${replay.originalSeq}/${source.block})`
+        : decisions
+          ? decisionAnnotation(source, later ?? [], effects, withdrawals.get(key) ?? [], uncertain.has(key))
+          : later
+            ? ` (superseded by ${later.map(({ current }) => `#${sourceKey(current)}`).join(', ')})`
+            : uncertain.has(key)
+              ? ' (revision target unverified)'
+              : ''
       const last = entries.at(-1)
       if (
         !initial &&
@@ -463,6 +468,8 @@ function packVersion(
     if (segment.end <= start || segment.end > sources.length) return undefined
     const input = { sources: sources.slice(start, segment.end), required: segment.required }
     const { template } = segment
+    const decisions = template === 'decision-compact' || template === 'decision-rebuild'
+    if (!legacy && !decisions && input.sources.some(({ userReplay }) => userReplay)) return undefined
     const compiled =
       template === 'compact' || template === 'rebuild'
         ? compileVersion(input, previousHandoffFormat, { layout: template, ...(segment.reviewRanges && { reviewRanges: true }) })

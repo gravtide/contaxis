@@ -184,7 +184,8 @@ function records(sources: readonly DecisionSource[]) {
         source.turn !== previous.turn ||
         source.toolName !== previous.toolName ||
         source.isError !== previous.isError ||
-        !isDeepStrictEqual(source.question, previous.question))
+        !isDeepStrictEqual(source.question, previous.question) ||
+        !isDeepStrictEqual(source.userReplay, previous.userReplay))
     ) {
       conflicting.add(key)
     }
@@ -274,7 +275,11 @@ function foldDecisions(sources: readonly DecisionSource[], requireUnique: boolea
       }
       continue
     }
-    if (source.role !== 'user' || !source.text.trim()) continue
+    if (source.userReplay?.kind === 'conflict') {
+      unresolved(basis, [])
+      continue
+    }
+    if (source.role !== 'user' || source.userReplay || !source.text.trim()) continue
     const change = readChange(source.text)
     if (!change) {
       if (possibleChange.test(source.text.trimStart())) {
