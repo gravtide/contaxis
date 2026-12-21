@@ -63,6 +63,13 @@ describe('verification dependencies', () => {
     expect(verificationDependency([chosen, { ...request, turn: 2 }])).toEqual({ kind: 'unlinked' })
     expect(verificationDependency([request, immediate(answer(['按样张']))])).toEqual({ kind: 'unlinked' })
     expect(verificationDependency([request, immediate({ state: 'skipped' })])).toEqual({ kind: 'unlinked' })
+    const directEnglish = { ...request, text: 'Ask me which source to use as the verification basis.' }
+    const englishItem = { ...item, question: 'Which evidence should be used as the basis for verification?' }
+    expect(verificationDependency([directEnglish, immediate(answer([windowsAddress]), englishItem)])).toEqual({
+      kind: 'linked',
+      targets: [windows],
+      basis: [2, 4, 5],
+    })
   })
 
   it('projects exact whole-instruction changes and keeps a withdrawal effective', () => {
@@ -139,6 +146,8 @@ describe('verification dependencies', () => {
     expect(verificationDependency([request, late])).toEqual({ kind: 'unlinked' })
     expect(verificationDependency([request, pending, user(7, '进入下一验收阶段。'), late])).toEqual({ kind: 'uncertain' })
     expect(verificationDependency([request, pending, user(7, '原来的验收依据取消了，稍后再定。'), late])).toEqual({ kind: 'uncertain' })
+    const unrelated = question(5, { ...call, form: 'pending', questions: [{ ...item, id: 'other', question: '纸张选什么尺寸？' }] })
+    expect(verificationDependency([request, unrelated, late])).toEqual({ kind: 'uncertain' })
   })
 
   it('binds an explicitly requested re-selection and rejects unlinked or ambiguous alternatives', () => {
@@ -170,6 +179,11 @@ describe('verification dependencies', () => {
     })
     expect(verificationDependency([request, initial, user(7, replacement), cancel])).toEqual({ kind: 'uncertain' })
     expect(verificationDependency([request, initial, cancel, user(9, replacement)])).toEqual({ kind: 'linked', targets: [windows], basis: [9] })
+    expect(verificationDependency([request, initial, { ...cancel, text: '    ' + cancel.text }])).toEqual({
+      kind: 'linked',
+      targets: [linux],
+      basis: [2, 4, 5],
+    })
   })
 
   it('preserves correction history by original events and declines historical use as fresh authorization', () => {
