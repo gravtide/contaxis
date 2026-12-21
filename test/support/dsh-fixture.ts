@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import CordisLoader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
-import type { Agent, AgentSetup } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
 import Commands from '@deepseek-ai/dsh-commands'
@@ -20,18 +20,33 @@ import SessionProjections from '@deepseek-ai/dsh-session-projection'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
+import { estimateContent, estimateMessage, estimateToolsTokens, ROLE_OVERHEAD } from '@deepseek-ai/dsh-token-meter/estimate'
 import * as nativeTools from '@deepseek-ai/dsh-tool-registry-native'
 import Tools, { defineTool } from '@deepseek-ai/dsh-tools'
 
 const agentOptions = { provider: 'fixture', model: 'fixture' }
+const defaultModelRoute = { contextWindow: 100_000 }
 const toolName = 'fixture_read'
 const text = (value: string): TextBlock => ({ type: 'text', text: value })
 
 type Outcome = 'answer' | 'answer-without-finish' | 'empty-max-tokens' | 'overflow' | 'tool'
+interface FixtureToolCall {
+  readonly name: string
+  readonly arguments: Record<string, unknown>
+  readonly callId?: string
+}
+
+interface FixtureModelRoute {
+  readonly contextWindow: number
+  /** Independent adapter threshold for scripts that need to induce a provider-side overflow. */
+  readonly maxInputTokens?: number
+}
+
 interface ModelReply {
   readonly outcome: Outcome
   readonly beforeReply?: () => Promise<void>
-  readonly tool?: { readonly name: string; readonly arguments: Record<string, unknown>; readonly callId?: string }
+  readonly tool?: FixtureToolCall
+  readonly tools?: readonly FixtureToolCall[]
 }
 
 class FixtureModel extends LlmAdapter {
@@ -39,23 +54,51 @@ class FixtureModel extends LlmAdapter {
     readonly sessionId: SessionId | undefined
     readonly messages: GenerateOptions['messages']
     readonly toolNames: readonly string[]
+    readonly tools: GenerateOptions['tools']
+    readonly provider: string
+    readonly model: string
+    readonly purpose: GenerateOptions['purpose']
+    readonly maxTokens: number | undefined
+    readonly estimatedInputTokens: number
     readonly outcome: Outcome
   }[] = []
+  private readonly routes = new Map<string, FixtureModelRoute>()
   private readonly pending = new Map<SessionId, ModelReply[]>()
 
   enqueue(agent: Agent, ...replies: ModelReply[]) {
     this.pending.set(agent.session.id, [...(this.pending.get(agent.session.id) ?? []), ...replies])
   }
 
-  async resolveModel(provider: string, model: string) {
-    return { provider, id: model, name: model, context: { contextWindow: 100_000 } }
+  setRoute(model: string, route: FixtureModelRoute) {
+    this.routes.set(model, { ...route })
   }
 
-  async *stream({ sessionId, messages, tools }: GenerateOptions): AsyncGenerator<StreamChunk> {
-    const reply = sessionId === undefined ? undefined : this.pending.get(sessionId)?.shift()
-    const outcome = reply?.outcome ?? 'answer'
+  async resolveModel(provider: string, model: string) {
+    const { contextWindow } = this.routes.get(model) ?? defaultModelRoute
+    return { provider, id: model, name: model, context: { contextWindow } }
+  }
+
+  async *stream({ sessionId, messages, tools, provider, model, purpose, maxTokens }: GenerateOptions): AsyncGenerator<StreamChunk> {
+    const reply = sessionId === undefined || purpose !== undefined ? undefined : this.pending.get(sessionId)?.shift()
+    const estimatedInputTokens = messages.reduce(
+      (sum, message) => sum + (message.id !== undefined ? estimateMessage(message) : ROLE_OVERHEAD + estimateContent(message.content)),
+      estimateToolsTokens({ config: { provider, model }, ...(tools === undefined ? {} : { tools }) })
+    )
+    const limit = this.routes.get(model)?.maxInputTokens
+    const outcome = limit !== undefined && estimatedInputTokens > limit ? 'overflow' : (reply?.outcome ?? 'answer')
     const requestNumber = this.requests.length + 1
-    this.requests.push({ sessionId, messages: structuredClone(messages), toolNames: tools?.map(({ name }) => name) ?? [], outcome })
+    this.requests.push({
+      sessionId,
+      provider,
+      model,
+      purpose,
+      maxTokens,
+      estimatedInputTokens,
+      messages: structuredClone(messages),
+      tools: structuredClone(tools),
+      toolNames: tools?.map(({ name }) => name) ?? [],
+      outcome,
+    })
     await reply?.beforeReply?.()
 
     if (outcome === 'empty-max-tokens') {
@@ -73,16 +116,19 @@ class FixtureModel extends LlmAdapter {
       return
     }
     if (outcome === 'tool') {
-      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-      yield {
-        type: 'block-end',
-        index: 0,
-        block: {
-          type: 'tool-call',
-          id: ToolCallId(reply?.tool?.callId ?? `fixture-${requestNumber}`),
-          name: reply?.tool?.name ?? toolName,
-          arguments: JSON.stringify(reply?.tool?.arguments ?? {}),
-        },
+      const calls = reply?.tools ?? [reply?.tool ?? { name: toolName, arguments: {} }]
+      for (const [index, call] of calls.entries()) {
+        yield { type: 'block-start', index, blockType: 'tool-call' }
+        yield {
+          type: 'block-end',
+          index,
+          block: {
+            type: 'tool-call',
+            id: ToolCallId(call.callId ?? (index === 0 ? `fixture-${requestNumber}` : `fixture-${requestNumber}-${index}`)),
+            name: call.name,
+            arguments: JSON.stringify(call.arguments),
+          },
+        }
       }
       yield { type: 'finish', reason: { kind: 'tool-calls' } }
       return
@@ -129,8 +175,8 @@ export interface DshFixture {
   readonly ctx: Context
   readonly model: FixtureModel
   readonly workspace: string
-  create(id: string, preset?: string): ReturnType<AgentRegistry['create']>
-  resume(id: SessionId, preset?: string): ReturnType<AgentRegistry['resume']>
+  create(id: string, preset?: string, options?: AgentOptions): ReturnType<AgentRegistry['create']>
+  resume(id: SessionId, preset?: string, options?: AgentOptions): ReturnType<AgentRegistry['resume']>
 }
 
 export async function withDshFixture(run: (fixture: DshFixture) => Promise<void>) {
@@ -162,8 +208,10 @@ export async function withDshFixture(run: (fixture: DshFixture) => Promise<void>
       ctx,
       model,
       workspace,
-      create: (id, preset = managedPreset) => ctx.agents.create({ sessionId: SessionId(id), agentOptions, setup: presetSetup(ctx, preset) }),
-      resume: (id, preset = managedPreset) => ctx.agents.resume({ resumeSessionId: id, agentOptions, setup: presetSetup(ctx, preset) }),
+      create: (id, preset = managedPreset, options) =>
+        ctx.agents.create({ sessionId: SessionId(id), agentOptions: { ...agentOptions, ...options }, setup: presetSetup(ctx, preset) }),
+      resume: (id, preset = managedPreset, options) =>
+        ctx.agents.resume({ resumeSessionId: id, agentOptions: { ...agentOptions, ...options }, setup: presetSetup(ctx, preset) }),
     })
   } finally {
     try {
