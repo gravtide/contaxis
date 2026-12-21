@@ -3,14 +3,22 @@ import type { LlmCallConfig, ToolResultMessage, UserMessage } from '@deepseek-ai
 import { isTokenCount } from '../context/budget'
 import { capacityHeader, resolveCapacityRoute, sameRoute, type CapacityRoute } from './capacity-budget'
 
-interface RecallPrice {
+export interface RecallPrice {
   readonly before: ToolResultMessage
   readonly after: ToolResultMessage
 }
 
 type RecallBudget = CapacityRoute & { readonly limit: number }
 
-const unknownBudget = 'The model input budget could not be verified. Retry with a model that declares its context window.'
+type RecallBudgetAssessment =
+  | { readonly kind: 'fits' }
+  | { readonly kind: 'over-budget'; readonly reason: string; readonly recallTokens: number }
+  | { readonly kind: 'unavailable'; readonly reason: string }
+
+const unknownBudget = {
+  kind: 'unavailable',
+  reason: 'The model input budget could not be verified. Retry with a model that declares its context window.',
+} as const
 
 /** Resolve metadata without dispatching a model request. The step's proposal wins over the idle estimate. */
 export async function resolveRecallBudget(agent: Agent, signal: AbortSignal, proposal?: LlmCallConfig): Promise<RecallBudget | undefined> {
@@ -18,13 +26,27 @@ export async function resolveRecallBudget(agent: Agent, signal: AbortSignal, pro
   if (route) return { ...route, limit: route.window - route.outputTokens }
 }
 
+/** Added cost of rendering the uncovered evidence at its existing tool-result positions. */
+export function recallTokenDelta(agent: Agent, changes: readonly RecallPrice[]): number | undefined {
+  const meter = agent.ctx.get('tokenMeter')
+  if (!meter) return undefined
+  let delta = 0
+  for (const { before, after } of changes) {
+    const oldTokens = meter.estimateMessage(before)
+    const newTokens = meter.estimateMessage(after)
+    if (!isTokenCount(oldTokens) || !isTokenCount(newTokens) || newTokens < oldTokens) return undefined
+    delta += newTokens - oldTokens
+  }
+  return isTokenCount(delta) ? delta : undefined
+}
+
 /** Price the live surface and prospective messages synchronously at the write boundary. */
-export function recallBudgetRejection(
+export function assessRecallBudget(
   agent: Agent,
   budget: RecallBudget | undefined,
   changes: readonly RecallPrice[],
   admitted: readonly UserMessage[] = []
-): string | undefined {
+): RecallBudgetAssessment {
   const { session } = agent
   const meter = agent.ctx.get('tokenMeter')
   if (!budget || !meter || !sameRoute(budget.config, agent.model.current())) return unknownBudget
@@ -36,25 +58,36 @@ export function recallBudgetRejection(
     let total = meter.measure(session, header).totalTokens
     if (!isTokenCount(total)) return unknownBudget
     for (const message of admitted) {
-      // The surface meter knows how to project attachments already in the log.
-      // For input still in admission, the standalone estimate is verified for text.
+      // The standalone estimate is verified for text that has yet to enter the surface.
       if (message.content.some(({ type }) => type !== 'text')) {
-        return 'The admitted input includes non-text content with an unverified token cost. Retry the recall with a text-only request.'
+        return {
+          kind: 'unavailable',
+          reason: 'The admitted input includes non-text content with an unverified token cost. Retry the recall with a text-only request.',
+        }
       }
       const tokens = meter.estimateMessage(message)
       if (!isTokenCount(tokens)) return unknownBudget
       total += tokens
     }
-    for (const { before, after } of changes) {
-      const oldTokens = meter.estimateMessage(before)
-      const newTokens = meter.estimateMessage(after)
-      if (!isTokenCount(oldTokens) || !isTokenCount(newTokens) || newTokens < oldTokens) return unknownBudget
-      total += newTokens - oldTokens
-    }
+    const recallTokens = recallTokenDelta(agent, changes)
+    if (recallTokens === undefined) return unknownBudget
+    total += recallTokens
     if (!isTokenCount(total)) return unknownBudget
     if (total > budget.limit) {
-      return `Recall would exceed the model input budget by ${total - budget.limit} estimated tokens (${total} needed; ${Math.max(0, budget.limit)} available after reserving output). Retry with a smaller range or a model with a larger context window.`
+      return {
+        kind: 'over-budget',
+        recallTokens,
+        reason:
+          'Recall would exceed the model input budget by ' +
+          (total - budget.limit) +
+          ' estimated tokens (' +
+          total +
+          ' needed; ' +
+          Math.max(0, budget.limit) +
+          ' available after reserving output). Retry with a smaller range or a model with a larger context window.',
+      }
     }
+    return { kind: 'fits' }
   } catch {
     return unknownBudget
   }

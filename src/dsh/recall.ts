@@ -18,7 +18,7 @@ import {
 import type { SessionSnapshot } from '../session/projection'
 import { sessionKeyFromHeader } from '../session/session-log'
 import { mergeSourceSpans, sameSessionKey, subtractSourceSpans, type ScopedSourceSpan, type SourceSpan } from '../session/sources'
-import { recallBudgetRejection, resolveRecallBudget } from './recall-budget'
+import { assessRecallBudget, recallTokenDelta, resolveRecallBudget, type RecallPrice } from './recall-budget'
 import { readToolReplacement, replaceToolResult, type ToolReplacementSource } from './tool-replacement'
 
 type ToolResult = SessionEvent<'tool/result'>
@@ -204,8 +204,15 @@ export async function inspectRecallRanges(ctx: Context, agent: Agent, snapshot: 
   return generation === session.surface.contentGeneration ? rows : []
 }
 
+export interface RecallCapacityDemand {
+  readonly recallTokens: number
+  readonly protectedSeqs: readonly number[]
+}
+
+type RecallCapacityPreview = (agent: Agent, recallTokens: number, protectedSeqs: readonly number[], signal: AbortSignal) => Promise<boolean>
+
 /** Install a preset-local recall adapter and return the handler for its Contaxis command branch. */
-export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => boolean) {
+export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => boolean, canFitRecall?: RecallCapacityPreview) {
   const commands = new WeakMap<Agent, Promise<CommandResult>>()
   const claimed = new WeakMap<Agent, UserMessage[]>()
   const admittedRecalls = new WeakMap<Agent, { position?: { turn: number; step: number; input: readonly UserMessage[] }; references: ScopedSourceSpan[] }>()
@@ -213,16 +220,17 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
   const protectedView = new WeakMap<
     Agent,
     {
-      nodes: ReadonlyMap<number, number>
+      nodes: ReadonlyMap<number, { current: number; representative?: number }>
       attempt?: { turn: number; step: number; unmapped: number }
       presented: boolean
     }
   >()
-  function protect(agent: Agent, originalSeq: number, visibleSeq: number) {
+  function protect(agent: Agent, originalSeq: number, visibleSeq: number, representative?: number) {
     const protection = protectedView.get(agent)
-    if (protection?.nodes.get(originalSeq) === visibleSeq) return
+    const current = protection?.nodes.get(originalSeq)
+    if (current?.current === visibleSeq && (representative === undefined || current.representative === representative)) return
     const nodes = new Map(protection?.nodes)
-    nodes.set(originalSeq, visibleSeq)
+    nodes.set(originalSeq, { current: visibleSeq, representative })
     protectedView.set(agent, { nodes, presented: false })
   }
   let active = true
@@ -237,6 +245,63 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
     }),
     ...(admittedRecalls.get(agent)?.references ?? []),
   ]
+
+  function lockedSeqs(agent: Agent, additional: readonly ScopedSourceSpan[] = []): readonly number[] | undefined {
+    if (!owns(agent)) return undefined
+    const held = protectedView.get(agent)?.nodes
+    const references = [...pending(agent), ...additional]
+    if (!held?.size && !references.length) return []
+    const snapshot = ctx.get('contaxisHost')?.read(agent.session).snapshot
+    if (!snapshot || snapshot.uncertain) return undefined
+    const locked = new Set<number>()
+    for (const [original, { current, representative }] of held ?? []) {
+      if (!snapshot.visible.some(({ seq }) => seq === current)) return undefined
+      locked.add(original)
+      locked.add(current)
+      if (representative !== undefined) locked.add(representative)
+    }
+    for (const reference of references) {
+      if (!sameSessionKey(reference.session, snapshot.key)) return undefined
+      const original = reference.span.seq
+      const matches = snapshot.visible.filter((node) => node.role === 'tool' && (node.seq === original || node.sources.includes(original)))
+      if (matches.length !== 1) return undefined
+      locked.add(original)
+      locked.add(matches[0].seq)
+    }
+    return [...locked]
+  }
+
+  async function recallPlan(agent: Agent, signal: AbortSignal): Promise<RecallCapacityDemand | undefined> {
+    const protectedSeqs = lockedSeqs(agent)
+    if (!protectedSeqs || signal.aborted) return undefined
+    const batch = admittedRecalls.get(agent)
+    if (!batch?.position) return { recallTokens: 0, protectedSeqs }
+    const generation = agent.session.surface.contentGeneration
+    const prices = new Map<number, RecallPrice>()
+    const representatives = new Set<number>()
+    for (const reference of batch.references) {
+      const prepared = await inspect(ctx, agent, reference)
+      if (prepared.kind === 'missing') return undefined
+      if (prepared.kind !== 'replace') continue
+      const remaining = subtractSourceSpans(reference, prepared.visible)
+      if (!remaining?.length) return undefined
+      const previous = prices.get(prepared.current.seq)
+      const after = await recallMessage({ ...prepared, message: previous?.after ?? prepared.message }, remaining)
+      if (!after) return undefined
+      prices.set(prepared.current.seq, { before: prepared.message, after })
+      if (prepared.provenance.representativeSeq !== undefined) representatives.add(prepared.provenance.representativeSeq)
+    }
+    if (
+      !owns(agent) ||
+      signal.aborted ||
+      admittedRecalls.get(agent) !== batch ||
+      generation !== agent.session.surface.contentGeneration ||
+      !isDeepStrictEqual(protectedSeqs, lockedSeqs(agent))
+    )
+      return undefined
+    const recallTokens = recallTokenDelta(agent, [...prices.values()])
+    if (recallTokens !== undefined) return { recallTokens, protectedSeqs: [...new Set([...protectedSeqs, ...representatives])] }
+  }
 
   ctx.on('agent/inbox/claimed', ({ agent, message }) => {
     if (!pendingReference(message, agent.session)) return
@@ -273,7 +338,7 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
         view.unmapped === attempt.unmapped &&
         view.snapshot &&
         !view.snapshot.uncertain &&
-        [...guarded.nodes.values()].every((seq) => view.presented.has(seq) && view.snapshot?.visible.some((node) => node.seq === seq))
+        [...guarded.nodes.values()].every(({ current }) => view.presented.has(current) && view.snapshot?.visible.some((node) => node.seq === current))
       ) {
         guarded.presented = true
       }
@@ -343,7 +408,7 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
             if (replacement && 'reason' in replacement) {
               const text = missing(reference, replacement.reason).text
               budgetIssues.set(agent, text)
-            } else if (replacement) protect(agent, reference.span.seq, replacement.seq)
+            } else if (replacement) protect(agent, reference.span.seq, replacement.seq, prepared.provenance.representativeSeq)
           }
           if (prepared.kind === 'visible') protect(agent, reference.span.seq, prepared.seq)
           if (prepared.kind === 'missing') ctx.logger.debug(missing(reference, prepared.reason, prepared.gaps).text)
@@ -377,7 +442,7 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
       const uncovered = subtractSourceSpans(reference, [...prepared.visible, ...queued]) ?? []
       if (uncovered.length === 0) return { kind: 'success', text: `Pending recall for ${formatRecallSpan(span)}.` }
       const budget = await resolveRecallBudget(agent, signal)
-      const prices: { before: ToolResultMessage; after: ToolResultMessage }[] = []
+      const prices: RecallPrice[] = []
       for (const span of mergeSourceSpans(reference.session, queued)) {
         const queuedRange = { session: reference.session, span }
         const existing = await inspect(ctx, agent, queuedRange)
@@ -391,17 +456,36 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
       if (!after || prepared.generation !== session.surface.contentGeneration || !isDeepStrictEqual(queued, pending(agent))) {
         return missing(reference, 'The source view or queued recalls changed during verification. Retry the recall.', uncovered)
       }
-      const reason = recallBudgetRejection(agent, budget, [...prices, { before: prepared.message, after }])
-      if (reason) {
-        const result = missing(reference, reason, uncovered)
-        budgetIssues.set(agent, result.text)
-        return result
+      const assessment = assessRecallBudget(agent, budget, [...prices, { before: prepared.message, after }])
+      let deferred = false
+      if (assessment.kind !== 'fits') {
+        const protectedSeqs = assessment.kind === 'over-budget' && canFitRecall ? lockedSeqs(agent, [reference]) : undefined
+        if (assessment.kind === 'over-budget' && canFitRecall && protectedSeqs) {
+          const representative = prepared.provenance.representativeSeq
+          const locks = representative === undefined ? protectedSeqs : [...new Set([...protectedSeqs, representative])]
+          deferred = await canFitRecall(agent, assessment.recallTokens, locks, signal)
+          if (
+            !owns(agent) ||
+            signal.aborted ||
+            prepared.generation !== session.surface.contentGeneration ||
+            !isDeepStrictEqual(queued, pending(agent)) ||
+            !isDeepStrictEqual(protectedSeqs, lockedSeqs(agent, [reference]))
+          ) {
+            return missing(reference, 'The source view or queued recalls changed during verification. Retry the recall.', uncovered)
+          }
+        }
+        if (!deferred) {
+          const result = missing(reference, assessment.reason, uncovered)
+          budgetIssues.set(agent, result.text)
+          return result
+        }
       }
       budgetIssues.delete(agent)
       for (const span of uncovered) {
         queueRecall(agent, { session: reference.session, span })
       }
-      return { kind: 'success', text: `Queued recall for ${uncovered.map(formatRecallSpan).join(', ')}.` }
+      const text = 'Queued recall for ' + uncovered.map(formatRecallSpan).join(', ') + '.'
+      return { kind: 'success', text: deferred ? text + ' Delivery depends on safe capacity recovery in the next admitted request.' : text }
     }
     const command = (commands.get(agent) ?? Promise.resolve()).then(run, run).catch(() => missing(reference, 'The recall could not be queued.'))
     commands.set(agent, command)
@@ -411,6 +495,8 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
     return command
   }
   return Object.assign(handler, {
+    lockedSeqs,
+    recallPlan,
     lastIssue: (agent: Agent): string | undefined => (owns(agent) ? budgetIssues.get(agent) : undefined),
     protects: (agent: Agent): boolean => owns(agent) && (protectedView.has(agent) || pending(agent).length > 0),
   })
@@ -454,8 +540,8 @@ async function applyRecall(
   const budget = await resolveRecallBudget(agent, signal, config)
   if (signal.aborted || !owns(agent) || !agent.ctx.get('tools')?.get(original.call.data.name, agent)) return
   if (session.surface.contentGeneration !== generation) return { reason: 'The source view changed before recall could be applied. Retry the recall.' }
-  const reason = recallBudgetRejection(agent, budget, [{ before: message, after }], admitted)
-  if (reason) return { reason }
+  const assessment = assessRecallBudget(agent, budget, [{ before: message, after }], admitted)
+  if (assessment.kind !== 'fits') return { reason: assessment.reason }
   if (!meter) return
 
   const replacement = replaceToolResult(session, meter, {
