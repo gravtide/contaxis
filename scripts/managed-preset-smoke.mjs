@@ -96,12 +96,12 @@ try {
   assert.equal(
     createHash('sha256').update(derived, 'utf8').digest('hex'),
     MANAGED_PATCH_SHA256,
-    'The derived preset declaration must stay the verified M5-A artifact'
+    'The derived preset declaration must stay the verified rc.3 artifact'
   )
   assert.equal(readFileSync(BUNDLE_PATCH_PATH, 'utf8'), bundle, 'cordis.patch.yml must match the embedded sample and generator')
   assert.equal(createHash('sha256').update(bundle, 'utf8').digest('hex'), '7982ada09b1f2d1f72bf80c14be0bced495442d2aa969eb33bbd4a81fd56dd05')
   assert(!bundle.includes('workspace:'), 'The bundle patch must not contain workspace references')
-  assert(!/dsh-blackhole|D:\/Code|\/Users\/|C:\\\\Users/u.test(bundle), 'The bundle patch must stay free of local paths and research trees')
+  assert(!/(?:[A-Za-z]:[\\/]|\/(?:Users|home)\/)/u.test(bundle), 'The bundle patch must stay free of local absolute paths')
 
   const originalPatches = loadOverlayPatches('managed-preset-smoke', STANDARD_SAMPLE_PATH)
   assert.equal(originalPatches.length, 1)

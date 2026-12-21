@@ -163,7 +163,7 @@ export function buildManagedPresetPatch(input) {
 /**
  * Build the main bundle patch: the Contaxis host entry followed by the derived
  * Contaxis Managed preset declaration. The declaration itself stays byte-identical
- * to the verified M5-A artifact so the preset can be regenerated and compared.
+ * to the verified rc.3 declaration so the preset can be regenerated and compared.
  */
 export function buildBundlePatch(input) {
   const managed = buildManagedPresetPatch(input)
