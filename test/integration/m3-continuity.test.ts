@@ -160,7 +160,6 @@ it('replays ten bilingual read turns in three presets and preserves a rebuilt ha
         .filter((block) => block.type === 'text')
         .map(({ text }) => text)
         .join('\n')
-      expect(handoffText.split('\n').find((line) => line.includes(initial) && line.includes('superseded by'))).toContain('superseded by')
       expect(handoffText.split('\n').find((line) => line.includes(misspelled.split('"')[1]))).toContain('revision target unverified')
       const records = managed.summaries.map(({ data }) => parseHandoffManifest(data.rawOutput))
       const userEvent = (text: string) =>
@@ -170,10 +169,21 @@ it('replays ten bilingual read turns in three presets and preserves a rebuilt ha
             event.data.source.kind === 'user' &&
             event.data.content.some((block) => block.type === 'text' && block.text === text)
         )
-      expect(records.flatMap((record) => record?.revisions ?? [])).toContainEqual(
+      const oldSource = userEvent(initial)?.seq
+      const newSource = userEvent(corrected)?.seq
+      assert.ok(oldSource !== undefined && newSource !== undefined)
+      const liveRecords = await Promise.all(
+        visible.map(async ({ seq }) => parseHandoffManifest((await readCompactionAdoption(session, seq))?.summary.data.rawOutput))
+      )
+      const oldQuote = handoffText.split('\n').find((line) => line.startsWith('User #' + oldSource + '/0'))
+      // A rebuilt handoff can omit the obsolete quote, but its live recipe must
+      // still identify both sources and must never describe the old quote as current.
+      if (oldQuote) expect(oldQuote).toContain('superseded by #' + newSource + '/0')
+      expect(liveRecords.some((record) => record?.sources.some(({ seq }) => seq === oldSource))).toBe(true)
+      expect(liveRecords.flatMap((record) => record?.revisions ?? [])).toContainEqual(
         expect.objectContaining({
-          previous: expect.objectContaining({ seq: userEvent(initial)?.seq }),
-          current: expect.objectContaining({ seq: userEvent(corrected)?.seq }),
+          previous: expect.objectContaining({ seq: oldSource }),
+          current: expect.objectContaining({ seq: newSource }),
         })
       )
       expect(records.flatMap((record) => record?.revisions ?? []).some(({ current }) => current.seq === userEvent(misspelled)?.seq)).toBe(false)
