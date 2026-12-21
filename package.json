@@ -83,9 +83,12 @@
     "@deepseek-ai/dsh-llm": "^0.3.0-rc.3",
     "@deepseek-ai/dsh-scope": "^0.3.0-rc.3",
     "@deepseek-ai/dsh-session": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-storage-domain": "^0.3.0-rc.3",
     "@deepseek-ai/dsh-token-meter": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-tool-ask-user": "^0.3.0-rc.3",
     "@deepseek-ai/dsh-tool-fs": "^0.3.0-rc.3",
-    "@deepseek-ai/dsh-tools": "^0.3.0-rc.3"
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-user-questions": "^0.3.0-rc.3"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-agent": {
@@ -103,13 +106,22 @@
     "@deepseek-ai/dsh-scope": {
       "optional": true
     },
+    "@deepseek-ai/dsh-storage-domain": {
+      "optional": true
+    },
     "@deepseek-ai/dsh-token-meter": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tool-ask-user": {
       "optional": true
     },
     "@deepseek-ai/dsh-tool-fs": {
       "optional": true
     },
     "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-user-questions": {
       "optional": true
     }
   },
@@ -138,11 +150,16 @@
     "@deepseek-ai/dsh-session-persistence-jsonl": "0.3.0-rc.3",
     "@deepseek-ai/dsh-session-projection": "0.3.0-rc.3",
     "@deepseek-ai/dsh-session-store": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-storage": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-storage-domain": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-storage-json": "0.3.0-rc.3",
     "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.3",
     "@deepseek-ai/dsh-token-meter": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-tool-ask-user": "0.3.0-rc.3",
     "@deepseek-ai/dsh-tool-fs": "0.3.0-rc.3",
     "@deepseek-ai/dsh-tool-registry-native": "0.3.0-rc.3",
     "@deepseek-ai/dsh-tools": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-user-questions": "0.3.0-rc.3",
     "@deepseek-ai/dsh-working-directory": "0.3.0-rc.3",
     "@eslint/js": "^10.0.1",
     "@types/node": "^24.19.0",
