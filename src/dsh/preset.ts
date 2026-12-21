@@ -3,6 +3,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { z } from 'zod'
+import { activeMemoryReasons, type MemoryEntry } from '../memory/obligations'
 import { createLocalManagement } from './local-management'
 import type { ContaxisObserver } from './observer'
 import { localManagementAccess, type LocalManagementStatus } from './ownership'
@@ -156,6 +157,24 @@ async function installCapacityTools(ctx: Context, canManage: (agent: Agent) => b
   }
 }
 
+function formatMemoryInspect(entries: readonly MemoryEntry[], at: number): string[] {
+  const rows: string[] = []
+  for (const entry of entries) {
+    const reasons = activeMemoryReasons(entry, at)
+    if (!reasons.length) continue
+    const { seq, block, start, end } = entry.source.span
+    const basis = reasons
+      .slice(0, 2)
+      .map(({ kind, basis }) => kind + ' #' + basis.seq)
+      .join(', ')
+    const duty = reasons.some((reason) => reason.duty === 'verbatim') ? 'keep verbatim' : 'keep recoverable'
+    const used = entry.lastUse && entry.lastUse.seq <= at ? '; used at #' + entry.lastUse.seq : ''
+    rows.push('Memory #' + seq + ' block ' + block + ' [' + start + ',' + end + ') ' + duty + ' (' + basis + ')' + used + '.')
+    if (rows.length === 3) break
+  }
+  return rows
+}
+
 export async function apply(ctx: Context, config: PresetConfig = {}): Promise<void> {
   const host = ctx.contaxisHost
   const preset = host.attachPreset()
@@ -262,7 +281,8 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
       const history = await tools?.history(agent)?.inspect(agent, signal)
       const historicalRanges =
         tools && history ? history.slice(0, 3).map((location) => tools.describe({ ...location, missing: location.missing.slice(0, 3) })) : []
-      return { kind: 'success', text: [text, ...ranges, ...historicalRanges].join('\n') }
+      const memory = formatMemoryInspect(manage?.memoryOf(agent) ?? [], agent.session.seq - 1)
+      return { kind: 'success', text: [text, ...ranges, ...historicalRanges, ...memory].join('\n') }
     },
   })
 }
