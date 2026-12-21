@@ -72,8 +72,14 @@ function completeReadPath(call: ToolCall, result: Result): string | undefined {
 }
 
 /** Replay the live retention rule from committed, child-owned inputs and closed tool groups. */
-export async function restoreReadRetention(session: Session, signal?: AbortSignal): Promise<RestoredReadRetention | undefined> {
-  const end = session.seq
+export interface ReadRetentionFacts {
+  watches(message: UserMessage): boolean
+  accepted(event: SessionEvent<'user/message'>, request: RequestKey): void
+  closed(reads: readonly { readonly call: ToolCallBlock; readonly result: Result }[], event: SessionEvent<'step/end'>): void
+  ended(turn: number): void
+}
+
+export function createReadRetentionFold(session: Session, facts?: ReadRetentionFacts) {
   const inherited = session.inheritedEventCount
   const queues: Record<'next-turn' | 'next-step', (UserMessage | undefined)[]> = { 'next-turn': [], 'next-step': [] }
   const protectedSeqs = new Set<number>()
@@ -81,112 +87,138 @@ export async function restoreReadRetention(session: Session, signal?: AbortSigna
   let lastBatch: ReadResult[] = []
   let retainingTurn: number | undefined
   let step: OpenStep | undefined
+  function observe(event: SessionEvent): boolean {
+    switch (event.type) {
+      case 'agent/inbox/spliced': {
+        const { target, start, removedCount = 0, inserted, outcome } = event.data
+        const queue = queues[target]
+        if (start < 0 || removedCount < 0 || start + removedCount > queue.length) return false
+        // Only directives need their payload stored across reads; every other message still occupies a queue position.
+        const removed = queue.splice(
+          start,
+          removedCount,
+          ...inserted.map((message) => (requestsOriginalRetention(message) || facts?.watches(message) ? message : undefined))
+        )
+        if (outcome !== 'canceled') {
+          for (const message of removed) if (message) pending.push(message)
+        } else {
+          const reinserted = new Set(inserted.map(({ id }) => id))
+          const discarded = new Set(removed.flatMap((message) => (message && !reinserted.has(message.id) ? [message.id] : [])))
+          pending = pending.filter(({ id }) => !discarded.has(id))
+        }
+        break
+      }
+      case 'session/end-seed':
+      case 'turn/end':
+        if (event.type === 'turn/end') facts?.ended(event.data.turn)
+        retainingTurn = undefined
+        pending = []
+        step = undefined
+        break
+      case 'step/start':
+        step = { ...event.data, claims: pending, calls: new Map(), replied: false, invalid: false }
+        pending = []
+        break
+      case 'user/message':
+        if (
+          event.seq >= inherited &&
+          step &&
+          event.surfaceOp === 'append' &&
+          !event.sourceEventSeqs &&
+          event.data.source.kind === 'user' &&
+          step.claims.some((message) => message.id === event.data.id && isDeepStrictEqual(message, event.data))
+        ) {
+          if (requestsOriginalRetention(event.data)) {
+            for (const { seq } of lastBatch) protectedSeqs.add(seq)
+            retainingTurn = step.turn
+          }
+          facts?.accepted(event, step)
+        }
+        break
+      case 'assistant/message':
+        if (!step || !sameStep(step, event.data) || event.surfaceOp !== 'append') break
+        if (step.replied || event.data.interrupted || event.data.message.source.kind !== 'model') step.invalid = true
+        step.replied = true
+        for (const block of event.data.message.content) {
+          if (block.type !== 'tool-call') continue
+          if (step.calls.has(block.id)) step.invalid = true
+          step.calls.set(block.id, { block })
+        }
+        break
+      case 'tool/call': {
+        if (!step || !sameStep(step, event.data)) break
+        const call = step.calls.get(event.data.callId)
+        if (!call || call.seq !== undefined || call.block.name !== event.data.name || call.block.arguments !== event.data.arguments) step.invalid = true
+        else call.seq = event.seq
+        break
+      }
+      case 'tool/result': {
+        if (!step || !sameStep(step, event.data) || event.surfaceOp !== 'append') break
+        const { message } = event.data
+        const call = step.calls.get(message.toolCallId)
+        if (
+          !call ||
+          call.result ||
+          call.seq === undefined ||
+          message.source.callId !== message.toolCallId ||
+          event.sourceEventSeqs?.length !== 1 ||
+          event.sourceEventSeqs[0] !== call.seq
+        )
+          step.invalid = true
+        else call.result = event
+        break
+      }
+      case 'step/end': {
+        if (!step || !sameStep(step, event.data)) break
+        if (event.seq >= inherited) {
+          const calls = [...step.calls.values()]
+          const reads = calls.filter(({ block }) => block.name === 'read')
+          if (!step.invalid && step.replied && calls.every(({ result }) => result)) {
+            facts?.closed(
+              reads.map(({ block, result }) => ({ call: block, result: result! })),
+              event
+            )
+          }
+          if (reads.length && (step.invalid || calls.some((call) => !call.result))) lastBatch = []
+          else
+            for (const call of reads) {
+              const result = call.result!
+              const path = result.seq >= inherited ? completeReadPath(call, result) : undefined
+              if (!path || lastBatch.at(-1)?.path !== path) lastBatch = []
+              if (!path) continue
+              lastBatch.push({ seq: result.seq, path })
+              if (retainingTurn === step.turn) protectedSeqs.add(result.seq)
+            }
+        }
+        step = undefined
+        break
+      }
+    }
+
+    return true
+  }
+
+  return { observe, snapshot: (): RestoredReadRetention => ({ protectedSeqs: [...protectedSeqs], previousBatch: lastBatch.map(({ seq }) => seq) }) }
+}
+
+/** Replay the same committed input and tool boundaries used by live memory. */
+export async function restoreReadRetentionFold(session: Session, signal?: AbortSignal, facts?: ReadRetentionFacts) {
+  const end = session.seq
+  const fold = createReadRetentionFold(session, facts)
   try {
     for (let from = 0; from < end;) {
       const to = Math.min(from + 256, end)
       if (signal?.aborted) return undefined
       const events = await session.readEvents(SessionLogOffset(from), SessionLogOffset(to))
       if (events.length !== to - from) return undefined
-      for (const event of events) {
-        if (event.seq !== from++) return undefined
-        switch (event.type) {
-          case 'agent/inbox/spliced': {
-            const { target, start, removedCount = 0, inserted, outcome } = event.data
-            const queue = queues[target]
-            if (start < 0 || removedCount < 0 || start + removedCount > queue.length) return undefined
-            // Only directives need their payload stored across reads; every other message still occupies a queue position.
-            const removed = queue.splice(start, removedCount, ...inserted.map((message) => (requestsOriginalRetention(message) ? message : undefined)))
-            if (outcome !== 'canceled') {
-              for (const message of removed) if (message) pending.push(message)
-            } else {
-              const reinserted = new Set(inserted.map(({ id }) => id))
-              const discarded = new Set(removed.flatMap((message) => (message && !reinserted.has(message.id) ? [message.id] : [])))
-              pending = pending.filter(({ id }) => !discarded.has(id))
-            }
-            break
-          }
-          case 'session/end-seed':
-          case 'turn/end':
-            retainingTurn = undefined
-            pending = []
-            step = undefined
-            break
-          case 'step/start':
-            step = { ...event.data, claims: pending, calls: new Map(), replied: false, invalid: false }
-            pending = []
-            break
-          case 'user/message':
-            if (
-              event.seq >= inherited &&
-              step &&
-              event.surfaceOp === 'append' &&
-              !event.sourceEventSeqs &&
-              event.data.source.kind === 'user' &&
-              step.claims.some((message) => message.id === event.data.id && isDeepStrictEqual(message, event.data))
-            ) {
-              for (const { seq } of lastBatch) protectedSeqs.add(seq)
-              retainingTurn = step.turn
-            }
-            break
-          case 'assistant/message':
-            if (!step || !sameStep(step, event.data) || event.surfaceOp !== 'append') break
-            if (step.replied || event.data.interrupted || event.data.message.source.kind !== 'model') step.invalid = true
-            step.replied = true
-            for (const block of event.data.message.content) {
-              if (block.type !== 'tool-call') continue
-              if (step.calls.has(block.id)) step.invalid = true
-              step.calls.set(block.id, { block })
-            }
-            break
-          case 'tool/call': {
-            if (!step || !sameStep(step, event.data)) break
-            const call = step.calls.get(event.data.callId)
-            if (!call || call.seq !== undefined || call.block.name !== event.data.name || call.block.arguments !== event.data.arguments) step.invalid = true
-            else call.seq = event.seq
-            break
-          }
-          case 'tool/result': {
-            if (!step || !sameStep(step, event.data) || event.surfaceOp !== 'append') break
-            const { message } = event.data
-            const call = step.calls.get(message.toolCallId)
-            if (
-              !call ||
-              call.result ||
-              call.seq === undefined ||
-              message.source.callId !== message.toolCallId ||
-              event.sourceEventSeqs?.length !== 1 ||
-              event.sourceEventSeqs[0] !== call.seq
-            )
-              step.invalid = true
-            else call.result = event
-            break
-          }
-          case 'step/end': {
-            if (!step || !sameStep(step, event.data)) break
-            if (event.seq >= inherited) {
-              const calls = [...step.calls.values()]
-              const reads = calls.filter(({ block }) => block.name === 'read')
-              if (reads.length && (step.invalid || calls.some((call) => !call.result))) lastBatch = []
-              else
-                for (const call of reads) {
-                  const result = call.result!
-                  const path = result.seq >= inherited ? completeReadPath(call, result) : undefined
-                  if (!path || lastBatch.at(-1)?.path !== path) lastBatch = []
-                  if (!path) continue
-                  lastBatch.push({ seq: result.seq, path })
-                  if (retainingTurn === step.turn) protectedSeqs.add(result.seq)
-                }
-            }
-            step = undefined
-            break
-          }
-        }
-      }
+      for (const event of events) if (event.seq !== from++ || !fold.observe(event)) return undefined
     }
-    if (!signal?.aborted && session.seq === end) {
-      return { protectedSeqs: [...protectedSeqs], previousBatch: lastBatch.map(({ seq }) => seq) }
-    }
+    if (!signal?.aborted && session.seq === end) return fold
   } catch {
     // An unreadable or changing prefix cannot establish permission to reduce it.
   }
+}
+
+export async function restoreReadRetention(session: Session, signal?: AbortSignal): Promise<RestoredReadRetention | undefined> {
+  return (await restoreReadRetentionFold(session, signal))?.snapshot()
 }

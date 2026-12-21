@@ -123,7 +123,8 @@ function logFailures(lines: readonly string[]): number[] | undefined {
  */
 export function planLogExcerpt(
   original: ReadCandidate,
-  estimate: (text: string) => number
+  estimate: (text: string) => number,
+  required: readonly SourceSpan[] = []
 ): { readonly text: string; readonly savedTokens: number; readonly retained: readonly SourceSpan[] } | undefined {
   if (!canReplace(original)) return undefined
   const lines = original.text.split('\n')
@@ -135,6 +136,22 @@ export function planLogExcerpt(
   for (const failure of failures) {
     const line = failure + envelopeHeaderLines
     keep.fill(true, Math.max(envelopeHeaderLines, line - failureContext), Math.min(bodyEnd, line + failureContext + 1))
+  }
+  if (required.length) {
+    const length = Array.from(original.text).length
+    if (
+      required.some(
+        ({ seq, block, start, end }) =>
+          seq !== original.seq || block !== 0 || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end || end > length
+      )
+    )
+      return undefined
+    let offset = 0
+    for (const [index, line] of lines.entries()) {
+      const end = offset + Array.from(line).length + Number(index + 1 < lines.length)
+      if (required.some((span) => span.start < end && offset < span.end)) keep[index] = true
+      offset = end
+    }
   }
   if (keep.every(Boolean)) return undefined
 

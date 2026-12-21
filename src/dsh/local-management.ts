@@ -8,15 +8,19 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { planDuplicate, planLogExcerpt, type ReadCandidate } from '../context/pruning'
-import { requestsOriginalRetention } from '../context/retention'
+import { readLineIntents, requestsOriginalRetention } from '../context/retention'
+import { formMemory } from '../memory/formation'
+import type { MemoryEntry } from '../memory/obligations'
+import { rankMemory } from '../memory/selection'
 import type { SessionSnapshot } from '../session/projection'
 import type { RequestKey } from '../session/requests'
 import { sessionKeyFromHeader } from '../session/session-log'
 import { readSourceSpan, sameSessionKey, type SourceSpan } from '../session/sources'
+import { createReadLineMemory, type ReadLineMemory } from './memory-read-retention'
 import type { ContaxisObserver } from './observer'
 import { loadReadIdentity } from './read-identity'
 import { createReadObserver, type CompleteRead, type ReadBinding, type ReadObservation } from './read-observation'
-import { restoreReadRetention, type RestoredReadRetention } from './read-retention'
+import { restoreReadRetentionFold } from './read-retention'
 import { matchesToolReplacementPrice, readToolReplacement, replaceToolResult } from './tool-replacement'
 
 type ToolResult = SessionEvent<'tool/result'>
@@ -173,8 +177,48 @@ async function propose(
   records: readonly ReadObservation[],
   latest: CompleteRead,
   protectedNodes: ReadonlySet<number>,
-  meter: TokenMeter
+  meter: TokenMeter,
+  memory: readonly MemoryEntry[],
+  required: readonly SourceSpan[],
+  at: number,
+  query: string
 ): Promise<ProposedReplacement | 'settled' | undefined> {
+  const exactReads = new Map<number, SourceSpan[]>()
+  for (const span of required) {
+    const ranges = exactReads.get(span.seq)
+    if (ranges) ranges.push(span)
+    else exactReads.set(span.seq, [span])
+  }
+  // An explicit line obligation has priority over a duplicate placeholder. The
+  // surrounding idle rows can still leave once the verified original is shown.
+  const bySeq = new Map(records.map((read) => [read.seq, read]))
+  const shownOriginals = new Set(snapshot.visible.filter((node) => !node.replaced.length && node.role === 'tool').map(({ seq }) => seq))
+  const options = memory.flatMap((entry) => {
+    const { seq } = entry.source.span
+    const read = bySeq.get(seq)
+    if (!exactReads.has(seq) || read?.kind !== 'complete' || !shownOriginals.has(seq) || !presented(view, read)) return []
+    const context = entry.reasons.flatMap(({ scope }) => [scope?.object, scope?.purpose]).filter(Boolean)
+    return [{ entry, text: [read.arguments.file_path, ...context].join(' ') }]
+  })
+  const visible = options.flatMap(({ entry }) => view.presented.get(entry.source.span.seq)?.original.map(({ span }) => ({ session: snapshot.key, span })) ?? [])
+  // These equally protected candidates all keep their line locks. Among their
+  // optional rows prefer releasing the less relevant and less recently used.
+  const order = rankMemory(options, { session: snapshot.key, at, query, visible })
+  const oldFirst = [...new Set(order.reverse().map(({ entry }) => entry.source.span.seq))]
+  const excerptProtectedRead = (read: CompleteRead, event: ToolResult, input: ReadCandidate, ranges: readonly SourceSpan[] = []) => {
+    const known = formMemory(snapshot.key, { seq: read.seq, block: 0, role: 'tool', turn: read.turn, toolName: 'read', isError: false, text: input.text })
+    return planLogExcerpt(input, estimateResult(meter, event), [...ranges, ...known.map(({ source }) => source.span)])
+  }
+  for (const seq of oldFirst) {
+    const read = bySeq.get(seq)
+    if (read?.kind !== 'complete' || protectedNodes.has(read.seq) || !presented(view, read)) continue
+    if (!snapshot.visible.some(({ seq }) => seq === read.seq)) continue
+    const current = await original(session, snapshot, read)
+    const input = current && candidate(current, read, view)
+    if (!current || !input) return undefined
+    const excerpt = excerptProtectedRead(read, current, input, exactReads.get(read.seq))
+    if (excerpt) return { current, text: excerpt.text, retained: excerpt.retained }
+  }
   if (!snapshot.visible.some(({ seq }) => seq === latest.seq)) return 'settled'
   const latestEvent = await original(session, snapshot, latest)
   const newest = latestEvent && candidate(latestEvent, latest, view)
@@ -190,7 +234,7 @@ async function propose(
     const older = current && candidate(current, earlier, view)
     if (!current || !older) return undefined
     if (older.text !== newest.text) break
-    if (protectedNodes.has(earlier.seq)) continue
+    if (protectedNodes.has(earlier.seq) || exactReads.has(earlier.seq)) continue
     if (!older.presented) {
       pendingPresentation = true
       continue
@@ -198,7 +242,7 @@ async function propose(
     const result = planDuplicate(older, newest, estimateResult(meter, current))
     if (result) return { current, representative: latestEvent, retained: [], text: result.text }
   }
-  const excerpt = !protectedNodes.has(latest.seq) && planLogExcerpt(newest, estimateResult(meter, latestEvent))
+  const excerpt = !protectedNodes.has(latest.seq) && !exactReads.has(latest.seq) && excerptProtectedRead(latest, latestEvent, newest)
   if (excerpt) return { current: latestEvent, retained: excerpt.retained, text: excerpt.text }
   if (!pendingPresentation) return 'settled'
 }
@@ -208,8 +252,10 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
   const presetRevision = randomUUID()
   const fileSystem = randomUUID()
   const members = new WeakMap<Session, ManagedSession>()
-  const restored = new WeakMap<Session, RestoredReadRetention>()
+  const restored = new WeakMap<Session, NonNullable<Awaited<ReturnType<typeof restoreReadRetentionFold>>>>()
+  const invalidReplay = new WeakSet<Session>()
   const replays = new WeakMap<Session, Promise<void>>()
+  const lineMemory = new WeakMap<Session, ReadLineMemory>()
   const windows = new WeakMap<Session, number>()
   const writing = new WeakSet<Session>()
   const suspended = new WeakSet<Session>()
@@ -226,12 +272,16 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
 
   function restore(agent: Agent, signal?: AbortSignal): Promise<void> | undefined {
     const { session } = agent
-    if (!session.firstLifecycleSeq || restored.has(session) || !ownership(agent)) return undefined
+    if ((restored.has(session) && lineMemory.has(session)) || !ownership(agent)) return undefined
     const existing = replays.get(session)
     if (existing) return existing
-    const replay = restoreReadRetention(session, signal)
-      .then((state) => {
-        if (state && agent.session === session && ownership(agent)) restored.set(session, state)
+    const memory = createReadLineMemory(session)
+    const replay = restoreReadRetentionFold(session, signal, memory.facts)
+      .then(async (state) => {
+        if (!state || agent.session !== session || !ownership(agent)) return
+        restored.set(session, state)
+        lineMemory.set(session, memory)
+        await memory.resolve(signal)
       })
       .finally(() => replays.delete(session))
     replays.set(session, replay)
@@ -253,6 +303,9 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
   ctx.on('agent/created', async ({ agent, signal }) => {
     await restore(agent, signal)
     return undefined
+  })
+  ctx.on('agent/status', ({ agent, status }) => {
+    if (status === 'idle' && ownership(agent)) return lineMemory.get(agent.session)?.resolve()
   })
   ctx.on('tools/execute', reader.observeDispatch)
   ctx.on('tools/result', (exec, result) => {
@@ -276,6 +329,7 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
   ctx.on('session/event', (session, event) => {
     if (event.type === 'turn/start' || event.type === 'step/end') windows.set(session, event.seq)
     if (event.type === 'turn/end') windows.delete(session)
+    if (restored.get(session)?.observe(event) === false) invalidReplay.add(session)
     const member = members.get(session)
     if (!member) return
     reader.onEvent(member.agent, session, event)
@@ -291,7 +345,7 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
     ) {
       const records = reader.read(member.agent)
       if (records.length) retainPreviousBatch(member, records)
-      else for (const seq of restored.get(session)?.previousBatch ?? []) member.retainedReads.add(seq)
+      else for (const seq of restored.get(session)?.snapshot().previousBatch ?? []) member.retainedReads.add(seq)
       member.retainingTurn = staged.turn
       member.pendingRetention = undefined
     }
@@ -312,25 +366,38 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
   ctx.on('session/disposed', (session) => {
     members.delete(session)
     restored.delete(session)
+    lineMemory.delete(session)
+    invalidReplay.delete(session)
     replays.delete(session)
     windows.delete(session)
     reader.release(session)
   })
 
+  const hasLineIntent = (message: UserMessage) => readLineIntents(message).length > 0
+
   function protects(agent: Agent, input: readonly UserMessage[] = []): boolean {
     const member = members.get(agent.session)
     return (
-      (agent.session.firstLifecycleSeq > 0 && !restored.has(agent.session) && ownership(agent)) ||
+      ((!restored.has(agent.session) || !lineMemory.has(agent.session)) && ownership(agent)) ||
+      invalidReplay.has(agent.session) ||
+      input.some(hasLineIntent) ||
+      agent.inbox.nextStep.some(hasLineIntent) ||
+      agent.inbox.nextTurn.some(hasLineIntent) ||
       (member?.agent === agent && member.retainingTurn !== undefined) ||
       pendingRetention(agent) ||
       input.some(requestsOriginalRetention)
     )
   }
 
-  function retainedReadSeqs(agent: Agent): readonly number[] {
+  function fullRetainedReadSeqs(agent: Agent): readonly number[] {
     const member = members.get(agent.session)
-    const saved = restored.get(agent.session)?.protectedSeqs ?? []
+    const saved = restored.get(agent.session)?.snapshot().protectedSeqs ?? []
     return member?.agent === agent ? [...saved, ...member.retainedReads] : saved
+  }
+
+  function retainedReadSeqs(agent: Agent): readonly number[] {
+    const spans = lineMemory.get(agent.session)?.required(agent.session.seq) ?? []
+    return [...new Set([...fullRetainedReadSeqs(agent), ...(lineMemory.get(agent.session)?.guards() ?? []), ...spans.map(({ seq }) => seq)])]
   }
 
   async function manage(agent: Agent, signal: AbortSignal, step?: AdmittedStep): Promise<void> {
@@ -342,6 +409,7 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
     try {
       const replay = restore(agent, signal)
       if (replay) await replay
+      await lineMemory.get(session)?.resolve(signal)
       if (!resolveRead) resolveRead = await readIdentity
       if (!resolveRead || signal.aborted || windows.get(session) !== window || writing.has(session) || suspended.has(session) || !ownership(agent)) return
       const fs = fileSystemOf(ctx)
@@ -364,7 +432,7 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
           return
         }
       }
-      if (protects(agent) || !canManage(agent) || member.processed === window) return
+      if (protects(agent, step?.messages) || !canManage(agent) || member.processed === window) return
       member.processed = window
       writing.add(session)
 
@@ -398,7 +466,7 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
         windows.get(session) === window &&
         bindingOf(agent) === binding &&
         canManage(agent) &&
-        !protects(agent) &&
+        !protects(agent, step?.messages) &&
         session.seq === seq &&
         session.surface.contentGeneration === generation &&
         reader.currentWriteEpoch(agent) === writeEpoch &&
@@ -406,8 +474,24 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
 
       const representatives = await visibleRepresentatives(session, snapshot, member.representativeBySeq)
       if (!representatives || !valid()) return
-      const protectedReads = new Set([...representatives, ...retainedReadSeqs(agent)])
-      const proposal = await propose(session, view, snapshot, reader.read(agent), latest, protectedReads, meter)
+      const protectedReads = new Set([...representatives, ...fullRetainedReadSeqs(agent), ...(lineMemory.get(session)?.guards() ?? [])])
+      const memory = lineMemory.get(session)
+      const proposal = await propose(
+        session,
+        view,
+        snapshot,
+        reader.read(agent),
+        latest,
+        protectedReads,
+        meter,
+        memory?.read() ?? [],
+        memory?.required(seq) ?? [],
+        seq,
+        step?.messages
+          .filter(({ source }) => source.kind === 'user')
+          .flatMap(({ content }) => content.flatMap((block) => (block.type === 'text' ? [block.text] : [])))
+          .join('\n') ?? ''
+      )
       if (proposal === 'settled') {
         if (valid()) member.evaluated = evaluation
         return
@@ -460,5 +544,9 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
     }
   }
 
-  return Object.assign(manage, { protects, retainedReadSeqs })
+  return Object.assign(manage, {
+    protects,
+    retainedReadSeqs,
+    memoryOf: (agent: Agent) => (ownership(agent) ? (lineMemory.get(agent.session)?.read() ?? []) : []),
+  })
 }
