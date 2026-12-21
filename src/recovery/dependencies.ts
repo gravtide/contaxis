@@ -13,7 +13,7 @@ const chineseResume = new RegExp(
 )
 const englishActivity = String.raw`(?:verification|acceptance(?:\s+(?:testing|review))?|verifying)`
 const englishPlanNoun = String.raw`(?:(?:verification|acceptance)\s+)?(?:plan|basis|approach)`
-const englishPlan = String.raw`(?:the\s+same\s+${englishPlanNoun}|the\s+(?:(?:just|previously|already)\s+)?(?:confirmed|agreed(?:-upon)?|approved|selected)\s+${englishPlanNoun}|the\s+${englishPlanNoun}\s+we\s+(?:(?:just|previously|already)\s+)?(?:confirmed|agreed\s+(?:on|to)|approved|selected)(?:\s+earlier)?)`
+const englishPlan = String.raw`(?:the\s+same\s+${englishPlanNoun}|the\s+(?:(?:just|previously|already)\s+)?(?:confirmed|agreed(?:-upon)?|approved|selected)\s+${englishPlanNoun}|the\s+${englishPlanNoun}\s+(?:we\s+)?(?:(?:just|previously|already)\s+)?(?:confirmed|agreed\s+(?:on|to)|approved|selected)(?:\s+earlier)?)`
 const englishResume = new RegExp(
   String.raw`^(?:back\s+to\s+(?:the\s+)?${englishActivity}[:,]\s*)?(?:(?:please|let['’]s|can\s+we|could\s+we)\s+)?(?:continue|resume|return\s+to|pick\s+up)\s+(?:(?:the\s+)?${englishActivity}\s+(?:using|with|under|according\s+to|following)\s+${englishPlan}|(?:with|using|following)\s+${englishPlan}\s+for\s+(?:the\s+)?${englishActivity})[.!?]?$`,
   'iu'
@@ -27,16 +27,18 @@ export function resumesVerification(text: string): boolean {
 }
 
 const chineseChoice =
-  /^(?:请\s*)?(?:通过问答\s*)?(?:(?:让|请)我(?:来)?(?:选|选择|选定|确认)(?:本次|这次)?验收依据|问我(?:要|该)?(?:选|选择|用)(?:哪(?:一)?(?:项|份|种)|什么)(?:来|做|作为)验收依据|(?:提供|给我)(?:几个|一些)?验收依据(?:选项)?(?:让我|供我)(?:选|选择|选定))[。！!？?]?$/u
-const englishBasis = String.raw`(?:(?:verification|acceptance(?:\s+testing)?)\s+(?:basis|evidence|source(?:s)?)|(?:basis|evidence|source(?:s)?)\s+for\s+(?:verification|acceptance(?:\s+testing)?))`
+  /^(?:请\s*)?(?:通过问答\s*)?(?:(?:让|请)我(?:来|从选项中)?(?:选|选择|选定|确认)(?:本次|这次)?验收依据|问我(?:要|该)?(?:选|选择|用)(?:哪(?:一)?(?:项|份|种|条)|什么)(?:来|做|作为)验收依据|(?:提供|给我)(?:几个|一些)?验收依据(?:选项)?(?:让我|供我)(?:选|选择|选定))[。！!？?]?$/u
+const englishVerification = String.raw`(?:verification|acceptance(?:\s+testing)?)`
+const englishBasis = String.raw`(?:${englishVerification}\s+(?:basis|evidence|sources?)|(?:basis|evidence|sources?)\s+for\s+${englishVerification})`
+const englishBasisUse = String.raw`(?:for\s+${englishVerification}|as\s+(?:the\s+)?${englishBasis})`
 const englishChoice = new RegExp(
-  String.raw`^(?:please\s+)?(?:(?:let\s+me\s+(?:choose|select|pick|confirm)|ask\s+me\s+to\s+(?:choose|select|pick|confirm))\s+(?:the\s+)?${englishBasis}|ask\s+me\s+(?:which|what)\s+(?:option|evidence|sources?)\s+(?:to\s+use|we\s+should\s+use)\s+(?:as\s+the\s+basis\s+)?for\s+(?:verification|acceptance(?:\s+testing)?))[.!?]?$`,
+  String.raw`^(?:please\s+)?(?:(?:let\s+me|ask\s+me\s+to)\s+(?:choose|select|pick|confirm)\s+(?:the\s+)?${englishBasis}|ask\s+me\s+(?:which|what)\s+(?:options?|evidence|sources?)\s+(?:to\s+use|we\s+should\s+use)\s+${englishBasisUse})[.!?]?$`,
   'iu'
 )
 const chineseQuestion =
-  /^(?:请\s*)?(?:(?:选择|选定|确认)(?:本次|这次)?验收依据|(?:应该|应|要)?(?:选|选择|用|采用)?哪(?:一)?(?:项|份|种|个)(?:证据|材料|记录)?(?:适合|可以)?(?:作|作为|用作|做|用于)(?:本次|这次)?验收依据|(?:本次|这次)?验收依据(?:应该|应|要)?(?:选|选择|用|采用)哪(?:一)?(?:项|份|种|个))[。！!？?]?$/u
+  /^(?:请\s*)?(?:(?:选择|选定|确认)(?:本次|这次)?验收依据|(?:应该|应|要)?(?:选|选择|用|采用)?哪(?:一)?(?:项|份|种|个|条)(?:证据|材料|记录)?(?:适合|可以)?(?:作|作为|用作|做|用于)(?:本次|这次)?验收依据|(?:本次|这次)?验收依据(?:应该|应|要)?(?:选|选择|用|采用)哪(?:一)?(?:项|份|种|个|条)(?:证据|材料|记录)?)[。！!？?]?$/u
 const englishQuestion = new RegExp(
-  String.raw`^(?:please\s+)?(?:(?:choose|select|confirm)\s+(?:the\s+)?${englishBasis}|(?:which|what)\s+${englishBasis}\s+should\s+we\s+use|(?:which|what)\s+(?:options?|evidence|sources?|records?)\s+(?:(?:should|will)\s+we\s+use|should\s+(?:be\s+used|serve)|(?:do\s+you\s+want\s+to|to)\s+use)\s+(?:(?:as\s+(?:the\s+)?basis\s+)?for\s+(?:verification|acceptance(?:\s+testing)?)|as\s+(?:the\s+)?${englishBasis})|what\s+should\s+(?:be\s+the\s+basis\s+for\s+(?:verification|acceptance(?:\s+testing)?)|we\s+use\s+(?:as\s+the\s+basis\s+)?for\s+(?:verification|acceptance(?:\s+testing)?)))[.!?]?$`,
+  String.raw`^(?:please\s+)?(?:(?:choose|select|confirm)\s+(?:the\s+)?${englishBasis}|(?:which|what)\s+${englishBasis}\s+should\s+we\s+use|(?:which|what)\s+(?:options?|evidence|sources?|records?)\s+(?:(?:should|will)\s+we\s+use|should\s+(?:be\s+used|serve)|(?:do\s+you\s+want\s+to|to)\s+use)\s+${englishBasisUse}|what\s+should\s+(?:be\s+the\s+basis\s+for\s+${englishVerification}|we\s+use\s+${englishBasisUse}))[.!?]?$`,
   'iu'
 )
 
@@ -52,7 +54,7 @@ const changeCue =
 const newVersionOnly =
   /(?:仅|只)(?:需要|需)?(?:测(?:试)?|验(?:证|收)?)(?:新|最新)(?:版|版本)|\bonly\s+(?:test|verify|review)\s+(?:the\s+)?(?:new|latest|current)\s+(?:version|release)\b/iu
 const phaseCue =
-  /^(?:(?:请\s*)?(?:切换|转入|进入|开始)(?:到)?(?:另(?:一个|一)|下一个|下一|新)(?:任务|项目|验收|阶段)|(?:(?:please|let['’]s)\s+)?(?:switch\s+to|start|begin|move\s+on\s+to)\s+(?:(?:a|the)\s+)?(?:new|another|next|different)\s+(?:task|project|verification|acceptance|stage|phase))/iu
+  /^(?:(?:请\s*)?(?:切换|转入|进入|开始)(?:到)?(?:另(?:一个|一)|下一个|下一|新)(?:任务|项目|验收|阶段)|(?:(?:please|let['’]s)\s+)?(?:switch\s+to|start|begin|move\s+on\s+to)\s+(?:(?:a|the)\s+)?(?:new|another|next|different)\s+(?:task|project|verification|acceptance|stage|phase)\b)/iu
 const locatorCue = /首次|第一次|首轮|最初|原文|\b(?:first|initial)\s+read|\blines?\s+\d/iu
 const qualifier = /仅限|只在|仅在|仅供|只限|仅用于|除非|如果|直到|\b(?:unless|except|until|only\s+(?:for|if|when|during))\b/iu
 const quotedPassage = /\x60[^\x60]*\x60|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"|(?<![a-z0-9])'[^']*'/giu
@@ -130,6 +132,8 @@ function sameSpan(left: SourceSpan, right: SourceSpan): boolean {
 
 type Projection = ReturnType<typeof projectDecisionEffects>
 
+// Reconstruct each admitted revision in order so a later correction cannot
+// retroactively validate an intervening re-selection or cancellation.
 function projectedInstruction(root: DecisionSource, projection: Projection, original: ReadonlyMap<string, DecisionSource>) {
   const scope = whole(root)
   const effects = projection.effects.filter((effect) => sameSpan(effect.scope, scope))
@@ -229,22 +233,34 @@ function questionChanges(sources: readonly DecisionSource[], users: readonly Dec
   )
   const responses = new Map<number, Change[]>()
   for (const events of calls.values()) {
-    const result = events.find(({ question }) => question && question.form !== 'late')
-    if (!result?.question) continue
-    const { callSeq, resultSeq } = result.question
+    const results = events.filter(({ question }) => question && question.form !== 'late')
+    const [result] = results
+    if (results.length !== 1 || !result.question) continue
+    const { callSeq, resultSeq, arguments: parameters } = result.question
     const request = users.filter(({ seq }) => seq < callSeq).at(-1)
     if (!request || request.turn !== result.turn || request.userReplay) continue
+    const requestText = request.text.trim()
+    if (!selectionRequest(requestText) && !reselectionRequest(requestText)) continue
     if (result.role !== 'tool' || result.toolName !== 'ask_user_question' || result.isError !== false || result.seq !== resultSeq || callSeq >= resultSeq)
       continue
-    if (events.some(({ seq, role, question }) => question?.resultSeq !== resultSeq || (question.form === 'late' && (role !== 'user' || seq <= resultSeq))))
+    if (
+      events.some(
+        ({ seq, role, question }) =>
+          question?.resultSeq !== resultSeq || question.arguments !== parameters || (question.form === 'late' && (role !== 'user' || seq <= resultSeq))
+      )
+    )
       continue
+    if (events.length > 1 && result.question.form !== 'pending') continue
 
     // M4-A checks consistency within the official call. B2 associates different
     // calls only by an explicit user action connecting their applicability.
-    const rows = projectDecisionEffects(events, true).questions.filter(({ question, status }) => selectionQuestion(question.question) && status !== 'settled')
+    const projection = projectDecisionEffects(events, true)
+    const rows = projection.questions.filter(({ question, status }) => selectionQuestion(question.question) && status !== 'settled')
     if (!rows.length) continue
     const [row] = rows
-    const effective = rows.length === 1 ? questionSelection(row) : 'uncertain'
+    const paired = row.form !== 'late' || projection.questions.some(({ status, question }) => status === 'settled' && question.id === row.question.id)
+    const replies = events.filter(({ question }) => question?.form === 'late')
+    const effective = rows.length === 1 && paired && replies.length <= 1 ? questionSelection(row) : 'uncertain'
     const decision = typeof effective === 'string' ? effective : { ...effective, basis: [request.seq, resultSeq, ...effective.basis] }
     const response: Change = { kind: 'settle', seq: row.source.seq, id: request.seq, result: decision }
     const matches = responses.get(request.seq) ?? []
@@ -254,7 +270,7 @@ function questionChanges(sources: readonly DecisionSource[], users: readonly Dec
 
   const changes: Change[] = []
   for (const user of users) {
-    if (user.userReplay) continue
+    if (user.userReplay || /^(?: {4}|\t)[ \t]*\S/mu.test(user.text)) continue
     const text = user.text.trim()
     const reselect = reselectionRequest(text)
     if (!reselect && !selectionRequest(text)) continue
@@ -359,7 +375,7 @@ export function verificationDependency(sources: readonly DecisionSource[]): Depe
 
   for (const user of users) {
     const key = spanKey(user)
-    if (user.userReplay || handled.has(key)) continue
+    if (user.userReplay || handled.has(key) || /^(?: {4}|\t)[ \t]*\S/mu.test(user.text)) continue
     const text = user.text.trim()
     if (selectionRequest(text) || reselectionRequest(text)) continue
     const unquoted = text.replace(quotedPassage, ' ')
