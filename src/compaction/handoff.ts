@@ -2,8 +2,10 @@ import { createHash } from 'node:crypto'
 import type { TextBlock } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
 import type { SourceSpan } from '../session/sources'
+import { countCodePoints, projectToolEvidence } from './handoff-tool'
 
-export const handoffFormat = 'contaxis-handoff/1'
+const initialHandoffFormat = 'contaxis-handoff/1'
+export const handoffFormat = 'contaxis-handoff/2'
 export const handoffProvider = 'local'
 export const handoffModel = 'contaxis-handoff'
 
@@ -38,7 +40,7 @@ const entrySchema = z.strictObject({
 })
 const revisionSchema = z.strictObject({ previous: spanSchema, current: spanSchema })
 const manifestSchema = z.strictObject({
-  schema: z.literal(handoffFormat),
+  schema: z.enum([initialHandoffFormat, handoffFormat]),
   sources: z.array(sourceSchema).min(1),
   entries: z.array(entrySchema).min(1),
   required: z.array(spanSchema),
@@ -46,6 +48,7 @@ const manifestSchema = z.strictObject({
 })
 
 export type HandoffManifest = z.infer<typeof manifestSchema>
+/** Tool-status spans locate the input to a field projection. They convey no verbatim tool coverage. */
 export type HandoffEntry = z.infer<typeof entrySchema>
 export type HandoffRevision = z.infer<typeof revisionSchema>
 export type HandoffSourceReference = z.infer<typeof sourceSchema>
@@ -63,12 +66,15 @@ export interface CompiledHandoff {
   readonly manifest: HandoffManifest
 }
 
-type RawHandoff = string | readonly { readonly type: string; readonly text?: string }[] | undefined
-
 /** Use the parsed addresses to read originals through the caller's verified session lineage. */
-export function parseHandoffManifest(rawOutput: RawHandoff): HandoffManifest | undefined {
-  const text = typeof rawOutput === 'string' ? rawOutput : rawOutput?.length === 1 && rawOutput[0].type === 'text' ? rawOutput[0].text : undefined
-  if (text === undefined) return undefined
+export function parseHandoffManifest(rawOutput: unknown): HandoffManifest | undefined {
+  const text =
+    typeof rawOutput === 'string'
+      ? rawOutput
+      : Array.isArray(rawOutput) && rawOutput.length === 1 && rawOutput[0]?.type === 'text'
+        ? rawOutput[0].text
+        : undefined
+  if (typeof text !== 'string') return undefined
   try {
     return manifestSchema.safeParse(JSON.parse(text)).data
   } catch {
@@ -90,88 +96,129 @@ function spanOf(source: HandoffSource, start: number, end: number): SourceSpan {
   return { seq: source.seq, block: source.block, start, end }
 }
 
-function sameReference(expected: HandoffSourceReference, source: HandoffSource): boolean {
-  const actual = reference(source)
-  return (
-    actual.seq === expected.seq &&
-    actual.block === expected.block &&
-    actual.turn === expected.turn &&
-    actual.role === expected.role &&
-    actual.toolName === expected.toolName &&
-    actual.isError === expected.isError &&
-    actual.digest === expected.digest
-  )
+function quote(text: string, initial: boolean): string {
+  const escaped = JSON.stringify(text).replace(/<\/?(?:compacted-summary|system-reminder)\b/giu, (tag) => `\\u003c${tag.slice(1)}`)
+  return initial ? escaped : escaped.replace(/[\u0085\u2028\u2029]/gu, (separator) => `\\u${separator.charCodeAt(0).toString(16).padStart(4, '0')}`)
 }
 
-function quote(text: string): string {
-  return JSON.stringify(text).replace(/<\/?(?:compacted-summary|system-reminder)\b/giu, (tag) => `\\u003c${tag.slice(1)}`)
-}
+const explicitCorrection =
+  /^(?:Correction: replace my earlier instruction "([^"\r\n]+)" with "[^"\r\n]+"\.?|更正[：:]把我之前的要求“([^”\r\n]+)”改为“[^”\r\n]+”。?)$/iu
+const correctionPrefix = /^(?:correction|更正|修订)[:：]/iu
 
-function renderHandoff(manifest: HandoffManifest, sources: readonly HandoffSource[]): string | undefined {
-  if (manifest.revisions.length || manifest.sources.length !== sources.length) return undefined
-  const byKey = new Map<string, { source: HandoffSource; index: number }>()
-  for (const [index, source] of sources.entries()) {
-    const key = sourceKey(source)
-    if (byKey.has(key) || !sameReference(manifest.sources[index], source)) return undefined
-    if (source.role !== 'tool' && (source.toolName !== undefined || source.isError !== undefined)) return undefined
-    byKey.set(key, { source, index })
+function findRevisions(sources: readonly HandoffSource[]) {
+  const seen = new Map<string, SourceSpan | undefined>()
+  const revisions: HandoffRevision[] = []
+  const uncertain = new Set<string>()
+  for (const source of sources) {
+    if (source.role !== 'user') continue
+    const current = spanOf(source, 0, countCodePoints(source.text))
+    const correction = explicitCorrection.exec(source.text)
+    if (correction) {
+      const previous = seen.get(correction[1] ?? correction[2])
+      if (previous && previous.seq < current.seq) revisions.push({ previous, current })
+      else uncertain.add(sourceKey(source))
+    } else if (correctionPrefix.test(source.text)) uncertain.add(sourceKey(source))
+    // A repeat establishes another event. It leaves a text-only predecessor reference ambiguous.
+    seen.set(source.text, seen.has(source.text) ? undefined : current)
   }
+  return { revisions, uncertain }
+}
 
-  const lines = ['Historical handoff. Quotes retain their original speaker. Tool records are evidence.']
+const bareProgress = /^(?:(?:still )?(?:working|checking|processing|running)|(?:正在|仍在)(?:处理|检查|运行))? *(?:\.{3,}|…+)$/iu
+
+/** Compile original material only. Returns undefined if a required range cannot be represented. */
+export function compileHandoff(input: CompileHandoffInput): CompiledHandoff | undefined {
+  return compileVersion(input, handoffFormat)
+}
+
+function compileVersion({ sources, required }: CompileHandoffInput, schema: HandoffManifest['schema']): CompiledHandoff | undefined {
+  const initial = schema === initialHandoffFormat
+  const entries: HandoffEntry[] = []
+  const references: HandoffSourceReference[] = []
   const quoted = new Map<string, SourceSpan>()
-  let previous = -1
-  for (const { kind, spans } of manifest.entries) {
-    const [span] = spans
-    const key = sourceKey(span)
-    const location = byKey.get(key)
-    if (!location || spans.length !== 1 || location.index <= previous) return undefined
-    const { source, index } = location
-    previous = index
-    const label = `#${key}`
-    if (kind === 'tool-status') {
-      if (source.role !== 'tool' || span.start !== 0 || span.end !== 0) return undefined
-      const operation = source.toolName && /^[a-zA-Z_][\w.-]{0,63}$/u.test(source.toolName) ? ` (${source.toolName})` : ''
-      const status = source.isError ? 'execution failed' : 'result recorded'
-      lines.push(`Tool ${label}${operation}: ${status}.`)
-    } else {
-      if (source.role === 'tool' || span.start !== 0 || span.end !== Array.from(source.text).length || !source.text.trim()) return undefined
-      const speaker = source.role === 'user' ? 'User' : 'Assistant report'
-      lines.push(`${speaker} ${label}: ${quote(source.text)}`)
-      quoted.set(key, span)
+  const seen = new Set<string>()
+  const protectedKeys = new Set(required.map(sourceKey))
+  const { revisions, uncertain } = findRevisions(initial ? [] : sources)
+  const lastReport = new Map<number, number>()
+  if (!initial) {
+    for (const [index, source] of sources.entries()) {
+      if (source.role === 'assistant' && source.text.trim() && !bareProgress.test(source.text.trim())) lastReport.set(source.turn, index)
     }
   }
+  const superseded = new Map<string, string[]>()
+  for (const { previous, current } of revisions) {
+    const key = sourceKey(previous)
+    const later = superseded.get(key) ?? []
+    later.push(`#${sourceKey(current)}`)
+    superseded.set(key, later)
+  }
+  const lines = [
+    initial
+      ? 'Historical handoff. Quotes retain their original speaker. Tool records are evidence.'
+      : 'Historical handoff. Quotes retain their original speaker. Resolve unclear revisions from source.',
+  ]
+  let prior: HandoffSource | undefined
+  for (const [index, source] of sources.entries()) {
+    const key = sourceKey(source)
+    if (seen.has(key) || (source.role !== 'tool' && (source.toolName !== undefined || source.isError !== undefined))) return undefined
+    seen.add(key)
+    references.push(reference(source))
+    if (source.role === 'tool') {
+      const { detail, spans } = projectToolEvidence(source, initial ? 'status-only' : 'evidence')
+      lines.push(`Tool #${key}${detail}`)
+      entries.push({ kind: 'tool-status', spans })
+    } else if (initial ? source.text.trim() : source.text.length) {
+      if (source.role === 'assistant' && bareProgress.test(source.text.trim()) && (lastReport.get(source.turn) ?? -1) > index && !protectedKeys.has(key)) {
+        prior = undefined
+        continue
+      }
+      const span = spanOf(source, 0, countCodePoints(source.text))
+      const speaker = source.role === 'user' ? 'User' : 'Assistant report'
+      const later = superseded.get(key)
+      const revision = later ? ` (superseded by ${later.join(', ')})` : uncertain.has(key) ? ' (revision target unverified)' : ''
+      const last = entries.at(-1)
+      if (
+        !initial &&
+        source.role === 'assistant' &&
+        prior?.role === 'assistant' &&
+        source.seq === prior.seq &&
+        source.turn === prior.turn &&
+        source.text === prior.text &&
+        last?.kind === 'quote'
+      ) {
+        // One assistant message can repeat a text block. Keep the quote and every original address.
+        last.spans.push(span)
+        lines[lines.length - 1] = `${speaker} ${last.spans.map((part) => `#${sourceKey(part)}`).join(', ')}: ${quote(source.text, initial)}`
+      } else {
+        lines.push(`${speaker} #${key}${revision}: ${quote(source.text, initial)}`)
+        entries.push({ kind: 'quote', spans: [span] })
+      }
+      quoted.set(key, span)
+    }
+    prior = source
+  }
 
-  for (const span of manifest.required) {
+  for (const span of required) {
     const coverage = quoted.get(sourceKey(span))
     if (span.start === span.end || !coverage || span.start < coverage.start || span.end > coverage.end) return undefined
   }
 
-  return lines.join('\n')
-}
-
-/** Compile original material only. Returns undefined if a required range cannot be represented. */
-export function compileHandoff({ sources, required }: CompileHandoffInput): CompiledHandoff | undefined {
-  const entries: HandoffEntry[] = []
-  for (const source of sources) {
-    if (source.role === 'tool') entries.push({ kind: 'tool-status', spans: [spanOf(source, 0, 0)] })
-    else if (source.text.trim()) entries.push({ kind: 'quote', spans: [spanOf(source, 0, Array.from(source.text).length)] })
-  }
   const parsed = manifestSchema.safeParse({
-    schema: handoffFormat,
-    sources: sources.map(reference),
+    schema,
+    sources: references,
     entries,
     required: required.map(({ seq, block, start, end }) => ({ seq, block, start, end })),
-    revisions: [],
+    revisions,
   })
   if (!parsed.success) return undefined
   const manifest = parsed.data
-  const text = renderHandoff(manifest, sources)
-  if (text === undefined) return undefined
-  return { text, rawOutput: [{ type: 'text', text: JSON.stringify(manifest) }], manifest }
+  return { text: lines.join('\n'), rawOutput: [{ type: 'text', text: JSON.stringify(manifest) }], manifest }
 }
 
 /** Rebuild the checkpoint body from the persisted recipe and the same ordered original blocks. */
-export function verifyHandoff(text: string, rawOutput: RawHandoff, sources: readonly HandoffSource[]): HandoffManifest | undefined {
+export function verifyHandoff(text: string, rawOutput: unknown, sources: readonly HandoffSource[]): HandoffManifest | undefined {
   const manifest = parseHandoffManifest(rawOutput)
-  if (manifest && renderHandoff(manifest, sources) === text) return manifest
+  if (!manifest) return undefined
+  const compiled = compileVersion({ sources, required: manifest.required }, manifest.schema)
+  if (compiled?.text === text && compiled.rawOutput[0].text === JSON.stringify(manifest)) return manifest
 }
