@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto'
 import type { TextBlock } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
 import type { SourceSpan } from '../session/sources'
-import { countCodePoints, projectToolEvidence } from './handoff-tool'
+import { countCodePoints, projectToolEvidence, reportedJob } from './handoff-tool'
 
 const initialHandoffFormat = 'contaxis-handoff/1'
-export const handoffFormat = 'contaxis-handoff/2'
+const previousHandoffFormat = 'contaxis-handoff/2'
+export const handoffFormat = 'contaxis-handoff/3'
 export const handoffProvider = 'local'
 export const handoffModel = 'contaxis-handoff'
 
@@ -39,19 +40,32 @@ const entrySchema = z.strictObject({
   spans: z.array(spanSchema).min(1),
 })
 const revisionSchema = z.strictObject({ previous: spanSchema, current: spanSchema })
-const manifestSchema = z.strictObject({
-  schema: z.enum([initialHandoffFormat, handoffFormat]),
+const manifestFields = {
   sources: z.array(sourceSchema).min(1),
   entries: z.array(entrySchema).min(1),
   required: z.array(spanSchema),
   revisions: z.array(revisionSchema),
+}
+const legacySchema = z.strictObject({ schema: z.enum([initialHandoffFormat, previousHandoffFormat]), ...manifestFields })
+const segmentSchema = z.strictObject({
+  end: position,
+  template: z.enum([initialHandoffFormat, previousHandoffFormat, 'rebuild', 'compact']),
+  heading: z.boolean(),
+  required: z.array(spanSchema),
 })
+const segmentedRecipe = z.strictObject({ layout: z.enum(['pack', 'combine']), segments: z.array(segmentSchema).min(2) })
+const rebuiltRecipe = z.strictObject({ layout: z.enum(['rebuild', 'compact']) })
+const recipeSchema = z.union([segmentedRecipe, rebuiltRecipe])
+const consolidatedSchema = z.strictObject({ schema: z.literal(handoffFormat), ...manifestFields, recipe: recipeSchema })
+const manifestSchema = z.union([legacySchema, consolidatedSchema])
 
 export type HandoffManifest = z.infer<typeof manifestSchema>
 /** Tool-status spans locate the input to a field projection. They convey no verbatim tool coverage. */
 export type HandoffEntry = z.infer<typeof entrySchema>
 export type HandoffRevision = z.infer<typeof revisionSchema>
 export type HandoffSourceReference = z.infer<typeof sourceSchema>
+type HandoffSegment = z.infer<typeof segmentSchema>
+type LegacyFormat = z.infer<typeof legacySchema>['schema']
 
 export interface CompileHandoffInput {
   /** Original text blocks in adoption order, already verified in one session. */
@@ -82,9 +96,10 @@ export function parseHandoffManifest(rawOutput: unknown): HandoffManifest | unde
   }
 }
 
-function sourceKey({ seq, block }: Pick<SourceSpan, 'seq' | 'block'>): string {
+export function handoffSourceKey({ seq, block }: Pick<SourceSpan, 'seq' | 'block'>): string {
   return `${seq}/${block}`
 }
+const sourceKey = handoffSourceKey
 
 function reference(source: HandoffSource): HandoffSourceReference {
   const { seq, block, role, turn, text, toolName, isError } = source
@@ -105,8 +120,9 @@ const explicitCorrection =
   /^(?:Correction: replace my earlier instruction "([^"\r\n]+)" with "[^"\r\n]+"\.?|更正[：:]把我之前的要求“([^”\r\n]+)”改为“[^”\r\n]+”。?)$/iu
 const correctionPrefix = /^(?:correction|更正|修订)[:：]/iu
 
-function findRevisions(sources: readonly HandoffSource[]) {
+export function handoffRevisions(sources: readonly HandoffSource[], requireUnique = true) {
   const seen = new Map<string, SourceSpan | undefined>()
+  const corrections = new Map<string, { previous: SourceSpan; current: SourceSpan }[]>()
   const revisions: HandoffRevision[] = []
   const uncertain = new Set<string>()
   for (const source of sources) {
@@ -115,11 +131,23 @@ function findRevisions(sources: readonly HandoffSource[]) {
     const correction = explicitCorrection.exec(source.text)
     if (correction) {
       const previous = seen.get(correction[1] ?? correction[2])
-      if (previous && previous.seq < current.seq) revisions.push({ previous, current })
-      else uncertain.add(sourceKey(source))
+      if (previous && previous.seq < current.seq) {
+        const link = { previous, current }
+        if (!requireUnique) revisions.push(link)
+        else {
+          const key = sourceKey(previous)
+          const links = corrections.get(key) ?? []
+          links.push(link)
+          corrections.set(key, links)
+        }
+      } else uncertain.add(sourceKey(source))
     } else if (correctionPrefix.test(source.text)) uncertain.add(sourceKey(source))
     // A repeat establishes another event. It leaves a text-only predecessor reference ambiguous.
     seen.set(source.text, seen.has(source.text) ? undefined : current)
+  }
+  for (const links of corrections.values()) {
+    if (links.length === 1) revisions.push(links[0])
+    else for (const { current } of links) uncertain.add(sourceKey(current))
   }
   return { revisions, uncertain }
 }
@@ -128,17 +156,20 @@ const bareProgress = /^(?:(?:still )?(?:working|checking|processing|running)|(?:
 
 /** Compile original material only. Returns undefined if a required range cannot be represented. */
 export function compileHandoff(input: CompileHandoffInput): CompiledHandoff | undefined {
-  return compileVersion(input, handoffFormat)
+  return rebuildHandoff(input, 'rebuild')
 }
 
-function compileVersion({ sources, required }: CompileHandoffInput, schema: HandoffManifest['schema']): CompiledHandoff | undefined {
+function compileVersion({ sources, required }: CompileHandoffInput, schema: LegacyFormat, recipe?: z.infer<typeof rebuiltRecipe>): CompiledHandoff | undefined {
   const initial = schema === initialHandoffFormat
   const entries: HandoffEntry[] = []
   const references: HandoffSourceReference[] = []
   const quoted = new Map<string, SourceSpan>()
   const seen = new Set<string>()
   const protectedKeys = new Set(required.map(sourceKey))
-  const { revisions, uncertain } = findRevisions(initial ? [] : sources)
+  const { revisions, uncertain } = handoffRevisions(initial ? [] : sources, recipe !== undefined)
+  const omitted = recipe?.layout === 'compact' ? closedProgress(sources) : new Set<string>()
+  const userBlocks = new Map<number, number>()
+  for (const { role, seq } of sources) if (role === 'user') userBlocks.set(seq, (userBlocks.get(seq) ?? 0) + 1)
   const lastReport = new Map<number, number>()
   if (!initial) {
     for (const [index, source] of sources.entries()) {
@@ -151,6 +182,7 @@ function compileVersion({ sources, required }: CompileHandoffInput, schema: Hand
     const later = superseded.get(key) ?? []
     later.push(`#${sourceKey(current)}`)
     superseded.set(key, later)
+    if (recipe?.layout === 'compact' && userBlocks.get(previous.seq) === 1 && userBlocks.get(current.seq) === 1) omitted.add(key)
   }
   const lines = [
     initial
@@ -163,8 +195,9 @@ function compileVersion({ sources, required }: CompileHandoffInput, schema: Hand
     if (seen.has(key) || (source.role !== 'tool' && (source.toolName !== undefined || source.isError !== undefined))) return undefined
     seen.add(key)
     references.push(reference(source))
+    if (omitted.has(key) && !protectedKeys.has(key)) continue
     if (source.role === 'tool') {
-      const { detail, spans } = projectToolEvidence(source, initial ? 'status-only' : 'evidence')
+      const { detail, spans } = projectToolEvidence(source, recipe ? 'extended-evidence' : initial ? 'status-only' : 'evidence')
       lines.push(`Tool #${key}${detail}`)
       entries.push({ kind: 'tool-status', spans })
     } else if (initial ? source.text.trim() : source.text.length) {
@@ -203,22 +236,102 @@ function compileVersion({ sources, required }: CompileHandoffInput, schema: Hand
     if (span.start === span.end || !coverage || span.start < coverage.start || span.end > coverage.end) return undefined
   }
 
-  const parsed = manifestSchema.safeParse({
-    schema,
+  return finishHandoff(lines.join('\n'), {
+    schema: recipe ? handoffFormat : schema,
     sources: references,
     entries,
     required: required.map(({ seq, block, start, end }) => ({ seq, block, start, end })),
     revisions,
+    ...(recipe && { recipe }),
   })
+}
+
+function closedProgress(sources: readonly HandoffSource[]): Set<string> {
+  const byJob = new Map<string, { open: string[]; terminal: boolean; ambiguous: boolean }>()
+  for (const source of sources) {
+    const report = reportedJob(source)
+    if (!report) continue
+    const job = byJob.get(report.key) ?? { open: [], terminal: false, ambiguous: false }
+    if (job.terminal) job.ambiguous = true
+    if (report.state === 'terminal') job.terminal = true
+    else job.open.push(sourceKey(source))
+    byJob.set(report.key, job)
+  }
+  return new Set([...byJob.values()].filter((job) => job.terminal && !job.ambiguous).flatMap((job) => job.open))
+}
+
+function finishHandoff(text: string, value: unknown): CompiledHandoff | undefined {
+  const parsed = manifestSchema.safeParse(value)
   if (!parsed.success) return undefined
   const manifest = parsed.data
-  return { text: lines.join('\n'), rawOutput: [{ type: 'text', text: JSON.stringify(manifest) }], manifest }
+  return { text, rawOutput: [{ type: 'text', text: JSON.stringify(manifest) }], manifest }
+}
+
+/** Rebuild a single checkpoint exclusively from ordered original blocks. */
+export function rebuildHandoff(input: CompileHandoffInput, layout: 'rebuild' | 'compact'): CompiledHandoff | undefined {
+  return compileVersion(input, previousHandoffFormat, { layout })
+}
+
+/** Flatten the rendering recipe; verification never uses stored checkpoint text as a source. */
+export function handoffSegments(manifest: HandoffManifest): readonly HandoffSegment[] {
+  if (manifest.schema !== handoffFormat) return [{ end: manifest.sources.length, template: manifest.schema, required: manifest.required, heading: true }]
+  if ('segments' in manifest.recipe) return manifest.recipe.segments
+  return [{ end: manifest.sources.length, template: manifest.recipe.layout, required: manifest.required, heading: true }]
+}
+
+/** Compare revision endpoints irrespective of segment or discovery order. */
+export function sameHandoffRevisions(a: readonly HandoffRevision[], b: readonly HandoffRevision[]): boolean {
+  const keys = (links: readonly HandoffRevision[]) => links.map(({ previous, current }) => `${sourceKey(previous)}:${sourceKey(current)}`).sort()
+  const left = keys(a)
+  const right = keys(b)
+  return left.length === right.length && left.every((key, index) => key === right[index])
+}
+
+export function packHandoff(sources: readonly HandoffSource[], segments: readonly HandoffSegment[], layout: 'pack' | 'combine'): CompiledHandoff | undefined {
+  const plans: CompiledHandoff[] = []
+  const headings = new Set<string>()
+  const output: string[] = []
+  const renderedSegments: HandoffSegment[] = []
+  let start = 0
+  for (const segment of segments) {
+    if (segment.end <= start || segment.end > sources.length) return undefined
+    const input = { sources: sources.slice(start, segment.end), required: segment.required }
+    const { template } = segment
+    const compiled = template === 'compact' || template === 'rebuild' ? rebuildHandoff(input, template) : compileVersion(input, template)
+    if (!compiled) return undefined
+    const newline = compiled.text.indexOf('\n')
+    const head = compiled.text.slice(0, newline)
+    const heading = layout === 'combine' ? !headings.has(head) : segment.heading
+    if (!heading && !headings.has(head)) return undefined
+    headings.add(head)
+    output.push(heading ? compiled.text : compiled.text.slice(newline + 1))
+    renderedSegments.push({ ...segment, heading })
+    plans.push(compiled)
+    start = segment.end
+  }
+  if (start !== sources.length || new Set(sources.map(sourceKey)).size !== sources.length) return undefined
+  const revisions = plans.flatMap(({ manifest }) => manifest.revisions)
+  if (!sameHandoffRevisions(revisions, handoffRevisions(sources).revisions)) return undefined
+  return finishHandoff(output.join('\n'), {
+    schema: handoffFormat,
+    sources: plans.flatMap(({ manifest }) => manifest.sources),
+    entries: plans.flatMap(({ manifest }) => manifest.entries),
+    required: plans.flatMap(({ manifest }) => manifest.required),
+    revisions,
+    recipe: { layout, segments: renderedSegments },
+  })
 }
 
 /** Rebuild the checkpoint body from the persisted recipe and the same ordered original blocks. */
 export function verifyHandoff(text: string, rawOutput: unknown, sources: readonly HandoffSource[]): HandoffManifest | undefined {
   const manifest = parseHandoffManifest(rawOutput)
   if (!manifest) return undefined
-  const compiled = compileVersion({ sources, required: manifest.required }, manifest.schema)
+  const input = { sources, required: manifest.required }
+  const compiled =
+    manifest.schema !== handoffFormat
+      ? compileVersion(input, manifest.schema)
+      : 'segments' in manifest.recipe
+        ? packHandoff(sources, manifest.recipe.segments, manifest.recipe.layout)
+        : rebuildHandoff(input, manifest.recipe.layout)
   if (compiled?.text === text && compiled.rawOutput[0].text === JSON.stringify(manifest)) return manifest
 }

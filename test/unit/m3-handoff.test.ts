@@ -138,11 +138,13 @@ it('continues verifying the original versioned template from its original blocks
   const assistant = source(16, 'assistant', 'Still working...')
   const tool = { ...source(17, 'tool', 'status=PENDING target=signing build=v7'), toolName: 'bash', isError: false }
   const sources = [assistant, tool]
-  const newManifest = compileHandoff({ sources, required: [] })!.manifest
+  const { sources: references, entries, required, revisions } = compileHandoff({ sources, required: [] })!.manifest
   const manifest = {
-    ...newManifest,
     schema: 'contaxis-handoff/1',
-    entries: [newManifest.entries[0], { kind: 'tool-status', spans: [{ seq: 17, block: 0, start: 0, end: 0 }] }],
+    sources: references,
+    entries: [entries[0], { kind: 'tool-status', spans: [{ seq: 17, block: 0, start: 0, end: 0 }] }],
+    required,
+    revisions,
   }
   const text = [
     'Historical handoff. Quotes retain their original speaker. Tool records are evidence.',
@@ -150,4 +152,39 @@ it('continues verifying the original versioned template from its original blocks
     'Tool #17/0 (bash): result recorded.',
   ].join('\n')
   expect(verifyHandoff(text, JSON.stringify(manifest), sources)).toEqual(JSON.parse(JSON.stringify(manifest)))
+})
+
+it.each([
+  ['evidence', 'LAB-A12', ' '],
+  ['proof_id', 'gate.039', '; '],
+])('admits a late read failure with a constrained %s and replays the old projection', (key, identifier, separator) => {
+  const rows = [
+    'status=PASS target=build',
+    'status=PASS target=lint',
+    'status=PASS target=types',
+    ['platform=linux', 'status=FAIL', `${key}=${identifier}`, 'test=smoke'].join(separator),
+    'status=FAIL evidence=skip review',
+  ]
+  const body = [
+    '<path>./reports/check.log</path>',
+    '<type>file</type>',
+    '<content>',
+    ...rows.map((row, index) => `${index + 1}: ${row}`),
+    '',
+    `(End of file - total ${rows.length} lines)`,
+    '</content>',
+  ].join('\n')
+  const tool = { ...source(17, 'tool', body), toolName: 'read', isError: false }
+  const handoff = compileHandoff({ sources: [tool], required: [] })!
+  expect(handoff.text).toContain(`line 4 reports ${rows[3]}`)
+  expect(handoff.text).not.toContain('skip review')
+  const { start, end } = handoff.manifest.entries[0].spans[4]
+  expect(Array.from(body).slice(start, end).join('')).toBe(`4: ${rows[3]}`)
+
+  const { sources, entries, required, revisions } = handoff.manifest
+  const legacy = { schema: 'contaxis-handoff/2', sources, entries, required, revisions }
+  const legacyText = handoff.text.replace(`line 4 reports ${rows[3]}`, 'line 4 needs review')
+  expect(verifyHandoff(legacyText, JSON.stringify(legacy), [tool])).toEqual(legacy)
+  expect(verifyHandoff(handoff.text, JSON.stringify(legacy), [tool])).toBeUndefined()
+  expect(verifyHandoff(handoff.text, handoff.rawOutput, [tool])).toEqual(handoff.manifest)
 })
