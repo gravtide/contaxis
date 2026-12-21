@@ -94,6 +94,36 @@ export function canSeparateHandoffSources(exiting: readonly HandoffSource[], ret
   )
 }
 
+/** Interior history keeps both its earlier context and its later successors visible. */
+export function canIsolateHandoffSources(earlier: readonly HandoffSource[], exiting: readonly HandoffSource[], later: readonly HandoffSource[]): boolean {
+  const all = [...earlier, ...exiting, ...later]
+  const keys = new Set(all.map(handoffSourceKey))
+  if (keys.size !== all.length) return false
+  const selected = new Set(exiting.map(handoffSourceKey))
+  const exits = (span: Pick<SourceSpan, 'seq' | 'block'>) => selected.has(handoffSourceKey(span))
+  const across = (before: Pick<SourceSpan, 'seq' | 'block'>, after: Pick<SourceSpan, 'seq' | 'block'>) => exits(before) !== exits(after)
+  const timeline = questionTimeline(all)
+  if (!timeline) return false
+  for (const [call, pending] of timeline.pending) {
+    const reply = timeline.settled.get(call)
+    if (reply && across(pending, reply)) return false
+  }
+  if (handoffRevisions(all, false).revisions.some(({ previous, current }) => across(previous, current))) return false
+  const full = projectDecisionEffects(all, true)
+  if (full.effects.some((effect) => 'endedBy' in effect && across(effect.value, effect.endedBy))) return false
+  const local = projectDecisionEffects(exiting, true)
+  return (
+    sameHandoffEffects(
+      local.effects,
+      full.effects.filter(({ value }) => exits(value))
+    ) &&
+    sameHandoffQuestionStates(
+      local.questions,
+      full.questions.filter(({ source }) => exits(source))
+    )
+  )
+}
+
 /** Ordered choices for one newly exiting region. All content is replayed from original blocks. */
 export function* consolidateHandoffs(
   history: VerifiedHandoffHistory,

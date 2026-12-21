@@ -1,7 +1,7 @@
 import { assembleCapacityCut, canSeparateHandoffSources, compileCapacityHandoff } from '../context/assembly'
 import { assessPressure, type PressureDecision } from '../compaction/pressure'
 import type { CompiledHandoff, HandoffSource } from '../compaction/handoff'
-import type { HistoricalHandoff } from '../compaction/consolidation'
+import { canIsolateHandoffSources, type HistoricalHandoff } from '../compaction/consolidation'
 import {
   measureAdmissionFloor,
   measureCapacityBudget,
@@ -24,7 +24,8 @@ import { SessionLogOffset, SessionSeq, type EpochHeader, type Session, type Sess
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import type {} from '@deepseek-ai/dsh-user-questions/types'
 import { isDeepStrictEqual } from 'node:util'
-import { enumerateSafeCuts, type CutNode, type SafeCut } from '../compaction/selection'
+import { enumerateSafeCuts, surfaceCut, type CutNode, type SafeCut } from '../compaction/selection'
+import { isTokenCount } from '../context/budget'
 import type { RequestKey } from '../session/requests'
 import type { ContaxisObserver } from './observer'
 import { createGrowthTracker } from './growth'
@@ -35,6 +36,7 @@ import { installOverflowRecovery, type OverflowAttempt } from './overflow'
 import type { FirstPageFloor, FirstResultPaging, PageFirstResultsInput } from './paging'
 import { hasPresentedPage, verifyPresentedPages } from './page-coverage'
 import type { SourceSpan } from '../session/sources'
+import { lateQuestionKind, questionToolName } from './question-data'
 
 type View = ReturnType<ContaxisObserver['read']>
 
@@ -114,7 +116,7 @@ export function canExitCapacityRange(
   })
 }
 
-type CapacityCut = SafeCut & { readonly closed?: ReadonlySet<number> }
+type CapacityCut = SafeCut & { readonly closed?: ReadonlySet<number>; readonly isolated?: true }
 
 function historyBoundaries(events: readonly SessionEvent[], openTurn: number, hard: boolean) {
   const userTurns = new Set<number>()
@@ -160,6 +162,53 @@ function historyBoundaries(events: readonly SessionEvent[], openTurn: number, ha
     }
   }
   return { userTurns, toolEnds, closed }
+}
+
+/** Enumerate single turns and prefixes of disjoint runs after an old blocked turn. */
+function isolatedHistoryCuts(session: Session, nodes: readonly CutNode[], events: readonly SessionEvent[], userTurns: ReadonlySet<number>): CapacityCut[] {
+  const order = nodes.map(({ seq }) => seq)
+  const positions = new Map(order.map((seq, index) => [seq, index]))
+  const cuts: CapacityCut[] = []
+  let turn: { readonly number: number; readonly seqs: number[]; barrier: boolean } | undefined
+  let skipped = false
+  let run: { readonly start: number; readonly end: number } | undefined
+  for (const event of events) {
+    if (event.type === 'turn/start') turn = { number: event.data.turn, seqs: [], barrier: false }
+    else if (turn && event.type === 'turn/end') {
+      const first = positions.get(turn.seqs[0])
+      // A turn already retired by a checkpoint is not an original cut candidate.
+      if (first !== undefined) {
+        const end = first + turn.seqs.length
+        const eligible =
+          event.data.turn === turn.number &&
+          event.data.reason.kind === 'completed' &&
+          !turn.barrier &&
+          !nodes[first].unsafeBefore &&
+          turn.seqs.every((seq, offset) => nodes[first + offset]?.seq === seq && !nodes[first + offset].protected) &&
+          toolPairingBalancedAfter(session, SessionSeq(order[end - 1]))
+        if (!eligible) {
+          skipped = true
+          run = undefined
+        } else if (skipped) {
+          const previous = run?.end === first ? run.start : first
+          cuts.push(Object.assign(surfaceCut(order, first, end, 'user-turn'), { isolated: true as const }))
+          if (previous !== first) cuts.push(Object.assign(surfaceCut(order, previous, end, 'user-turn'), { isolated: true as const }))
+          run = { start: previous, end }
+        }
+      } else if (turn.seqs.some((seq) => positions.has(seq))) {
+        // A partially retired turn is also a barrier, even if its first user node has left the view.
+        skipped = true
+        run = undefined
+      }
+      turn = undefined
+    } else if (turn) {
+      if (event.type === 'tool/call' && event.data.name === questionToolName) turn.barrier = true
+      if (event.type === 'tool/result' && event.data.message.isError !== false && event.surfaceOp === 'append') turn.barrier = true
+      if (event.type === 'user/message' && event.data.source.kind === lateQuestionKind) turn.barrier = true
+      if (userTurns.has(event.seq) || (turn.seqs.length && event.surfaceOp === 'append')) turn.seqs.push(event.seq)
+    }
+  }
+  return cuts
 }
 
 /** Obtain old-turn boundaries from committed step markers and the actual visible positions. */
@@ -222,7 +271,7 @@ export async function capacityCuts(
     const currentGroup = visible.findIndex((node) => closed.has(node.seq) && node.role === 'assistant')
     if (currentGroup > startIndex) cuts.push(...enumerateSafeCuts(nodes, currentGroup, true).filter((cut) => cut.kind === 'tool-group'))
   }
-  return cuts.map((cut) => ({
+  const ordinary = cuts.map((cut) => ({
     kind: cut.kind,
     startSeq: cut.startSeq,
     endSeq: cut.endSeq,
@@ -235,6 +284,9 @@ export async function capacityCuts(
       return incoming ? cut.retained.slice(0, -1) : cut.retained
     },
   }))
+  if (!hard) return ordinary
+  const isolated = isolatedHistoryCuts(session, nodes.slice(0, visible.length), events, userTurns)
+  return [...ordinary, ...isolated]
 }
 
 /** A retained M2 placeholder must continue to have its proven representative. */
@@ -254,9 +306,11 @@ async function retainedUserEvidence(
   session: Session,
   seqs: readonly number[],
   readSources: (seqs: readonly number[]) => Promise<readonly HandoffSource[] | undefined>,
-  current: () => boolean
+  current: () => boolean,
+  includeCheckpoints = false
 ) {
   const sources: HandoffSource[] = []
+  const byNode = new Map<number, readonly HandoffSource[]>()
   const uncertain: number[] = []
   for (const seq of seqs) {
     if (!current()) return undefined
@@ -265,14 +319,48 @@ async function retainedUserEvidence(
       uncertain.push(seq)
       continue
     }
-    if (event.type !== 'user/message' || event.surfaceOp !== 'append') continue
+    if (event.type !== 'user/message') continue
     const kind = event.data.source.kind
-    if (kind !== 'user' && kind !== 'user-question-reply') continue
+    const checkpoint = includeCheckpoints && event.surfaceOp !== 'append' && kind === 'compact-checkpoint'
+    if (!checkpoint && (event.surfaceOp !== 'append' || (kind !== 'user' && kind !== lateQuestionKind))) continue
     const verified = await readSources([seq])
-    if (verified?.length) sources.push(...verified)
-    else if (kind === 'user-question-reply') uncertain.push(seq)
+    if (verified?.length) {
+      sources.push(...verified)
+      byNode.set(seq, verified)
+    } else if (kind === lateQuestionKind || checkpoint || (includeCheckpoints && !verified)) uncertain.push(seq)
   }
-  if (current()) return { sources, uncertain }
+  if (current()) return { sources, uncertain, byNode }
+}
+
+const isolatedTrialLimit = 12
+
+/** Spend fallback reads only on ranges with enough original cost to plausibly fit. */
+function isolatedTrials(
+  cuts: readonly CapacityCut[],
+  visible: readonly CapacityNode[],
+  positions: ReadonlyMap<number, number>,
+  prices: ReadonlyMap<number, number>,
+  minimumSavings: number
+): CapacityCut[] {
+  const cumulative = [0]
+  const unknown = [0]
+  for (const { seq } of visible) {
+    const cost = prices.get(seq)
+    cumulative.push(cumulative.at(-1)! + (isTokenCount(cost) ? cost : 0))
+    unknown.push(unknown.at(-1)! + Number(!isTokenCount(cost)))
+  }
+  const trials = cuts.flatMap((cut) => {
+    const start = positions.get(cut.startSeq)
+    const end = positions.get(cut.endSeq)
+    if (start === undefined || end === undefined || unknown[start] !== unknown[end + 1]) return []
+    const price = cumulative[end + 1] - cumulative[start]
+    return isTokenCount(price) && price > Math.max(0, minimumSavings) ? [{ cut, price }] : []
+  })
+  trials.sort((a, b) => a.cut.removedCount! - b.cut.removedCount!)
+  if (trials.length <= isolatedTrialLimit) return trials.map(({ cut }) => cut)
+  const first = trials.slice(0, isolatedTrialLimit - 1)
+  const largest = trials.slice(first.length).reduce((best, trial) => (trial.price > best.price ? trial : best))
+  return [...first, largest].map(({ cut }) => cut)
 }
 
 type PolicyEngine = Context['compaction'] & {
@@ -491,8 +579,9 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     const prices = new Map(budget.measurement.nodes.map(({ seq, tokens }) => [seq, tokens]))
     const prefixStart = visible.find(({ role }) => role !== 'system' && role !== 'developer')?.seq
     const closed = cuts[0]?.closed
-    const prefix = cuts.filter((cut) => cut.startSeq === prefixStart)
-    const interior = cuts.filter((cut) => cut.startSeq !== prefixStart)
+    const ordinary = cuts.filter((cut) => !cut.isolated)
+    const prefix = ordinary.filter((cut) => cut.startSeq === prefixStart)
+    const interior = ordinary.filter((cut) => cut.startSeq !== prefixStart)
     const sources = new Map<string, Promise<readonly HandoffSource[] | undefined>>()
     const readSources = (seqs: readonly number[]) => {
       const key = seqs.join(',')
@@ -503,7 +592,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       return resolved
     }
     const history: HistoricalHandoff[] = []
-    const possibleTail = cuts.reduce((min, cut) => Math.min(min, positions.get(cut.endSeq) ?? visible.length), visible.length)
+    const possibleTail = ordinary.reduce((min, cut) => Math.min(min, positions.get(cut.endSeq) ?? visible.length), visible.length)
     const retainedUsers = await retainedUserEvidence(
       session,
       visible
@@ -561,9 +650,52 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     }
     const first = await assemble(prefix, history)
     if (first.kind === 'selected') return { ...first, closed }
-    if (!interior.length || first.kind === 'cancelled' || !current()) return first
-    const later = await assemble(interior)
-    return later.kind === 'selected' ? { ...later, closed } : later
+    if (first.kind === 'cancelled' || !current()) return first
+    const later = interior.length ? await assemble(interior) : first
+    if (later.kind === 'selected') return { ...later, closed }
+    if (!pressure.hard || later.kind === 'cancelled' || !current()) return later
+
+    const trials = isolatedTrials(
+      cuts.filter((cut) => cut.isolated),
+      visible,
+      positions,
+      prices,
+      budget.U - Math.max(...pressure.limits)
+    )
+    if (!trials.length) return later
+    const surrounding = await retainedUserEvidence(
+      session,
+      visible.filter(({ role }) => role === 'user').map(({ seq }) => seq),
+      readSources,
+      current,
+      true
+    )
+    if (!surrounding) return undefined
+    const isolated = await assembleCapacityCut({
+      budget,
+      pressure,
+      cuts: trials,
+      prices,
+      signal,
+      readSources: (cut) => readSources(cut.removed),
+      priceHandoff: (text) => estimateCapacityHandoff(meter, text),
+      isCurrent: current,
+      async validateCut(cut) {
+        const start = positions.get(cut.startSeq)!
+        const end = positions.get(cut.endSeq)!
+        const outside = (seq: number) => (positions.get(seq) ?? -1) < start || (positions.get(seq) ?? -1) > end
+        if (surrounding.uncertain.some(outside) || !current() || !canExitCapacityRange(ctx, agent, view, cut.removed, retained)) return false
+        const removed = new Set(cut.removed)
+        const surface = new Set(positions.keys())
+        if (visible.some((node) => node.sources.some((seq) => surface.has(seq) && removed.has(seq) !== removed.has(node.seq)))) return false
+        if (!(await preservesRepresentatives(session, cut))) return false
+        const original = await readSources(cut.removed)
+        if (!original || !current()) return false
+        const sourcesAt = (nodes: readonly CapacityNode[]) => nodes.flatMap(({ seq }) => surrounding.byNode.get(seq) ?? [])
+        return canIsolateHandoffSources(sourcesAt(visible.slice(0, start)), original, sourcesAt(visible.slice(end + 1)))
+      },
+    })
+    return isolated.kind === 'selected' ? { ...isolated, closed: undefined } : isolated
   }
 
   async function manageHistory(
