@@ -107,6 +107,27 @@ describe('decisionRevisions', () => {
     expect(decisionRevisions([original, blockA, blockB])).toEqual({ revisions: [], uncertain: new Set(['2/0', '7/0', '7/1']) })
     expect(decisionRevisions([original, { ...original, text: 'Other source at the same position' }, blockA]).revisions).toEqual([])
   })
+
+  it('does not treat a replayed value or correction as a new predecessor', () => {
+    const original = user(2, 'Keep the shipping label.')
+    const update = user(5, en(original.text, 'Use the return label.'))
+    const replayedOriginal: DecisionSource = { ...user(8, original.text), userReplay: { kind: 'replay', originalSeq: original.seq } }
+    const replayedUpdate: DecisionSource = { ...user(10, update.text), userReplay: { kind: 'replay', originalSeq: update.seq } }
+    const latest = user(12, en('Use the return label.', 'Use both labels.'))
+    const unrelated = user(14, 'Continue the inspection.')
+    const sources = [original, update, replayedOriginal, replayedUpdate, latest, unrelated]
+    expect(decisionRevisions(sources)).toEqual({
+      revisions: [
+        { previous: span(original), current: span(update, 'Use the return label.') },
+        { previous: span(update, 'Use the return label.'), current: span(latest, 'Use both labels.') },
+      ],
+      uncertain: new Set(),
+    })
+    const conflict: DecisionSource = { ...replayedUpdate, userReplay: { kind: 'conflict', originalSeq: update.seq } }
+    expect(
+      projectDecisionEffects([...sources.filter((source) => source !== replayedUpdate), conflict], true).effects.every(({ status }) => status === 'uncertain')
+    ).toBe(true)
+  })
 })
 
 describe('question confirmation', () => {
