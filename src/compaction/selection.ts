@@ -21,6 +21,22 @@ export interface SafeCut {
   readonly retained: readonly number[]
 }
 
+/** Build a range once its positional boundaries and protection have been verified. */
+export function surfaceCut(order: readonly number[], start: number, end: number, kind: SafeCut['kind']): SafeCut {
+  return {
+    kind,
+    startSeq: order[start],
+    endSeq: order[end - 1],
+    removedCount: end - start,
+    get removed() {
+      return order.slice(start, end)
+    },
+    get retained() {
+      return [...order.slice(0, start), ...order.slice(end)]
+    },
+  }
+}
+
 /** Group boundaries and protection are supplied from the verified current surface. */
 export function enumerateSafeCuts(nodes: readonly CutNode[], startIndex: number, hard: boolean): SafeCut[] {
   if (
@@ -39,18 +55,7 @@ export function enumerateSafeCuts(nodes: readonly CutNode[], startIndex: number,
     if (nodes[index - 1].protected) break
     const { boundary, unsafeBefore } = nodes[index]
     if (!boundary || unsafeBefore || (boundary === 'tool-group' && !hard)) continue
-    const cut = {
-      kind: boundary,
-      removedCount: index - startIndex,
-      startSeq: order[startIndex],
-      endSeq: order[index - 1],
-      get removed() {
-        return order.slice(startIndex, index)
-      },
-      get retained() {
-        return [...order.slice(0, startIndex), ...order.slice(index)]
-      },
-    }
+    const cut = surfaceCut(order, startIndex, index, boundary)
     if (boundary === 'user-turn') turns.push(cut)
     else tools.push(cut)
   }
@@ -89,14 +94,15 @@ export async function selectSafeCut<T>(
   if (options.planKey !== undefined && options.planKey === options.noProgressKey) return noFit
 
   type Selected = Extract<CutSelection<T>, { kind: 'selected' }>
-  const seen = new Set<number>()
+  const seen = new Set<string>()
   for (const kind of ['user-turn', 'tool-group'] as const) {
     if (kind === 'tool-group' && !pressure.hard) break
     const group = cuts.filter((cut) => cut.kind === kind).sort((a, b) => prefixSize(a) - prefixSize(b))
     const fits = new Map<number, Selected>()
     for (const cut of group) {
-      if (seen.has(prefixSize(cut))) continue
-      seen.add(prefixSize(cut))
+      const identity = `${cut.startSeq}/${cut.endSeq}`
+      if (seen.has(identity)) continue
+      seen.add(identity)
       const candidates = await compile(cut)
       if (options.signal?.aborted) return { kind: 'cancelled' }
       for (const candidate of candidates) {
