@@ -171,7 +171,11 @@ async function propose(
 }
 
 /** Install once in the managed preset; the caller runs it only for an admitted pre-step. */
-export function createLocalManagement(ctx: Context, canManage: (agent: Agent) => boolean): (agent: Agent, signal: AbortSignal) => Promise<void> {
+export function createLocalManagement(
+  ctx: Context,
+  canManage: (agent: Agent) => boolean,
+  canObserve: (agent: Agent) => boolean = canManage
+): (agent: Agent, signal: AbortSignal) => Promise<void> {
   const presetRevision = randomUUID()
   const fileSystem = randomUUID()
   const members = new WeakMap<Session, ManagedSession>()
@@ -184,7 +188,7 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
   let files: FileSystem | undefined
 
   function ownership(agent: Agent): boolean {
-    return active && ctx.get('agents')?.get(agent.session.id) === agent && canManage(agent)
+    return active && ctx.get('agents')?.get(agent.session.id) === agent && canObserve(agent)
   }
 
   function bindingOf(agent: Agent): ReadBinding | undefined {
@@ -259,7 +263,7 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
         members.set(session, member)
       }
       const binding = bindingOf(agent)
-      if (!binding || member.processed === window) return
+      if (!binding || !canManage(agent) || member.processed === window) return
       member.processed = window
       writing.add(session)
 
@@ -280,6 +284,7 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
         agent.session === session &&
         windows.get(session) === window &&
         bindingOf(agent) === binding &&
+        canManage(agent) &&
         session.seq === seq &&
         session.surface.contentGeneration === generation &&
         reader.currentWriteEpoch(agent) === writeEpoch &&

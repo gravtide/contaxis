@@ -14,6 +14,7 @@ import {
   recallSourceKind,
   validVisibleSpan,
 } from '../recovery/recall'
+import type { SessionSnapshot } from '../session/projection'
 import { sessionKeyFromHeader } from '../session/session-log'
 import { sameSessionKey, subtractSourceSpans, type ScopedSourceSpan, type SourceSpan } from '../session/sources'
 import { readToolReplacement, replaceToolResult, type ToolReplacementSource } from './tool-replacement'
@@ -163,6 +164,33 @@ async function inspect(ctx: Context, agent: Agent, reference: ScopedSourceSpan):
     return { kind: 'missing', reason: 'The original tool is unavailable in this agent scope.', gaps: remains }
   }
   return { kind: 'replace', generation, original, current, message, visible, provenance }
+}
+
+/** Describe verified ranges for recent visible replacements without returning source text. */
+export async function inspectRecallRanges(ctx: Context, agent: Agent, snapshot: SessionSnapshot): Promise<string[]> {
+  if (snapshot.uncertain) return []
+  const { session } = agent
+  const generation = session.surface.contentGeneration
+  const nodes = snapshot.visible.filter((node) => node.role === 'tool' && node.replaced.length === 1).slice(-3)
+  const rows: string[] = []
+  for (const node of nodes) {
+    const event = await readRecallEvent(session, node.seq)
+    if (event?.type !== 'tool/result') continue
+    const source = await readToolReplacement(session, event)
+    if (!source) continue
+    const original = await readRecallEvent(session, source.originalSeq)
+    if (original?.type !== 'tool/result' || original.surfaceOp !== 'append') continue
+    const ranges: string[] = []
+    for (const [block, content] of original.data.message.content.entries()) {
+      if (content.type !== 'text' || !content.text) continue
+      const span = { seq: original.seq, block, start: 0, end: Array.from(content.text).length }
+      const result = await inspect(ctx, agent, { session: snapshot.key, span })
+      if (result.kind !== 'missing') ranges.push(formatRecallSpan(span))
+      if (ranges.length === 3) break
+    }
+    if (ranges.length) rows.push('Replacement #' + node.seq + ' from original #' + original.seq + '. Recall ranges ' + ranges.join(', ') + '.')
+  }
+  return generation === session.surface.contentGeneration ? rows : []
 }
 
 /** Install a preset-local recall adapter and return the handler for its Contaxis command branch. */

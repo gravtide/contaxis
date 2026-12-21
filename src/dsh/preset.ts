@@ -3,8 +3,10 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { z } from 'zod'
+import { createLocalManagement } from './local-management'
 import type { ContaxisObserver } from './observer'
 import { localManagementStatus, type LocalManagementStatus } from './ownership'
+import { createRecallHandler, inspectRecallRanges } from './recall'
 
 export const name = 'contaxis-preset'
 export const inject = ['contaxisHost', 'commands']
@@ -67,34 +69,47 @@ function formatInspect(view: ReadView): string {
 export function apply(ctx: Context, config: PresetConfig = {}): void {
   const host = ctx.contaxisHost
   const preset = host.attachPreset()
+  const enabled = config.localManagement === true
+  const statusFor = (agent: Agent) => localManagementStatus(ctx, agent, enabled)
+  const canManage = (agent: Agent) => statusFor(agent) === 'ready'
+  let manage: ReturnType<typeof createLocalManagement> | undefined
   ctx.effect(() => preset.dispose)
   ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
     const decision = await next()
-    if (decision.kind === 'enter') {
-      try {
-        preset.bind(agent, { turn, step }, signal)
-      } catch {
-        // A missed registration leaves this step unobserved.
-      }
+    if (decision.kind !== 'enter') return decision
+    try {
+      preset.bind(agent, { turn, step }, signal)
+    } catch {
+      // A missed registration leaves this step unobserved.
+      return decision
     }
+    await manage?.(agent, signal)
     return decision
   })
+  const recall = enabled ? createRecallHandler(ctx, canManage) : undefined
+  if (recall) manage = createLocalManagement(ctx, (agent) => canManage(agent) && !recall.protects(agent), canManage)
   ctx.commands.register({
     name: 'contaxis',
-    description: 'Show Contaxis status or inspect visible event positions.',
-    input: { hint: 'status | inspect' },
+    description: recall
+      ? 'Show status, inspect event positions, or recall an exact historical range.'
+      : 'Show Contaxis status or inspect visible event positions.',
+    input: { hint: recall ? 'status | inspect | recall #event block [start,end)' : 'status | inspect' },
     recordInput: false,
-    handler({ agent, rawInput }): CommandResult {
+    async handler(invocation): Promise<CommandResult> {
+      const { agent, rawInput } = invocation
       const action = rawInput.trim()
-      if (action !== 'status' && action !== 'inspect') return { kind: 'error', text: 'Use /contaxis status or /contaxis inspect.' }
-      const view = host.read(agent.session)
-      return {
-        kind: 'success',
-        text:
-          action === 'status'
-            ? formatStatus(agent, view, estimateTokens(agent, ctx.get('tokenMeter')), localManagementStatus(ctx, agent, config.localManagement === true))
-            : formatInspect(view),
+      if (recall && /^recall(?:\s|$)/u.test(action)) return recall(invocation)
+      if (action !== 'status' && action !== 'inspect') {
+        return {
+          kind: 'error',
+          text: recall ? 'Use /contaxis status, /contaxis inspect, or /contaxis recall #18 0 [6,15).' : 'Use /contaxis status or /contaxis inspect.',
+        }
       }
+      const view = host.read(agent.session)
+      if (action === 'status') return { kind: 'success', text: formatStatus(agent, view, estimateTokens(agent, ctx.get('tokenMeter')), statusFor(agent)) }
+      const text = formatInspect(view)
+      const ranges = recall && canManage(agent) && view.snapshot ? await inspectRecallRanges(ctx, agent, view.snapshot) : []
+      return { kind: 'success', text: [text, ...ranges].join('\n') }
     },
   })
 }

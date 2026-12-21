@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Contaxis",
-    "description": "With the Contaxis Host loaded, a managed preset must explicitly include dsh-contaxis/preset to enable the read-only /contaxis status and /contaxis inspect commands. They show session status, visible event sources, and confirmed presentation."
+    "description": "With the Contaxis Host loaded, a managed preset must explicitly include dsh-contaxis/preset to enable the read-only /contaxis status and /contaxis inspect commands. They show session status, visible event sources, and confirmed presentation. Eligible presets with localManagement enabled can also trim redundant output and recall exact ranges from the session log."
   }
 }

@@ -7,7 +7,6 @@ import WorkingDirectoryService from '@deepseek-ai/dsh-working-directory'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { createLocalManagement } from '../../src/dsh/local-management'
 import { readToolReplacement } from '../../src/dsh/tool-replacement'
 import { loadContaxis, managedDefinition, read } from '../support/contaxis-fixture'
 import { send, withDshFixture, type DshFixture } from '../support/dsh-fixture'
@@ -19,33 +18,9 @@ function presented(ctx: Parameters<typeof read>[0], agent: Agent) {
 
 async function setup(fixture: DshFixture) {
   const { ctx, create, workspace } = fixture
-  await registerReadPresets(ctx, { localManagement: false })
-  let blocked = false
-  const manage = createLocalManagement(ctx, (agent) => {
-    const presets = ctx.agentPresets
-    const engine = presets.serviceFor(agent, 'compaction')
-    return (
-      !blocked &&
-      presets.composedPreset(agent.ctx) === controlledReadPreset &&
-      engine instanceof BasicCompactionEngine &&
-      engine.config.auto === false &&
-      !presets.serviceFor(agent, 'toolResultPruner')
-    )
-  })
-  ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
-    const decision = await next()
-    if (decision.kind === 'enter') await manage(agent, signal)
-    return decision
-  })
+  await registerReadPresets(ctx, { localManagement: true })
   const { agent } = await create('local-management', controlledReadPreset)
-  const file = join(workspace, 'records.txt')
-  return {
-    agent,
-    file,
-    block(value: boolean) {
-      blocked = value
-    },
-  }
+  return { agent, file: join(workspace, 'records.txt') }
 }
 
 async function results(agent: Agent) {
@@ -118,7 +93,7 @@ it('records retained exact spans for a known log after full presentation', async
 
 it.each(['different-version', 'failed-read', 'truncated', 'flush-error', 'ownership-changed'] as const)('retains native originals across %s', async (mode) => {
   await withReadFixture(async (fixture) => {
-    const { agent, file, block } = await setup(fixture)
+    const { agent, file } = await setup(fixture)
     const full = readFixtureLines.join('\n') + '\n'
     await writeFile(file, full)
     await readFileThroughAgent(fixture.model, agent, { file_path: file })
@@ -128,16 +103,22 @@ it.each(['different-version', 'failed-read', 'truncated', 'flush-error', 'owners
       await writeFile(file, readFixtureLines.join('\r\n') + '\r\n')
     }
     if (mode === 'failed-read') await readFileThroughAgent(fixture.model, agent, { file_path: file + '.missing' })
+    let competing = false
     const stop =
       mode === 'flush-error' || mode === 'ownership-changed'
-        ? fixture.ctx.on('session/flush', () => {
+        ? fixture.ctx.on('session/flush', async (session) => {
+            if (session !== agent.session) return
             if (mode === 'flush-error') throw new Error('Fixture flush failure')
-            block(true)
+            if (!competing) {
+              competing = true
+              await fixture.ctx.isolate('compaction').plugin(BasicCompactionEngine, { auto: true })
+            }
           })
         : undefined
     try {
       await readFileThroughAgent(fixture.model, agent, { file_path: file, ...(mode === 'truncated' ? { limit: 2 } : {}) })
       expect((await results(agent)).every((event) => event.surfaceOp === 'append')).toBe(true)
+      if (mode === 'ownership-changed') expect(competing).toBe(true)
     } finally {
       stop?.()
     }
@@ -161,27 +142,13 @@ it('observes a scoped-only real read and stops at a different result under the s
     Object.assign(ctx.loader.builtins, {
       'fixture-scoped-fs': toolFs,
       'fixture-scoped-engine': BasicCompactionEngine,
-      'fixture-scoped-management': {
-        apply(scope: typeof ctx) {
-          const manage = createLocalManagement(scope, (agent) => {
-            const engine = ctx.agentPresets.serviceFor(agent, 'compaction')
-            return ctx.agentPresets.composedPreset(agent.ctx) === preset && engine instanceof BasicCompactionEngine && engine.config.auto === false
-          })
-          scope.on('agent/pre-step', async ({ agent, signal }, next) => {
-            const decision = await next()
-            if (decision.kind === 'enter') await manage(agent, signal)
-            return decision
-          })
-        },
-      },
     })
     await ctx.agentPresets.register({
       id: preset,
       plugins: [
-        ...managedDefinition.plugins,
+        { ...managedDefinition.plugins[0], config: { localManagement: true } },
         { id: 'fixture-engine', name: 'cordis:fixture-scoped-engine', isolate: { compaction: true }, config: { auto: false } },
         { id: 'read', name: 'cordis:fixture-scoped-fs', config: { write: false, edit: false, readImage: false, applyPatch: false } },
-        { id: 'management', name: 'cordis:fixture-scoped-management' },
       ],
     })
     const { agent } = await create('scoped-read', preset)
