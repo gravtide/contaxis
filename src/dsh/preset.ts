@@ -205,7 +205,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
     await manage?.(agent, signal, { turn, step, messages: decision.messages.filter((message) => messages.includes(message)) })
     await capacity?.onStep(agent, { turn, step, admitted: decision.messages, target: modelSelection }, signal)
   }
-  const guard = capacityEnabled ? installRequestInputGuard(ctx, canManage, onEnter) : undefined
+  const guard = capacityEnabled ? await installRequestInputGuard(ctx, canManage, onEnter) : undefined
   if (!guard)
     ctx.on('agent/pre-step', async (step, next) => {
       const decision = await next()

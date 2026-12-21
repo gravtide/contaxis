@@ -228,3 +228,68 @@ it.each(['before', 'after'] as const)('accounts for cancellation %s the replacem
     await expect.poll(() => read(ctx, agent.session).presented.has(recovered.at(-1)!.seq)).toBe(true)
   }, modules)
 })
+
+it('protects an already visible read for this request and resumes local excerpting afterward', async () => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    await writeFile(join(workspace, file), payload)
+    const { agent } = await create('host-already-covered', capacityPresets.managed)
+    await readFileThroughAgent(model, agent, { file_path: file })
+    const [original] = await results(agent)
+    await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
+    await send(agent, query(32))
+    expect(await results(agent)).toEqual([original])
+    expect(model.requests.at(-1)?.messages).toContainEqual(original.data.message)
+
+    await send(agent, 'Continue the review.')
+    const [, excerpt] = await results(agent)
+    assert.ok(excerpt)
+    expect(excerpt.surfaceOp).not.toBe('append')
+    expect(body(excerpt.data.message)).toContain(row(32))
+    expect(body(excerpt.data.message)).not.toContain(row(16))
+  }, modules)
+})
+
+it('reports the exact retired gap through inspect without changing the visible request', async () => {
+  await withCapacityFixture(async ({ ctx, create, resume, model, workspace }) => {
+    await writeFile(join(workspace, file), payload)
+    const handle = await create('host-retired-gap', capacityPresets.managed)
+    const { agent } = handle
+    await readFileThroughAgent(model, agent, { file_path: file })
+    const [original] = await results(agent)
+    await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
+    const compact = await ctx.commands.execute(agent, '/contaxis compact', [], new AbortController().signal)
+    expect(compact?.result.kind, compact?.result.text).toBe('success')
+    expect(agent.session.surface.nodes).not.toContain(original.seq)
+    const id = agent.id
+    await handle.dispose()
+    await writeFile(join(workspace, file), 'A new file version.')
+    const { agent: reopened } = await resume(id, capacityPresets.managed)
+
+    const reopenedAt = reopened.session.seq
+    const before = await results(reopened)
+    await send(reopened, query(16))
+    const request = model.requests.at(-1)
+    assert.ok(request)
+    expect(request.messages.some((message) => body(message).includes(row(16)))).toBe(false)
+    expect(await results(reopened)).toEqual(before)
+    const originalText = body(original.data.message)
+    const offset = originalText.indexOf(row(16))
+    const start = Array.from(originalText.slice(0, offset)).length
+    const address = '#' + original.seq + ' block 0 [' + start + ',' + (start + Array.from(row(16)).length) + ')'
+    const surface = reopened.session.deriveMessages()
+    const cursor = reopened.session.seq
+    const count = model.requests.length
+    const inspected = await ctx.commands.execute(reopened, '/contaxis inspect', [], new AbortController().signal)
+    expect(inspected?.result.kind).toBe('success')
+    const exactIssue = inspected?.result.text?.split('\n').find((line) => line.startsWith('Recall blocked:'))
+    expect(
+      exactIssue,
+      JSON.stringify({ text: inspected?.result.text, events: (await reopened.session.readEvents(reopenedAt)).map(({ type }) => type) })
+    ).toBeDefined()
+    expect(exactIssue).toContain('verifies ' + address)
+    expect(exactIssue).toContain('Missing from the current tool evidence: ' + address)
+    expect(reopened.session.deriveMessages()).toEqual(surface)
+    expect(model.requests).toHaveLength(count)
+    expect((await reopened.session.readEvents(cursor)).map(({ type }) => type)).toEqual(['command/run', 'command/done'])
+  }, modules)
+})
