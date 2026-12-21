@@ -11,6 +11,7 @@ import { localManagementAccess } from '../../src/dsh/ownership'
 import * as preset from '../../src/dsh/preset'
 import { readToolReplacement } from '../../src/dsh/tool-replacement'
 import { historyToolName, historyTransfer } from '../../src/recovery/evidence'
+import { formatRecallSpan } from '../../src/recovery/recall'
 import { capacityPresets, withCapacityFixture } from '../support/capacity-fixture'
 import { read } from '../support/contaxis-fixture'
 import { send, type DshFixture } from '../support/dsh-fixture'
@@ -107,7 +108,14 @@ it('recovers bounded original slices through a real tool after reopen and subtra
     expect(first.data.message.content[1]).toMatchObject({ text: expect.stringContaining('/contaxis compact') })
     expect(first.data.message.content[0]).toMatchObject({ text: expect.stringContaining('Next missing range') })
     expect(ctx.tokenMeter.estimateMessage(first.data.message)).toBeLessThanOrEqual(512)
-    expect(await history.locate(reopened.agent, requested)).toMatchObject({ missing: [next], presented: [proof.returned] })
+    const partial = await history.locate(reopened.agent, requested)
+    expect(partial).toMatchObject({ missing: [next], presented: [proof.returned] })
+    assert.ok(partial)
+    const partialText = formatHistoryRecall(partial)
+    expect(partialText).toContain(`Presentation confirmed for ${formatRecallSpan(proof.returned)}.`)
+    expect(partialText).toContain(`Missing from the current tool evidence: ${formatRecallSpan(next)}.`)
+    expect(partialText).toContain(`${historyToolName}(${JSON.stringify(next)})`)
+    expect(partialText).not.toContain('Presentation unconfirmed')
 
     const second = await evidenceTurn(model, reopened.agent, requested)
     expect(second.data.message.isError).toBe(false)

@@ -28,10 +28,31 @@ export interface HistoryLocation {
 }
 
 /** Human-facing locators for a command whose original tool position has left the view. */
-export function formatHistoryRecall({ checkpointSeq, span, missing }: HistoryLocation): string {
-  if (!missing.length) return `Already visible ${formatRecallSpan(span)} in tool evidence linked to checkpoint #${checkpointSeq}.`
-  const next = missing[0]
-  return `Checkpoint #${checkpointSeq} verifies ${formatRecallSpan(span)}. Missing from the current tool evidence: ${missing.map(formatRecallSpan).join(', ')}. The model can retrieve the next gap with ${historyToolName}(${JSON.stringify(next)}).`
+export function formatHistoryRecall({ checkpointSeq, span, missing, presented }: HistoryLocation): string {
+  const [next] = missing
+  const sentences = [
+    next
+      ? `Checkpoint #${checkpointSeq} verifies ${formatRecallSpan(span)}.`
+      : `Already visible ${formatRecallSpan(span)} in tool evidence linked to checkpoint #${checkpointSeq}.`,
+  ]
+  if (presented.length) sentences.push(`Presentation confirmed for ${presented.map(formatRecallSpan).join(', ')}.`)
+
+  // Only the visible part of the requested range can lack a presentation receipt.
+  const unconfirmed: SourceSpan[] = []
+  let cursor = span.start
+  for (const range of [...missing, ...presented].sort((left, right) => left.start - right.start)) {
+    if (cursor < range.start) unconfirmed.push({ ...span, start: cursor, end: range.start })
+    cursor = Math.max(cursor, range.end)
+  }
+  if (cursor < span.end) unconfirmed.push({ ...span, start: cursor })
+  if (unconfirmed.length) sentences.push(`Presentation unconfirmed for visible ranges ${unconfirmed.map(formatRecallSpan).join(', ')}.`)
+  if (next) {
+    sentences.push(
+      `Missing from the current tool evidence: ${missing.map(formatRecallSpan).join(', ')}.`,
+      `The model can retrieve the next gap with ${historyToolName}(${JSON.stringify(next)}).`
+    )
+  }
+  return sentences.join(' ')
 }
 
 interface HistoryCandidate {
