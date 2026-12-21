@@ -120,10 +120,12 @@ it('keeps an existing excerpt read-only when resuming under the M1 composition',
   }, composition)
 })
 
-it('leaves identical basenames ambiguous until the prompt supplies a path', async () => {
+it.each([
+  ['east/record.txt', 'east/record.txt'],
+  [recordFile, './record.txt'],
+])('leaves same-name reads ambiguous until %s is identified by %s', async (firstFile, requestedPath) => {
   await withCapacityFixture(async (fixture) => {
     const { model, workspace } = fixture
-    const firstFile = 'east/record.txt'
     const otherFile = 'west/record.txt'
     const { agent, source, turn } = await excerpted(fixture, 'b1-basename', managed, firstFile)
     await writeRecord(workspace, otherFile, 9000)
@@ -138,7 +140,7 @@ it('leaves identical basenames ambiguous until the prompt supplies a path', asyn
     assertExcerpt(ambiguous.messages, other, otherFile, 9000)
     expect(await toolResults(agent)).toEqual(before)
 
-    const request = await turn(query(16, firstFile))
+    const request = await turn(query(16, requestedPath))
     assertRows(request.messages, pairedRead(request.messages, source, firstFile), [16, 32])
     assertExcerpt(request.messages, other, otherFile, 9000)
   }, composition)
