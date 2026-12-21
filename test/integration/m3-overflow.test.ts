@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import ContaxisEngine from '../../src/dsh/engine'
 import * as preset from '../../src/dsh/preset'
 import { capacityPresets, traceCapacityRequests, withCapacityFixture } from '../support/capacity-fixture'
@@ -75,5 +75,37 @@ it('does not retry an oversized first request without older material', async () 
     const events = await agent.session.readEvents()
     expect(events.filter(({ type }) => type === 'compaction/start')).toEqual([])
     expect(events.at(-1)).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'error', error: { code: CONTEXT_WINDOW_EXCEEDED_CODE } } } })
+  }, modules)
+})
+
+it('delegates other provider errors unchanged, and suppresses recovery after cancellation', async () => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    await writeFile(join(workspace, file), readFixtureLines.join('\n') + '\n')
+    const { agent } = await create('overflow-delegation', capacityPresets.managed)
+    await readFileThroughAgent(model, agent, { file_path: file })
+    const observed: string[] = []
+    ctx.on('agent/request-error', ({ failure }, next) => {
+      observed.push(failure.code)
+      return next()
+    })
+    model.enqueue(agent, {
+      outcome: 'answer',
+      async beforeReply() {
+        throw new LlmError('Fixture route failed', 'FIXTURE_ROUTE')
+      },
+    })
+    await send(agent, 'This failure goes to the existing error handlers.')
+    model.enqueue(agent, {
+      outcome: 'overflow',
+      async beforeReply() {
+        agent.cancel({ kind: 'user' })
+      },
+    })
+    await send(agent, 'Cancel before the terminal overflow is handled.')
+    expect(observed).toEqual(['FIXTURE_ROUTE'])
+    const events = await agent.session.readEvents()
+    expect(events.filter(({ type }) => type === 'compaction/summary')).toEqual([])
+    expect(events.at(-1)).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'aborted' } } })
+    expect(model.requests).toHaveLength(4)
   }, modules)
 })
