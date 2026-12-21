@@ -1,4 +1,4 @@
-import type { Context } from '@deepseek-ai/cordis'
+import type { Context, Events } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import { createUserMessage, type LlmCallConfig, type ToolResultMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
@@ -234,6 +234,7 @@ export function createRecallHandler(
   ctx: Context,
   canManage: (agent: Agent) => boolean,
   options: {
+    registerRequest?: (listener: Events['agent/request']) => void
     canFitRecall?: RecallCapacityPreview
     locateHistory?(agent: Agent, span: SourceSpan, signal: AbortSignal): Promise<CommandResult | undefined> | undefined
   } = {}
@@ -459,7 +460,7 @@ export function createRecallHandler(
   })
   // The reference was removed from model input. Only a step DSH would have
   // requested anyway can apply it, including an ordinary tool continuation.
-  ctx.on('agent/request', async ({ agent, signal, turn, step }, next) => {
+  const onRequest: Events['agent/request'] = async ({ agent, signal, turn, step }, next) => {
     const config = await next()
     const admitted = admittedRecalls.get(agent)
     const position = admitted?.position
@@ -511,7 +512,9 @@ export function createRecallHandler(
     const guarded = protectedView.get(agent)
     if (guarded) guarded.attempt = { turn, step, unmapped: ctx.get('contaxisHost')?.read(agent.session).unmapped ?? 0 }
     return config
-  })
+  }
+  if (options.registerRequest) options.registerRequest(onRequest)
+  else ctx.on('agent/request', onRequest)
 
   const handler = ({ agent, rawInput, signal }: Pick<CommandInvocation, 'agent' | 'rawInput' | 'signal'>): Promise<CommandResult> => {
     const span = parseRecallInput(rawInput)
