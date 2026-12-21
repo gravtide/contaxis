@@ -7,7 +7,7 @@ import { expect, it, vi } from 'vitest'
 import { createRecallHandler } from '../../src/dsh/recall'
 import { readToolReplacement, replaceToolResult } from '../../src/dsh/tool-replacement'
 import { readRecallOriginal, recallSourceKind } from '../../src/recovery/recall'
-import { loadContaxis, managedDefinition, read } from '../support/contaxis-fixture'
+import { loadContaxis, managedDefinition, read, readCommands } from '../support/contaxis-fixture'
 import { FixtureCompaction, registerReadTool, send, withDshFixture } from '../support/dsh-fixture'
 
 const text = (value: string) => ({ type: 'text' as const, text: value })
@@ -306,6 +306,84 @@ it('commits overlapping queued ranges as one contiguous excerpt without duplicat
   })
 })
 
+it.each(['after idle', 'already queued', 'queued turn rejected'] as const)('handles recall from a closing stream with the next turn %s', async (nextTurn) => {
+  await withDshFixture(async ({ ctx, create, model }) => {
+    const { recall } = await setup(ctx)
+    const { agent } = await create('recall-at-stream-end')
+    const { session } = agent
+    model.enqueue(agent, { outcome: 'tool' })
+    await send(agent, 'Read the original')
+    const original = await originalResult(agent)
+    const placeholder = text('Historical duplicate')
+    const stop = ctx.on('agent/pre-step', ({ agent: subject }, next) => {
+      if (subject === agent) {
+        replaceToolResult(session, ctx.tokenMeter, {
+          current: original,
+          content: [placeholder],
+          expectedGeneration: session.surface.contentGeneration,
+          originalSeq: original.seq,
+          retained: [],
+        })
+      }
+      return next()
+    })
+    await send(agent, 'Keep a reference')
+    stop()
+
+    const stopRejecting = ctx.on(
+      'agent/pre-step',
+      ({ agent: subject, turn }, next) => {
+        return subject === agent && turn === 4 && nextTurn === 'queued turn rejected' ? Promise.resolve({ kind: 'reject' }) : next()
+      },
+      { prepend: true }
+    )
+    let acknowledgement: Awaited<ReturnType<typeof recall>> | undefined
+    let pendingDuringStream: number | undefined
+    model.enqueue(agent, {
+      outcome: 'answer',
+      async beforeReply() {
+        acknowledgement = await recall(agent, original.seq, 3, 12)
+        pendingDuringStream = agent.inbox.nextStep.length
+        if (nextTurn !== 'after idle') {
+          agent.followup(createUserMessage({ content: [text('Use the queued evidence')], source: { kind: 'user' } }))
+        }
+      },
+    })
+    const calls = model.requests.length
+    await send(agent, 'Produce an ordinary reply')
+    stopRejecting()
+    expect(acknowledgement).toMatchObject({ text: expect.stringContaining('Queued recall') })
+    expect(pendingDuringStream).toBe(1)
+
+    const first = model.requests[calls].messages.find(({ id }) => id === original.data.message.id)
+    expect(first?.content).toEqual([placeholder])
+    if (nextTurn === 'queued turn rejected') {
+      expect(model.requests).toHaveLength(calls + 1)
+      expect(agent.inbox.nextStep).toHaveLength(0)
+      expect((await session.readEvents()).some((event) => event.type === 'turn/end' && event.data.turn === 4 && event.data.reason.kind === 'blocked')).toBe(
+        true
+      )
+      await send(agent, 'Proceed after rejection')
+      expect(model.requests.at(-1)?.messages.find(({ id }) => id === original.data.message.id)?.content).toEqual([placeholder])
+      expect((await session.readEvents()).filter((event) => event.type === 'compaction/prune')).toHaveLength(1)
+      return
+    }
+    if (nextTurn === 'after idle') {
+      expect(model.requests).toHaveLength(calls + 1)
+      expect(agent.inbox.nextStep).toHaveLength(1)
+      await readCommands(ctx, agent)
+      expect(agent.inbox.nextStep).toHaveLength(1)
+      await send(agent, 'Use the queued evidence')
+    }
+    expect(model.requests).toHaveLength(calls + 2)
+    const second = model.requests[calls + 1].messages.find(({ id }) => id === original.data.message.id)
+    expect(second?.role).toBe('tool')
+    expect(second?.content).toContainEqual(text(slice(3, 12)))
+    expect(agent.inbox.nextStep).toHaveLength(0)
+    expect((await session.readEvents()).filter((event) => event.type === 'compaction/prune')).toHaveLength(2)
+  })
+})
+
 it('lets cancelled, rejected and revoked requests retry without delivering raw tool text as a command', async () => {
   await withDshFixture(async ({ ctx, create, resume, model }) => {
     let authorized = true
@@ -335,7 +413,14 @@ it('lets cancelled, rejected and revoked requests retry without delivering raw t
     const replacement = (await session.readEvents()).find((event) => event.type === 'tool/result' && event.surfaceOp !== 'append')
     assert.ok(replacement)
     await expect(recall(agent, replacement.seq, 0, 2)).resolves.toMatchObject({ kind: 'error' })
-    await expect(recall(agent, original.seq, 6, 23)).resolves.toMatchObject({ text: expect.stringContaining('Queued recall') })
+    model.enqueue(agent, {
+      outcome: 'answer',
+      async beforeReply() {
+        await recall(agent, original.seq, 6, 23)
+      },
+    })
+    await send(agent, 'Finish the reply before explicit cancellation')
+    expect(agent.inbox.nextStep).toHaveLength(1)
     agent.cancel({ kind: 'user' })
     expect(protects(agent)).toBe(false)
     await expect(recall(agent, original.seq, 6, 23)).resolves.toMatchObject({ text: expect.stringContaining('Queued recall') })
@@ -351,7 +436,14 @@ it('lets cancelled, rejected and revoked requests retry without delivering raw t
     await send(agent, 'Run under revoked authorization')
     expect(model.requests.at(-1)?.messages.flatMap(({ content }) => content)).not.toContainEqual(text(slice(6, 23)))
     authorized = true
-    await expect(recall(agent, original.seq, 6, 23)).resolves.toMatchObject({ text: expect.stringContaining('Queued recall') })
+    model.enqueue(agent, {
+      outcome: 'answer',
+      async beforeReply() {
+        await recall(agent, original.seq, 6, 23)
+      },
+    })
+    await send(agent, 'Finish the reply before reopening')
+    expect(agent.inbox.nextStep).toHaveLength(1)
     await ctx.sessions.flush(session)
     await handle.dispose()
     const reopened = await resume(session.id)
