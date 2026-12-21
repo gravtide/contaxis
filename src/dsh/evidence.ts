@@ -1,20 +1,118 @@
+import type {} from '@deepseek-ai/dsh-compaction'
 import { deriveEventMessage, SESSION_FORMAT_VERSION, SessionLogOffset, SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
-import type { HandoffSource } from '../compaction/handoff'
+import { handoffModel, handoffProvider, parseHandoffManifest, verifyHandoff, type HandoffSource } from '../compaction/handoff'
 import { extractTextBlocks } from '../recovery/evidence'
-import { getLoggedMessage } from '../session/session-log'
 import { readRecallEvent } from '../recovery/recall'
+import { applyEvent, initSnapshot, type SessionSnapshot } from '../session/projection'
+import { getLoggedMessage } from '../session/session-log'
 import { readToolReplacement } from './tool-replacement'
 
 type Original = SessionEvent<'user/message' | 'assistant/message' | 'tool/result' | 'system/message' | 'developer/message'>
 type ToolResult = SessionEvent<'tool/result'>
+type Checkpoint = SessionEvent<'user/message'>
 type EventReader = (seq: number) => Promise<SessionEvent | undefined>
 
 const stepEvidenceLimit = 256
+const checkpointDepthLimit = 64
+// Framing written by the supported DSH basic compaction backend.
+const checkpointOpening =
+  'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.\n\n<compacted-summary>'
+const checkpointClosing = '</compacted-summary>'
+
+interface CheckpointReplay {
+  offset: number
+  surface: SessionSnapshot
+  readonly shadowed: Map<number, readonly number[]>
+}
+
+const checkpointReplays = new WeakMap<Session, CheckpointReplay>()
 
 function matchesSurface(session: Session, seqs: readonly number[]): boolean {
   const { nodes } = session.surface
   const index = nodes.indexOf(SessionSeq(seqs[0]))
   return index >= 0 && seqs.every((seq, offset) => nodes[index + offset] === seq)
+}
+
+function sameOrder(left: readonly number[], right: readonly number[]): boolean {
+  return left.length === right.length && left.every((seq, index) => seq === right[index])
+}
+
+/** Check persisted claims against actual positional replacements. Extend only the unvisited log prefix. */
+async function shadowedAt(session: Session, checkpoint: Checkpoint, signal?: AbortSignal): Promise<readonly number[] | undefined> {
+  let replay = checkpointReplays.get(session)
+  if (!replay) {
+    replay = { offset: 0, surface: initSnapshot(session.header, session.inheritedEventCount), shadowed: new Map() }
+    checkpointReplays.set(session, replay)
+  }
+  while (replay.offset <= checkpoint.seq && !replay.surface.uncertain) {
+    signal?.throwIfAborted()
+    const start = replay.offset
+    const end = Math.min(checkpoint.seq + 1, start + stepEvidenceLimit)
+    const events = await session.readEvents(SessionLogOffset(start), SessionLogOffset(end))
+    signal?.throwIfAborted()
+    if (start !== replay.offset) continue
+    if (events.length !== end - start || events.some((event, index) => event.seq !== start + index)) return undefined
+    for (const event of events) {
+      replay.surface = applyEvent(replay.surface, event)
+      if (replay.surface.uncertain) break
+      if (event.type === 'user/message' && event.data.source.kind === 'compact-checkpoint' && event.surfaceOp !== 'append') {
+        const replacement = replay.surface.visible.find((node) => node.seq === event.seq)
+        if (replacement?.replaced.length) replay.shadowed.set(event.seq, replacement.replaced)
+      }
+    }
+    replay.offset = end
+  }
+  if (!replay.surface.uncertain) return replay.shadowed.get(checkpoint.seq)
+}
+
+async function checkpointRecord(session: Session, event: Checkpoint, read: EventReader, signal?: AbortSignal) {
+  if (event.surfaceOp === 'append' || event.data.role !== 'user' || event.data.source.kind !== 'compact-checkpoint' || !event.sourceEventSeqs?.length)
+    return undefined
+  const { compactionId, sourceCommandId } = event.data.source
+  const { startSeq, endSeq } = event.surfaceOp
+  const [start, summary, end] = await Promise.all([read(event.sourceEventSeqs[0]), read(event.seq - 1), read(event.seq + 1)])
+  if (
+    typeof compactionId !== 'string' ||
+    !compactionId ||
+    start?.type !== 'compaction/start' ||
+    summary?.type !== 'compaction/summary' ||
+    end?.type !== 'compaction/end' ||
+    start.seq >= summary.seq ||
+    start.data.turn !== end.data.turn ||
+    end.data.error !== undefined ||
+    [start, summary, end].some(({ data }) => data.compactionId !== compactionId || data.sourceCommandId !== sourceCommandId) ||
+    summary.data.provider !== handoffProvider ||
+    summary.data.model !== handoffModel ||
+    summary.data.llmStreamCall !== undefined ||
+    summary.data.shadowedRange.start !== startSeq ||
+    summary.data.shadowedRange.end !== endSeq
+  )
+    return undefined
+  const shadowed = await shadowedAt(session, event, signal)
+  if (
+    !shadowed ||
+    shadowed.some((seq) => seq < session.inheritedEventCount || seq >= start.seq) ||
+    !sameOrder(shadowed, summary.data.shadowedSeqs) ||
+    !sameOrder(event.sourceEventSeqs, [start.seq, summary.seq, ...shadowed])
+  )
+    return undefined
+  const { summary: body, rawOutput } = summary.data
+  const [opening, text, closing] = event.data.content
+  if (
+    body.length !== 1 ||
+    body[0].type !== 'text' ||
+    event.data.content.length !== 3 ||
+    opening.type !== 'text' ||
+    opening.text !== checkpointOpening ||
+    text.type !== 'text' ||
+    text.text !== body[0].text ||
+    closing.type !== 'text' ||
+    closing.text !== checkpointClosing ||
+    session.deriveEventMessage(event) !== event.data
+  )
+    return undefined
+  const manifest = parseHandoffManifest(rawOutput)
+  if (manifest) return { shadowed, text: text.text, rawOutput }
 }
 
 async function originalResult(session: Session, read: EventReader, current: ToolResult): Promise<ToolResult | undefined> {
@@ -25,7 +123,7 @@ async function originalResult(session: Session, read: EventReader, current: Tool
     if (!source || (event !== current && source.originalSeq !== originalSeq)) return undefined
     originalSeq = SessionSeq(source.originalSeq)
     const prior = await read(event.surfaceOp.startSeq)
-    if (prior?.type !== 'tool/result' || prior.seq >= event.seq) return undefined
+    if (prior?.type !== 'tool/result' || prior.seq >= event.seq || session.deriveEventMessage(event) !== event.data.message) return undefined
     event = prior
   }
   if (event.seq === originalSeq) return event
@@ -159,14 +257,49 @@ async function extractSources(
   return pending.size === 0 ? sources : undefined
 }
 
+async function expandOriginals(
+  session: Session,
+  seqs: readonly number[],
+  read: EventReader,
+  signal: AbortSignal | undefined,
+  depth = 0
+): Promise<Original[] | undefined> {
+  if (depth >= checkpointDepthLimit) return undefined
+  const events: Original[] = []
+  for (const seq of seqs) {
+    const event = await read(seq)
+    if (event?.type === 'tool/result') {
+      const original = await originalResult(session, read, event)
+      if (!original) return undefined
+      events.push(original)
+    } else if (event?.type === 'user/message' && event.surfaceOp !== 'append') {
+      const checkpoint = await checkpointRecord(session, event, read, signal)
+      if (!checkpoint) return undefined
+      const originals = await expandOriginals(session, checkpoint.shadowed, read, signal, depth + 1)
+      if (!originals) return undefined
+      const sources = await extractSources(session, originals, read, signal)
+      if (!sources || !verifyHandoff(checkpoint.text, checkpoint.rawOutput, sources)) return undefined
+      for (const original of originals) events.push(original)
+    } else if (
+      event?.surfaceOp === 'append' &&
+      (event.type === 'user/message' || event.type === 'assistant/message' || event.type === 'system/message' || event.type === 'developer/message')
+    ) {
+      events.push(event)
+    } else return undefined
+  }
+  if (!events.some((event, index) => index > 0 && event.seq <= events[index - 1].seq)) return events
+}
+
 /** Read trusted original text in the order of a contiguous current surface range. */
 export async function extractEvidence(session: Session, seqs: readonly number[], signal?: AbortSignal): Promise<readonly HandoffSource[] | undefined> {
+  const selection = [...seqs]
   if (
     signal?.aborted ||
-    !seqs.length ||
+    !selection.length ||
     session.header.version !== SESSION_FORMAT_VERSION ||
-    seqs.some((seq) => !Number.isSafeInteger(seq) || Object.is(seq, -0) || seq < session.inheritedEventCount) ||
-    !matchesSurface(session, seqs)
+    session.surface.contentGeneration !== session.surface.replaceGeneration ||
+    selection.some((seq) => !Number.isSafeInteger(seq) || Object.is(seq, -0) || seq < session.inheritedEventCount) ||
+    !matchesSurface(session, selection)
   )
     return undefined
   const { contentGeneration } = session.surface
@@ -181,23 +314,10 @@ export async function extractEvidence(session: Session, seqs: readonly number[],
     return pending
   }
   try {
-    const events: Original[] = []
-    for (const seq of seqs) {
-      const event = await read(seq)
-      if (event?.type === 'tool/result') {
-        const original = await originalResult(session, read, event)
-        if (!original) return undefined
-        events.push(original)
-      } else if (
-        event?.surfaceOp === 'append' &&
-        (event.type === 'user/message' || event.type === 'assistant/message' || event.type === 'system/message' || event.type === 'developer/message')
-      ) {
-        events.push(event)
-      } else return undefined
-    }
-    if (events.some((event, index) => index > 0 && event.seq <= events[index - 1].seq)) return undefined
+    const events = await expandOriginals(session, selection, read, signal)
+    if (!events) return undefined
     const sources = await extractSources(session, events, read, signal)
-    if (!signal?.aborted && session.surface.contentGeneration === contentGeneration && matchesSurface(session, seqs)) return sources
+    if (!signal?.aborted && session.surface.contentGeneration === contentGeneration && matchesSurface(session, selection)) return sources
   } catch {
     // A changing, cancelled, or unavailable source view cannot authorize a cut.
   }
