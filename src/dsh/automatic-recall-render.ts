@@ -4,7 +4,8 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { formatRecallSpan } from '../recovery/recall'
 import { subtractSourceSpans, type ScopedSourceSpan, type SourceSpan } from '../session/sources'
 import type { RecallInspection } from './automatic-recall-position'
-import type { RecallPrice } from './recall-budget'
+import type { CapacityBudget } from './capacity-budget'
+import { assessAutomaticRecallBudget, recallTokenDelta, unknownRecallBudget, type RecallPrice } from './recall-budget'
 
 type Replace = Extract<RecallInspection, { kind: 'replace' }>
 
@@ -76,4 +77,42 @@ export async function extendRecall(agent: Agent, prepared: Replace, ranges: read
 
 export function withRecallWrite(prior: ReadonlyMap<number, RecallWrite>, write: RecallWrite) {
   return new Map(prior).set(write.prepared.current.seq, write)
+}
+
+/** Price the full merged render against the live request, reusing an unchanged blocked increment. */
+export async function extendAutomaticRecall(
+  agent: Agent,
+  prepared: Replace,
+  gaps: readonly SourceSpan[],
+  planned: Map<number, RecallWrite>,
+  base: CapacityBudget | undefined,
+  blockedPrices: Map<string, number>,
+  current: () => boolean
+): Promise<{ readonly reason: string; readonly gaps: readonly SourceSpan[] } | undefined> {
+  const prior = planned.get(prepared.current.seq)
+  if (!base || agent.session.seq !== base.measurement.logRevision) return { reason: unknownRecallBudget.reason, gaps }
+
+  const used = recallTokenDelta(agent, [...planned.values()])
+  if (used === undefined) return { reason: unknownRecallBudget.reason, gaps }
+  const key = JSON.stringify([base.pricingKey, prepared.current.seq, prior?.added, gaps])
+  const known = blockedPrices.get(key)
+  if (known !== undefined) {
+    const assessment = assessAutomaticRecallBudget(base, used + known)
+    if (assessment.kind !== 'fits') return { reason: assessment.reason, gaps }
+  }
+
+  const write = await extendRecall(agent, prepared, gaps, prior)
+  if (!current() || base.measurement.logRevision !== agent.session.seq) return
+  if (!write) return { reason: 'The exact source range or its tool access could not be verified.', gaps }
+  const tokens = recallTokenDelta(agent, [...withRecallWrite(planned, write).values()])
+  if (tokens === undefined) return { reason: unknownRecallBudget.reason, gaps }
+
+  const assessment = assessAutomaticRecallBudget(base, tokens)
+  if (assessment.kind === 'fits') {
+    planned.set(prepared.current.seq, write)
+    return
+  }
+  blockedPrices.set(key, tokens - used)
+  if (blockedPrices.size > 24) blockedPrices.delete(blockedPrices.keys().next().value!)
+  return { reason: assessment.reason, gaps }
 }
