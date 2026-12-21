@@ -31,9 +31,21 @@ function commitPartial(context, commit) {
   return strings(words(commit.subject || commit.header, commitLink), references && `, closes ${references}`)
 }
 
+const highlightPlaceholder = `**更新重点 Highlight**
+
+TODO: 填写中文摘要，替换本段。
+
+TODO: Fill in the English summary, then replace this paragraph.
+
+- TODO: 填写中文重点条目，替换本行。
+- TODO: Fill in the English highlight, then replace this line.
+
+---`
+
 function template(context) {
   return segments(
     context.headerPartial(context),
+    highlightPlaceholder,
     each(
       context.noteGroups,
       (group) =>

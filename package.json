@@ -1,6 +1,6 @@
 {
   "name": "dsh-contaxis",
-  "version": "0.0.0",
+  "version": "0.1.0-beta.1",
   "description": "Managed context for DeepSeek Harness with exact historical recall and local, pressure-aware compaction.",
   "type": "module",
   "author": "yangxu52",
