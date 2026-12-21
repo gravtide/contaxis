@@ -112,13 +112,15 @@ export function createReadRetentionFold(session: Session, facts?: ReadRetentionF
     ])
   }
   function observe(event: SessionEvent): boolean {
-    const claimed =
-      event.type === 'user/message' &&
-      event.surfaceOp === 'append' &&
-      !event.sourceEventSeqs &&
-      event.data.source.kind === 'user' &&
-      step?.claims.filter((message) => message.id === event.data.id && isDeepStrictEqual(message, event.data)).length === 1
-    if (event.seq >= inherited) facts?.observed?.(event, step, claimed)
+    if (facts?.observed && event.seq >= inherited) {
+      const claimed =
+        event.type === 'user/message' &&
+        event.surfaceOp === 'append' &&
+        !event.sourceEventSeqs &&
+        event.data.source.kind === 'user' &&
+        step?.claims.filter((message) => message.id === event.data.id && isDeepStrictEqual(message, event.data)).length === 1
+      facts.observed(event, step, claimed)
+    }
     switch (event.type) {
       case 'agent/inbox/spliced': {
         const { target, start, removedCount = 0, inserted, outcome } = event.data

@@ -1,7 +1,7 @@
 import { deriveEventMessage, SESSION_FORMAT_VERSION, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { extractTextBlocks } from '../recovery/evidence'
 import { proposedVerificationTargets } from '../recovery/dependencies'
-import { parseReadTarget } from '../recovery/need'
+import { parseReadTargetList } from '../recovery/need'
 import { readRecallEvent } from '../recovery/recall'
 import { readUserOccurrence, type DecisionSource } from '../session/decisions'
 import type { RequestKey } from '../session/requests'
@@ -37,9 +37,11 @@ export function verificationQuestion(question: { readonly question: string; read
   return [question.question, question.header, question.detail].some((text) => text && verificationCue.test(text))
 }
 
+const changeCue = /更正|撤销|取消|改用|不再|重新|\b(?:correction|revoke|cancel|replace|withdraw|invalidate)\b/iu
+
 function couldAffectVerification(call: QuestionCall): boolean {
   const questions = readQuestions(json(call.data.arguments))
-  return !questions || questions.some((item) => verificationQuestion(item) || item.options?.some(({ label }) => parseReadTarget(label) !== undefined))
+  return !questions || questions.some((item) => verificationQuestion(item) || item.options?.some(({ label }) => parseReadTargetList(label) !== undefined))
 }
 
 function sameStep(step: RequestKey | undefined, event: RequestKey): boolean {
@@ -85,11 +87,8 @@ export function createVerificationJournal(session: Session) {
             if (text.some((line) => proposedVerificationTargets(line).length > 0)) hasPotential = true
             if (text.some((line) => verificationCue.test(line))) possibleRequestTurn = step?.turn
           }
-          const relevant = event.data.content.some(
-            (block) =>
-              block.type !== 'text' ||
-              verificationCue.test(block.text) ||
-              /更正|撤销|取消|改用|不再|重新|\b(?:correction|revoke|cancel|replace|withdraw|invalidate)\b/iu.test(block.text)
+          const relevant = event.data.content.some((block) =>
+            block.type === 'text' ? verificationCue.test(block.text) || (hasPotential && changeCue.test(block.text)) : hasPotential
           )
           if (claimed || relevant) add({ kind: 'user', seq: event.seq, turn: step?.turn, claimed, relevant })
         }
@@ -219,7 +218,8 @@ export function createVerificationJournal(session: Session) {
   async function verifyBasis(history: VerifiedHistory, basis: readonly number[], signal: AbortSignal) {
     const visible = new Set<number>(session.surface.nodes)
     const sources = history.sources.filter(({ seq, question }) => basis.includes(seq) || (question && basis.includes(question.callSeq)))
-    if (!sources.length) return undefined
+    const witnessed = new Set(sources.flatMap(({ seq, question }) => (question ? [seq, question.callSeq] : [seq])))
+    if (!basis.length || !basis.every((seq) => witnessed.has(seq))) return undefined
     const witnesses = new Map<number, number>(sources.map(({ seq }) => [seq, seq]))
     const shadowed = new Set(sources.flatMap(({ seq }) => (visible.has(seq) ? [] : [seq])))
     if (shadowed.size) {
