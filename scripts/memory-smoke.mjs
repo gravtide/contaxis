@@ -207,6 +207,10 @@ async function scenario(state, name, mode, test) {
   })
 }
 
+function recipe(summary) {
+  return JSON.parse(summary.data.rawOutput[0].text)
+}
+
 function latestCheckpoint(model) {
   const request = model.requests.at(-1)
   const text = request.messages
@@ -226,10 +230,24 @@ async function immediate(state, mode, selection) {
       const payload = await ask('archive-choice', selection.batch, selection.questions)
       assert.deepEqual(payload, selection.batch)
       assert.equal(readQuestions().settled.length, mode === 'timed' ? 1 : 0)
+      const log = await session.readEvents()
+      const call = log.find(({ type, data }) => type === 'tool/call' && data.callId === 'archive-choice')
+      const result = log.find(({ type, data }) => type === 'tool/result' && data.message.toolCallId === 'archive-choice')
+      assert.ok(call && result)
+      assert.deepEqual(result.sourceEventSeqs, [call.seq])
+      assert.deepEqual(JSON.parse(call.data.arguments).questions, selection.questions ?? [question])
+      assert.deepEqual(JSON.parse(body(result.data.message)), selection.batch)
+      const source = { callSeq: call.seq, resultSeq: result.seq }
       for (const [index, line] of ['/compact', '/contaxis compact'].entries()) {
         await pad(index)
         const summary = await compact(line)
         adopted.push(summary.seq + 1)
+        if (!state.baseline && index === 0) {
+          const evidence = recipe(summary).sources.find(({ question }) => question?.form === 'immediate')
+          assert.equal(evidence?.seq, source.resultSeq)
+          assert.equal(evidence.question.callSeq, source.callSeq)
+          assert.equal(evidence.question.resultSeq, source.resultSeq)
+        }
         await turn('Continue cataloguing the archive.')
         stages.push(latestCheckpoint(model))
         assert.ok(!model.requests.at(-1).messages.some((message) => message.toolCallId === 'archive-choice'))
@@ -269,6 +287,7 @@ async function delayed(state, pasted) {
     await agent.whenIdle()
     assert.equal(readQuestions().active[0].callId, callId)
     assert.equal(model.requests.length, 0)
+    assert.ok(!(await session.readEvents()).some(({ type, data }) => type === 'user/message' && data.source.kind === 'user-question-reply'))
     const batch = { kind: 'answer_to_pending_question', tool: askName, callId, questions: [question], answers: answer.answers }
     if (pasted) await turn(JSON.stringify(batch))
     else {
@@ -286,10 +305,27 @@ async function delayed(state, pasted) {
     await pad(1)
     const summary = await compact('/contaxis compact', !pasted && state.baseline ? 'error' : 'success')
     if (state.baseline && !pasted) assert.match(summary.data.error, /policy declined to compile/u)
-    else assert.ok(summary.data.shadowedSeqs.includes(admitted.seq))
+    else {
+      assert.ok(summary.data.shadowedSeqs.includes(admitted.seq))
+      const published = recipe(summary)
+      const entry = published.sources.find(({ seq }) => seq === admitted.seq)
+      assert.equal(entry?.role, 'user')
+      assert.equal(entry.question?.form, pasted ? undefined : 'late')
+      if (!pasted) {
+        const earlier = await engine.readCompactionAdoption(session, seed.checkpoint)
+        const pending = recipe(earlier.summary).sources.find(({ question }) => question?.form === 'pending')
+        assert.equal(entry.question.callSeq, pending?.question.callSeq)
+        assert.equal(entry.question.resultSeq, pending.question.resultSeq)
+      }
+    }
     await turn('Continue reviewing the archive settings.')
     assert.equal(model.requests.length, 4)
-    report({ scenario: pasted ? 'pasted' : 'late', pending: view.active.length, settled: view.settled.length, input: latestCheckpoint(model).tokens })
+    const checkpoint = latestCheckpoint(model)
+    if (!state.baseline) {
+      if (pasted) assert.doesNotMatch(checkpoint.text, /late user reply/u)
+      else assert.match(checkpoint.text, /late user reply #\d+\/0/u)
+    }
+    report({ scenario: pasted ? 'pasted' : 'late', pending: view.active.length, settled: view.settled.length, input: checkpoint.tokens })
   })
 }
 
@@ -312,18 +348,24 @@ async function revisions(state, cuts) {
         (input) => log.find(({ type, data }) => type === 'user/message' && data.source.kind === 'user' && body(data) === input).seq
       )
       const current = log.findLast(({ type }) => type === 'compaction/summary')
-      const recipe = JSON.parse(current.data.rawOutput[0].text)
+      const manifest = recipe(current)
       const expected = [
         [seqs[0], seqs[1]],
         [seqs[1], seqs[2]],
       ]
       assert.deepEqual(
-        recipe.revisions.map(({ previous, current }) => [previous.seq, current.seq]),
+        manifest.revisions.map(({ previous, current }) => [previous.seq, current.seq]),
         state.baseline ? expected.slice(0, 1) : expected
       )
       const { text, tokens } = latestCheckpoint(model)
       assert.ok(text.includes(seedValue))
-      report({ scenario: 'revision', cuts, edges: recipe.revisions.length, input: tokens })
+      if (!state.baseline) {
+        const last = manifest.revisions.at(-1).current
+        const original = log[last.seq]
+        const block = original.data.content[last.block]
+        assert.equal(Array.from(block.text).slice(last.start, last.end).join(''), seedValue)
+      }
+      report({ scenario: 'revision', cuts, edges: manifest.revisions.length, input: tokens })
     }
     return { adopted }
   })
@@ -343,12 +385,23 @@ async function worker(root, fixtureUrl, phase, baseline, writerPid) {
       const texts = runs.slice(0, choices.length).map((run) => run[stage].text)
       assert.equal(new Set(texts).size, baseline ? 1 : choices.length, 'Answer selection must change actual delivered checkpoint text')
       if (!baseline) {
-        assert.ok(texts[0].includes(question.question) && texts[0].includes(question.options[0].label))
-        assert.ok(texts[1].includes(question.question) && texts[1].includes(question.options[1].label))
-        assert.match(texts[2], /skip|跳过/iu)
+        for (const [index, text] of texts.entries()) {
+          const matching = text.split('\n').filter((line) => line.includes(question.question))
+          assert.equal(matching.length, 1)
+          const [record] = matching
+          assert.match(record, /^Question #\d+ .*model asked/u)
+          if (index === 2) assert.match(record, /user skipped this question/u)
+          else {
+            assert.ok(record.includes('user selected ["' + question.options[index].label + '"'))
+            assert.ok(!record.includes(question.options[1 - index].label))
+          }
+        }
         if (mode === 'timed') {
           const { text } = runs.at(-1)[stage]
-          for (const expected of [platform.question, 'Bench A', 'Bench B', custom]) assert.ok(text.includes(expected))
+          const row = text.split('\n').find((line) => line.includes(platform.question))
+          assert.ok(row?.includes('user selected ["Bench B", "Bench A"]'))
+          assert.ok(row.includes('user supplied ' + JSON.stringify(custom)))
+          assert.match(text.split('\n').find((line) => line.includes(question.question)) ?? '', /user skipped this question/u)
         }
       }
       report({
