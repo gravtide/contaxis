@@ -364,6 +364,17 @@ async function revisions(state, cuts) {
         const original = log[last.seq]
         const block = original.data.content[last.block]
         assert.equal(Array.from(block.text).slice(last.start, last.end).join(''), seedValue)
+        assert.equal(
+          manifest.effects.some(({ status, value }) => status === 'current' && value.seq === seqs[2]),
+          true
+        )
+        assert.equal(
+          manifest.effects.some(({ status, value }) => status === 'superseded' && value.seq === seqs[1]),
+          true
+        )
+        const headline = text.split('\n').find((line) => line.startsWith('User #' + seqs[2] + '/0'))
+        assert.match(headline ?? '', /confirmed value/u)
+        assert.doesNotMatch(headline, /unverified/u)
       }
       report({ scenario: 'revision', cuts, edges: manifest.revisions.length, input: tokens })
     }
