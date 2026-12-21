@@ -18,7 +18,15 @@ async function prices(agent: Agent) {
   return (await agent.session.readEvents()).filter((event) => event.type === 'compaction/prune')
 }
 
-it('preserves both original reads across the second turn, its tool continuation, and a later ordinary turn', async () => {
+it.each([
+  { language: 'Chinese', prompt: retainedPrompt, followup: '继续。' },
+  {
+    language: 'English',
+    prompt:
+      'Read the same file again. Keep the full original result from each read in the current context, and compare both exact original results independently. Do not remove or shorten either result.',
+    followup: 'Continue comparing both full original results. Preserve both originals.',
+  },
+])('preserves both original reads and allows unrelated deduplication with $language instructions', async ({ prompt, followup }) => {
   await withReadFixture(async ({ ctx, workspace, create, model }) => {
     await registerReadPresets(ctx, { localManagement: true })
     const body = readFixtureLines.join('\r\n') + '\r\n'
@@ -29,12 +37,13 @@ it('preserves both original reads across the second turn, its tool continuation,
     await readFileThroughAgent(model, agent, { file_path: evidence })
     const [first] = await toolResults(agent)
     await expect.poll(() => read(ctx, agent.session).presented.get(first.seq)?.complete).toBe(true)
-    await readFileThroughAgent(model, agent, { file_path: evidence }, retainedPrompt)
+    await readFileThroughAgent(model, agent, { file_path: evidence }, prompt)
     const [, second] = await toolResults(agent)
     expect(await prices(agent)).toEqual([])
     expect(model.requests.at(-1)?.messages).toContainEqual(first.data.message)
     expect(model.requests.at(-1)?.messages).toContainEqual(second.data.message)
-    await send(agent, '继续。')
+    await send(agent, followup)
+    await send(agent, 'Continue.')
     expect(await prices(agent)).toEqual([])
     expect(agent.session.surface.nodes).toEqual(expect.arrayContaining([first.seq, second.seq]))
 
