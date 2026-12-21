@@ -91,7 +91,7 @@ it('delegates other provider errors unchanged, and suppresses recovery after can
     model.enqueue(agent, {
       outcome: 'answer',
       async beforeReply() {
-        throw new LlmError('Fixture route failed', 'INVALID_REQUEST')
+        throw new LlmError('Fixture route failed', 'HTTP_502')
       },
     })
     await send(agent, 'This failure goes to the existing error handlers.')
@@ -102,10 +102,48 @@ it('delegates other provider errors unchanged, and suppresses recovery after can
       },
     })
     await send(agent, 'Cancel before the terminal overflow is handled.')
-    expect(observed).toEqual(['INVALID_REQUEST'])
+    expect(observed).toEqual(['HTTP_502'])
     const events = await agent.session.readEvents()
     expect(events.filter(({ type }) => type === 'compaction/summary')).toEqual([])
     expect(events.at(-1)).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'aborted' } } })
     expect(model.requests).toHaveLength(4)
+  }, modules)
+})
+
+it('uses a closed and presented tool boundary only under hard pressure within the same turn', async () => {
+  await withCapacityFixture(async ({ create, model, workspace }) => {
+    const { agent } = await create('hard-tool-boundary', capacityPresets.managed)
+    await writeFile(join(workspace, file), readFixtureLines.join('\n') + '\n')
+    await writeFile(join(workspace, 'new.txt'), readFixtureLines.slice(0, 30).join('\n') + '\n')
+    const firstCall = { name: 'read', arguments: { file_path: file }, callId: 'first-read' }
+    const secondCall = { name: 'read', arguments: { file_path: 'new.txt' }, callId: 'second-read' }
+    model.enqueue(
+      agent,
+      { outcome: 'tool', tool: firstCall },
+      {
+        outcome: 'tool',
+        tool: secondCall,
+        async beforeReply() {
+          const measured = model.requests[1].estimatedInputTokens
+          model.setRoute('fixture', { contextWindow: measured - 250, maxInputTokens: measured - 250 })
+        },
+      }
+    )
+    const prompt = 'Review these two reports independently.'
+    await send(agent, prompt)
+    const events = await agent.session.readEvents()
+    const first = events.find((event) => event.type === 'tool/result' && event.data.message.toolCallId === firstCall.callId)
+    const second = events.find((event) => event.type === 'tool/result' && event.data.message.toolCallId === secondCall.callId)
+    const original = events.find((event) => event.type === 'user/message' && event.data.content.some((block) => block.type === 'text' && block.text === prompt))
+    const summary = events.find((event) => event.type === 'compaction/summary')
+    if (first?.type !== 'tool/result' || second?.type !== 'tool/result' || original?.type !== 'user/message' || summary?.type !== 'compaction/summary') {
+      throw new Error('The hard-pressure replay did not adopt a tool-group summary')
+    }
+    expect(summary.data.shadowedSeqs).toContain(first.seq)
+    expect(summary.data.shadowedSeqs).not.toContain(second.seq)
+    expect(summary.data.shadowedSeqs).not.toContain(original.seq)
+    expect(model.requests.map(({ outcome }) => outcome)).toEqual(['tool', 'tool', 'answer'])
+    expect(model.requests.at(-1)?.messages).toContainEqual(second.data.message)
+    expect(model.requests.at(-1)?.messages).toContainEqual(original.data)
   }, modules)
 })

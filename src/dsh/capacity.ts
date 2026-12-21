@@ -1,6 +1,7 @@
 import { assembleCapacityCut, compileCapacityHandoff } from '../context/assembly'
 import { assessPressure, type PressureDecision } from '../compaction/pressure'
-import type { CompiledHandoff } from '../compaction/handoff'
+import { handoffRevisions, handoffSourceKey, type CompiledHandoff, type HandoffSource } from '../compaction/handoff'
+import type { HistoricalHandoff } from '../compaction/consolidation'
 import { measureCapacityBudget, sameRoute, type CapacityBudget } from './capacity-budget'
 import { extractEvidence } from './evidence'
 import type { CapacityTrigger, EnginePolicy, EngineInput, EngineAdoption, CompactionPlan } from './engine-policy'
@@ -20,7 +21,9 @@ import type { ContaxisObserver } from './observer'
 import { createGrowthTracker } from './growth'
 import { readRecallEvent } from '../recovery/recall'
 import { readToolReplacement } from './tool-replacement'
+import { readCompactionAdoption } from './engine-receipt'
 import { installOverflowRecovery, type OverflowAttempt } from './overflow'
+import type { FirstResultPaging, PageFirstResultsInput } from './paging'
 import type { SourceSpan } from '../session/sources'
 
 type View = ReturnType<ContaxisObserver['read']>
@@ -56,6 +59,8 @@ function mayExit(
     node.role !== 'developer' &&
     node.seq >= session.inheritedEventCount &&
     !retained.has(node.seq) &&
+    !node.replaced.some((seq) => retained.has(seq)) &&
+    !node.sources.some((seq) => retained.has(seq)) &&
     (oldEnough(node.seq, boundary) ||
       closed.has(node.seq) ||
       (node.role === 'user' && node.replaced.length > 0 && node.replaced.every((seq) => oldEnough(seq, boundary)))) &&
@@ -239,26 +244,17 @@ type PolicyEngine = Context['compaction'] & {
 
 type EngineClass = abstract new (...args: never[]) => PolicyEngine
 
-export interface FirstResultPageRequest extends RequestKey {
-  readonly agent: Agent
-  readonly signal: AbortSignal
-  readonly budget: CapacityBudget
-  readonly oldHistoryExhausted: true
-  readonly protectedSeqs: readonly number[]
-  readonly required: readonly SourceSpan[]
-  canCommit(): boolean
-}
-
 export interface RecallPlan {
   readonly recallTokens: number
   readonly protectedSeqs: readonly number[]
+  readonly required?: readonly SourceSpan[]
 }
 
 export interface CapacityOptions {
   readonly engine: EngineClass
   protects(agent: Agent, input?: readonly UserMessage[]): boolean
   retainedReadSeqs(agent: Agent): readonly number[]
-  pageFirstResults?(request: FirstResultPageRequest): unknown | Promise<unknown>
+  pageFirstResults?(request: PageFirstResultsInput): Promise<FirstResultPaging>
   /** A zero reservation represents no missing recall. Undefined means the obligations could not be verified. */
   recallPlan?(agent: Agent, signal: AbortSignal): Promise<RecallPlan | undefined>
 }
@@ -297,6 +293,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
   const pending = new WeakMap<Agent, PendingPlan>()
   const adoptions = new WeakMap<Agent, EngineAdoption>()
   const blocked = new WeakMap<Agent, string>()
+  const switchErrors = new WeakMap<Agent, string>()
   const manualRecallLocks = new WeakMap<Agent, readonly number[]>()
   const growth = createGrowthTracker(ctx, { excludeToolNames: ['contaxis_recall', 'contaxis_request_compaction'] })
 
@@ -311,6 +308,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     if (!binding) return
     bindings.delete(agent)
     blocked.delete(agent)
+    switchErrors.delete(agent)
     pending.delete(agent)
     manualRecallLocks.delete(agent)
     binding.dispose()
@@ -412,21 +410,86 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     const cuts = await capacityCuts(ctx, agent, view, step, retained, pressure.hard)
     if (!current()) return undefined
     const meter = agent.ctx.get('tokenMeter')
-    if (!meter) return undefined
-    return assembleCapacityCut({
-      budget,
-      pressure,
-      cuts,
-      prices: new Map(budget.measurement.nodes.map(({ seq, tokens }) => [seq, tokens])),
-      signal,
-      readSources: async (cut) => {
-        if (!canExitCapacityRange(ctx, agent, view, cut.removed, retained, (cut as CapacityCut).closed) || !(await preservesRepresentatives(session, cut)))
+    if (!meter || !view.snapshot) return undefined
+    const { visible } = view.snapshot
+    const positions = new Map<number, number>(visible.map(({ seq }, index) => [seq, index]))
+    const prices = new Map(budget.measurement.nodes.map(({ seq, tokens }) => [seq, tokens]))
+    const prefixStart = visible.find(({ role }) => role !== 'system' && role !== 'developer')?.seq
+    const closed = cuts[0]?.closed
+    const prefix = cuts.filter((cut) => cut.startSeq === prefixStart)
+    const interior = cuts.filter((cut) => cut.startSeq !== prefixStart)
+    const sources = new Map<string, Promise<readonly HandoffSource[] | undefined>>()
+    const readSources = (seqs: readonly number[]) => {
+      const key = seqs.join(',')
+      const cached = sources.get(key)
+      if (cached) return cached
+      const resolved = extractEvidence(session, seqs, signal)
+      sources.set(key, resolved)
+      return resolved
+    }
+    const userSources: HandoffSource[] = []
+    const history: HistoricalHandoff[] = []
+    const possibleTail = cuts.reduce((min, cut) => Math.min(min, positions.get(cut.endSeq) ?? visible.length), visible.length)
+    for (const { seq, role } of visible.slice(possibleTail + 1)) {
+      if (!current()) return undefined
+      if (role !== 'user') continue
+      const event = await readRecallEvent(session, seq)
+      if (event?.type !== 'user/message' || event.surfaceOp !== 'append' || event.data.source.kind !== 'user') continue
+      const verified = await readSources([seq])
+      if (verified) userSources.push(...verified)
+    }
+    const validateCut = async (cut: SafeCut) => {
+      if (!current() || !canExitCapacityRange(ctx, agent, view, cut.removed, retained, closed) || !(await preservesRepresentatives(session, cut))) return false
+      const after = positions.get(cut.endSeq)
+      const tail = userSources.filter(({ seq }) => (positions.get(seq) ?? -1) > (after ?? visible.length))
+      if (!tail.length) return current()
+      const nodes = new Set(cut.removed)
+      const prior = history.filter((segment) => nodes.has(segment.seq))
+      const priorSeqs = new Set(prior.map(({ seq }) => seq))
+      const suffix = cut.removed.filter((seq) => !priorSeqs.has(seq))
+      const fresh = suffix.length ? await readSources(suffix) : []
+      if (!fresh || !current()) return false
+      const exiting = [...prior.flatMap((segment) => segment.sources), ...fresh]
+      const tailKeys = new Set(tail.map(handoffSourceKey))
+      const exitingKeys = new Set(exiting.map(handoffSourceKey))
+      const relations = handoffRevisions([...exiting, ...tail], false)
+      return !relations.revisions.some(({ previous, current }) => exitingKeys.has(handoffSourceKey(previous)) && tailKeys.has(handoffSourceKey(current)))
+    }
+    const assemble = (cuts: readonly CapacityCut[], history?: readonly HistoricalHandoff[]) => {
+      const latestEnd = cuts.reduce((max, cut) => Math.max(max, positions.get(cut.endSeq) ?? visible.length), -1)
+      return assembleCapacityCut({
+        budget,
+        pressure,
+        cuts,
+        history,
+        prices,
+        signal,
+        validateCut,
+        retainedSources: userSources.filter(({ seq }) => (positions.get(seq) ?? -1) > latestEnd),
+        readSources: (cut) => readSources(cut.removed),
+        priceHandoff: (text) => estimateCapacityHandoff(meter, text),
+        isCurrent: current,
+      })
+    }
+    if (prefix.length && prefixStart !== undefined) {
+      const start = positions.get(prefixStart)!
+      for (const node of visible.slice(start)) {
+        if (node.role !== 'user' || node.replaced.length === 0) break
+        const event = await readRecallEvent(session, node.seq)
+        if (event?.type !== 'user/message' || event.data.source.kind !== 'compact-checkpoint') break
+        const adopted = await readCompactionAdoption(session, node.seq)
+        const source = await readSources([node.seq])
+        const block = adopted?.summary.data.summary[0]
+        if (!current() || !adopted?.end || adopted.end.data.error || adopted.summary.data.summary.length !== 1 || block?.type !== 'text' || !source)
           return undefined
-        return extractEvidence(session, cut.removed, signal)
-      },
-      priceHandoff: (text) => estimateCapacityHandoff(meter, text),
-      isCurrent: current,
-    })
+        history.push({ seq: node.seq, text: block.text, rawOutput: adopted.summary.data.rawOutput, sources: source })
+      }
+    }
+    const first = await assemble(prefix, history)
+    if (first.kind === 'selected') return { ...first, closed }
+    if (!interior.length || first.kind === 'cancelled' || !current()) return first
+    const later = await assemble(interior)
+    return later.kind === 'selected' ? { ...later, closed } : later
   }
 
   async function manageHistory(
@@ -442,9 +505,13 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
   ): Promise<CapacityWork> {
     const { session } = agent
     const generation = session.surface.contentGeneration
-    const owns = () => !signal.aborted && agent.session === session && currentEngine(agent) === engine && sameSelection(step.target, agent)
-    const current = () =>
-      owns() && session.seq === budget.measurement.logRevision && generation === session.surface.contentGeneration && !options.protects(agent, step.admitted)
+    const owns = () =>
+      !signal.aborted &&
+      agent.session === session &&
+      currentEngine(agent) === engine &&
+      sameSelection(step.target, agent) &&
+      !options.protects(agent, step.admitted)
+    const current = () => owns() && session.seq === budget.measurement.logRevision && generation === session.surface.contentGeneration
     if (pressure.kind === 'keep') return { kind: 'kept', budget }
     if (pressure.kind !== 'evaluate' || !current()) return { kind: 'unverified', budget }
     const retained = [...options.retainedReadSeqs(agent), ...protectedSeqs]
@@ -457,7 +524,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       contentGeneration: generation,
       basis: JSON.stringify([step.turn, step.step, budget.pricingKey, ...pressure.limits]),
     }
-    const proposal = { plan, handoff: selected.candidate.value, step, closed: (selected.cut as CapacityCut).closed, protectedSeqs }
+    const proposal = { plan, handoff: selected.candidate.value, step, closed: selected.closed, protectedSeqs }
     pending.set(agent, proposal)
     try {
       const result = await engine.compactPlanned(agent, plan, signal)
@@ -517,8 +584,9 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         switchConflict = 'The selected context cannot fit the input and required history. Select a model with a larger context window or shorten the input.'
       }
       const samples = await growth.preview(agent, signal, step, base, step.admitted)
-      // A future recall can constrain an independently necessary cut. It cannot trigger a historical write by itself.
-      if ((!options.recallPlan || recall) && assessPressure(base, samples).kind === 'evaluate') {
+      // The admitted recall may create pressure. A cut still needs positive savings,
+      // verified original evidence, and a safe retained view even if recall never sends.
+      if (!options.recallPlan || recall) {
         const pressure = assessPressure(before, samples)
         const result = await manageHistory(
           agent,
@@ -533,7 +601,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         )
         let budget = result.budget
         if (hard && (result.kind === 'no-safe-cut' || (result.kind === 'adopted' && budget.U > budget.B))) {
-          budget = (await pageFirstResults(agent, step, signal, engine, budget, measure, recall?.protectedSeqs)) ?? budget
+          budget = (await pageFirstResults(agent, step, signal, engine, budget, measure, recall)) ?? budget
         }
         if (budget.U <= budget.B) switchConflict = undefined
       }
@@ -543,10 +611,11 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     signal.throwIfAborted()
     if (switchConflict) {
       const reason = 'Cannot switch to ' + step.target.provider + '/' + step.target.model + ': ' + switchConflict
-      blocked.set(agent, reason)
+      switchErrors.set(agent, reason)
       // DSH returns the claimed messages when pre-step throws before step/start.
       throw new LlmError(reason, 'MODEL_SWITCH_COMPACTION_FAILED')
     }
+    switchErrors.delete(agent)
   }
 
   async function pageFirstResults(
@@ -556,7 +625,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     engine: PolicyEngine,
     budget: CapacityBudget,
     measure: () => Promise<CapacityBudget | undefined>,
-    protectedSeqs: readonly number[] = []
+    recall?: RecallPlan
   ): Promise<CapacityBudget | undefined> {
     if (step.step <= 1 || !options.pageFirstResults) return undefined
     const { session } = agent
@@ -570,7 +639,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       session.seq === budget.measurement.logRevision &&
       session.surface.contentGeneration === generation
     if (!canCommit()) return undefined
-    await options.pageFirstResults({
+    const result = await options.pageFirstResults({
       agent,
       signal,
       budget,
@@ -578,9 +647,15 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       step: step.step,
       oldHistoryExhausted: true,
       canCommit,
-      protectedSeqs: [...options.retainedReadSeqs(agent), ...protectedSeqs],
-      required: [],
+      protectedSeqs: [...options.retainedReadSeqs(agent), ...(recall?.protectedSeqs ?? [])],
+      required: recall?.required,
     })
+    if (result.kind === 'blocked') blocked.set(agent, 'First-result paging could not proceed (' + result.reason + ').')
+    if (result.kind !== 'paged') return undefined
+    if (!result.durable) {
+      blocked.set(agent, 'First-result pages are visible but their durability is unverified.')
+      return undefined
+    }
     const after = await measure()
     if (!signal.aborted && currentEngine(agent) === engine && after?.pricingKey === budget.pricingKey && after.inputTokens < budget.inputTokens) return after
   }
@@ -654,7 +729,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     status(agent: Agent) {
       if (!currentEngine(agent)) return 'Capacity management blocked: controlled engine unavailable.'
       const adopted = adoptions.get(agent)
-      const issue = blocked.get(agent)
+      const issue = switchErrors.get(agent) ?? blocked.get(agent)
       if (issue) return issue
       return adopted
         ? 'Capacity management ready. Latest checkpoint #' + adopted.checkpointSeq + ' (' + adopted.durability + ').'
