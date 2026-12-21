@@ -17,6 +17,26 @@ const local = () => ({
   rawOutput: [{ type: 'text' as const, text: '{"version":1,"work":"remaining confirmed work"}' }],
 })
 
+it('declines a manual selection whose omitted empty endpoint prevents a unique match', async () => {
+  await withCapacityFixture(async ({ ctx, create, model }) => {
+    const { agent } = await create('empty-capacity', capacityPresets.managed)
+    await send(agent, history)
+    model.enqueue(agent, { outcome: 'empty-max-tokens' })
+    await send(agent, 'This step leaves an empty assistant node.')
+    const engine = getEngine(ctx, agent)
+    const compile = vi.fn(local)
+    const onFailure = vi.fn()
+    engine.bindPolicy(agent, { canCommit: () => true, compile, onFailure })
+    const before = [...agent.session.surface.nodes]
+    const result = await command(ctx, agent)
+    expect(result?.result.kind).toBe('error')
+    expect(agent.session.surface.nodes).toEqual(before)
+    expect(compile).not.toHaveBeenCalled()
+    expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ kind: 'not-adopted' }))
+    expect(model.requests).toHaveLength(2)
+  }, composition)
+})
+
 function getEngine(ctx: Context, agent: Agent): ContaxisEngine {
   const engine = ctx.agentPresets.serviceFor(agent, 'compaction')
   if (!(engine instanceof ContaxisEngine)) throw new Error('Managed test engine unavailable')
