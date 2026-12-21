@@ -78,6 +78,7 @@
     "@commitlint/cli": "^21.2.3",
     "@commitlint/config-conventional": "^21.3.0",
     "@deepseek-ai/cordis": "4.2.1",
+    "@deepseek-ai/cordis-plugin-group": "1.2.1",
     "@deepseek-ai/cordis-plugin-loader": "1.2.1",
     "@deepseek-ai/dsh-agent": "0.3.0-rc.3",
     "@deepseek-ai/dsh-agent-loop": "0.3.0-rc.3",

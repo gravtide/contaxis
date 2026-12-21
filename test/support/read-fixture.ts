@@ -1,4 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis'
+import CordisGroup from '@deepseek-ai/cordis-plugin-group'
+import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
+import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
+import { ToolResultPruner } from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { FsObservation, FsTarget } from '@deepseek-ai/dsh-fs'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
@@ -6,7 +10,8 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import * as toolFs from '@deepseek-ai/dsh-tool-fs'
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import WorkingDirectoryService from '@deepseek-ai/dsh-working-directory'
-import { send, withDshFixture } from './dsh-fixture'
+import { loadContaxis, managedDefinition } from './contaxis-fixture'
+import { type DshFixture, send, withDshFixture } from './dsh-fixture'
 
 export type ReadArgs = { readonly file_path: string; readonly offset?: number; readonly limit?: number }
 
@@ -40,16 +45,67 @@ export async function mountReadFixture(ctx: Context, workspace: string, caps: Re
   return trace
 }
 
-type BaseFixture = Parameters<Parameters<typeof withDshFixture>[0]>[0]
+export interface ReadFixture extends DshFixture {
+  readonly trace: readonly ReadTrace[]
+}
 
-export async function withReadFixture(run: (fixture: BaseFixture & { readonly trace: readonly ReadTrace[] }) => Promise<void>, caps: ReadCaps = {}) {
+export async function withReadFixture(run: (fixture: ReadFixture) => Promise<void>, caps: ReadCaps = {}) {
   await withDshFixture(async (fixture) => {
     const trace = await mountReadFixture(fixture.ctx, fixture.workspace, caps)
     await run({ ...fixture, trace })
   })
 }
 
-export async function readFileThroughAgent(model: BaseFixture['model'], agent: Agent, args: ReadArgs, prompt = 'Read the file') {
+export async function readFileThroughAgent(model: DshFixture['model'], agent: Agent, args: ReadArgs, prompt = 'Read the file') {
   model.enqueue(agent, { outcome: 'tool', tool: { name: 'read', arguments: args } })
   await send(agent, prompt)
 }
+
+export const nativeReadPreset = 'fixture-native-read'
+export const controlledReadPreset = 'fixture-controlled-read'
+
+/** Register two retained, isolated compaction compositions over the same local read fixture. */
+export async function registerReadPresets(ctx: Context, { localManagement = true }: { readonly localManagement?: boolean } = {}) {
+  await loadContaxis(ctx)
+  Object.assign(ctx.loader.builtins, {
+    'fixture-group': CordisGroup,
+    'fixture-compaction': BasicCompactionEngine,
+    'fixture-tool-result-pruner': ToolResultPruner,
+  })
+  const control: PresetDefinition = {
+    id: controlledReadPreset,
+    plugins: [
+      {
+        id: 'compaction',
+        name: 'cordis:fixture-group',
+        group: true,
+        isolate: { compaction: true, toolResultPruner: true },
+        config: [{ id: 'engine', name: 'cordis:fixture-compaction', config: { auto: false } }],
+      },
+      { ...managedDefinition.plugins[0], config: { localManagement } },
+    ],
+  }
+  const native: PresetDefinition = {
+    id: nativeReadPreset,
+    plugins: [
+      {
+        id: 'compaction',
+        name: 'cordis:fixture-group',
+        group: true,
+        isolate: { compaction: true, toolResultPruner: true },
+        config: [
+          { id: 'engine', name: 'cordis:fixture-compaction', config: { auto: true } },
+          { id: 'pruner', name: 'cordis:fixture-tool-result-pruner' },
+        ],
+      },
+      ...managedDefinition.plugins,
+    ],
+  }
+  await ctx.agentPresets.register(native)
+  await ctx.agentPresets.register(control)
+}
+
+/** A complete, bounded window with a distinctive middle line and enough text for measuring savings. */
+export const readFixtureLines: readonly string[] = Array.from({ length: 64 }, (_, index) =>
+  index === 31 ? 'unique 🧭 middle' : 'Fixture record ' + String(index + 1) + ' with reproducible diagnostic information and status OK.'
+)

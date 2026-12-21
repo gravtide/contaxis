@@ -54,6 +54,7 @@ class FixtureModel extends LlmAdapter {
   async *stream({ sessionId, messages, tools }: GenerateOptions): AsyncGenerator<StreamChunk> {
     const reply = sessionId === undefined ? undefined : this.pending.get(sessionId)?.shift()
     const outcome = reply?.outcome ?? 'answer'
+    const requestNumber = this.requests.length + 1
     this.requests.push({ sessionId, messages: structuredClone(messages), toolNames: tools?.map(({ name }) => name) ?? [], outcome })
     await reply?.beforeReply?.()
 
@@ -78,7 +79,7 @@ class FixtureModel extends LlmAdapter {
         index: 0,
         block: {
           type: 'tool-call',
-          id: ToolCallId(reply?.tool?.callId ?? `fixture-${this.requests.length}`),
+          id: ToolCallId(reply?.tool?.callId ?? `fixture-${requestNumber}`),
           name: reply?.tool?.name ?? toolName,
           arguments: JSON.stringify(reply?.tool?.arguments ?? {}),
         },
@@ -124,7 +125,7 @@ function presetSetup(ctx: Context, preset: string): AgentSetup {
 export const managedPreset = 'fixture-managed'
 export const emptyPreset = 'fixture-empty'
 
-interface Fixture {
+export interface DshFixture {
   readonly ctx: Context
   readonly model: FixtureModel
   readonly workspace: string
@@ -132,7 +133,7 @@ interface Fixture {
   resume(id: SessionId, preset?: string): ReturnType<AgentRegistry['resume']>
 }
 
-export async function withDshFixture(run: (fixture: Fixture) => Promise<void>) {
+export async function withDshFixture(run: (fixture: DshFixture) => Promise<void>) {
   const ctx = new Context()
   const temp = mkdtempDisposableSync(join(tmpdir(), 'contaxis-m1-'))
   try {
