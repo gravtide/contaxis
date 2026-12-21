@@ -1,4 +1,6 @@
 import type { SourceSpan } from './sources'
+export { decisionRevisions, projectDecisionEffects } from './decision-effects'
+export type { DecisionEffect, QuestionConfirmation } from './decision-effects'
 
 /** An original text block and, when available, its verified host question attribution. */
 export interface DecisionSource {
