@@ -8,9 +8,11 @@ import { parseHandoffManifest } from '../../src/compaction/handoff'
 import ContaxisEngine, { readCompactionAdoption } from '../../src/dsh/engine'
 import { extractEvidence } from '../../src/dsh/evidence'
 import * as preset from '../../src/dsh/preset'
+import { historyToolName } from '../../src/recovery/evidence'
 import { readSessionSourceSpan } from '../../src/session/session-log'
 import { capacityPresets, withCapacityFixture } from '../support/capacity-fixture'
 import { read } from '../support/contaxis-fixture'
+import { send } from '../support/dsh-fixture'
 import type { ReadFixture } from '../support/read-fixture'
 import { readFileThroughAgent } from '../support/read-fixture'
 
@@ -21,7 +23,7 @@ const latest = 'Keep the archive on matte paper.'
 const corrected = `Correction: replace my earlier instruction "${initial}" with "${latest}".`
 const misspelled = 'Correction: replace my earlier instruction "Keep the archive on umber paper." with "Keep the archive on glossy paper.".'
 const requirement = '保留失败行及其定位，归档前必须核对来源版本。'
-const historicalLine = '回路校准失败 🧭，偏移 17 毫伏'
+const historicalLine = '回路校准失败 🧭，offset ≈ 17 mV (verify again)'
 const history = [
   initial,
   requirement,
@@ -40,7 +42,11 @@ function contents(index: number) {
   const unit = Math.floor(index / 2) + 11
   return (
     Array.from({ length: 64 }, (_, row) =>
-      row === 31 && unit === 11 ? historicalLine : `Circuit ${unit}, measurement ${row + 1}: stable reading within the recorded tolerance.`
+      row === 0 && unit === 11
+        ? 'Preflight 🧪 finished.'
+        : row === 31 && unit === 11
+          ? historicalLine
+          : `Circuit ${unit}, measurement ${row + 1}: stable reading within the recorded tolerance.`
     ).join('\r\n') + '\r\n'
   )
 }
@@ -209,6 +215,32 @@ it('replays ten bilingual read turns in three presets and preserves a rebuilt ha
       await expect(readSessionSourceSpan(restored, reference)).resolves.toBe(historicalLine)
       const restoredSources = await Promise.all(visible.map(({ seq }) => extractEvidence(restored, [seq])))
       expect(restoredSources).toEqual(evidence)
+
+      await send(reopened.agent, 'Find the original calibration line that needs review.')
+      const locatorRequest = fixture.model.requests.at(-1)
+      assert.ok(locatorRequest && locatorRequest.toolNames.includes(historyToolName))
+      const checkpointLines = locatorRequest.messages
+        .filter(({ source }) => source?.kind === 'compact-checkpoint')
+        .flatMap(({ content }) => content)
+        .flatMap((block) => (block.type === 'text' ? block.text.split('\n') : []))
+      const line = checkpointLines.find((text) => /^Tool #\d+\/\d+ .*line 32 needs review/u.test(text))
+      const locator = /^Tool #(\d+)\/(\d+) .*line 32 needs review \[(\d+),(\d+)\)/u.exec(line ?? '')
+      assert.ok(locator, 'The checkpoint must expose tool event, block, and original range')
+      expect(line).not.toContain(historicalLine)
+      const [, seq, block, from, end] = locator.map(Number)
+      const calls = fixture.model.requests.length
+      const callId = 'review-line-recall'
+      fixture.model.enqueue(reopened.agent, { outcome: 'tool', tool: { name: historyToolName, callId, arguments: { seq, block, start: from, end } } })
+      await send(reopened.agent, 'Retrieve the line using the checkpoint address.')
+      expect(fixture.model.requests).toHaveLength(calls + 2)
+      expect(fixture.model.requests.at(-1)?.messages).toContainEqual(
+        expect.objectContaining({
+          role: 'tool',
+          toolCallId: callId,
+          isError: false,
+          content: expect.arrayContaining([{ type: 'text', text: '32: ' + historicalLine }]),
+        })
+      )
     },
     { engine: ContaxisEngine, preset }
   )

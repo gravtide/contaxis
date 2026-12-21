@@ -1,5 +1,14 @@
 import { expect, it } from 'vitest'
-import { compileHandoff, handoffFormat, parseHandoffManifest, verifyHandoff, type HandoffSource } from '../../src/compaction/handoff'
+import {
+  compileHandoff,
+  handoffFormat,
+  handoffSegments,
+  packHandoff,
+  parseHandoffManifest,
+  rebuildHandoff,
+  verifyHandoff,
+  type HandoffSource,
+} from '../../src/compaction/handoff'
 
 function source(seq: number, role: HandoffSource['role'], text: string): HandoffSource {
   return { seq, block: 0, role, text, turn: seq }
@@ -182,9 +191,40 @@ it.each([
   expect(Array.from(body).slice(start, end).join('')).toBe(`4: ${rows[3]}`)
 
   const { sources, entries, required, revisions } = handoff.manifest
+  const span = entries[0].spans[5]
+  const locator = 'line 5 needs review [' + span.start + ',' + span.end + ')'
+  expect(handoff.text).toContain(locator)
+  const withoutRanges = handoff.text.replace(locator, 'line 5 needs review')
+  const previousV3 = { schema: handoffFormat, sources, entries, required, revisions, recipe: { layout: 'rebuild' } }
+  expect(verifyHandoff(withoutRanges, JSON.stringify(previousV3), [tool])).toEqual(previousV3)
+  expect(verifyHandoff(handoff.text, JSON.stringify(previousV3), [tool])).toBeUndefined()
   const legacy = { schema: 'contaxis-handoff/2', sources, entries, required, revisions }
-  const legacyText = handoff.text.replace(`line 4 reports ${rows[3]}`, 'line 4 needs review')
+  const legacyText = withoutRanges.replace('line 4 reports ' + rows[3], 'line 4 needs review')
   expect(verifyHandoff(legacyText, JSON.stringify(legacy), [tool])).toEqual(legacy)
   expect(verifyHandoff(handoff.text, JSON.stringify(legacy), [tool])).toBeUndefined()
   expect(verifyHandoff(handoff.text, handoff.rawOutput, [tool])).toEqual(handoff.manifest)
+})
+
+it.each(['pack', 'combine'] as const)('preserves the old /3 rendering alongside addressed review lines when using %s', (layout) => {
+  const row = '1: 复测失败 🧪 (offset unresolved)'
+  const prefix = '<path>./capture.txt</path>\n<type>file</type>\n<content>\n'
+  const text = prefix + row + '\n\n(End of file - total 1 lines)\n</content>'
+  const first = { ...source(5, 'tool', text), toolName: 'read', isError: false }
+  const second = { ...first, seq: 12 }
+  const original = rebuildHandoff({ sources: [first], required: [] }, 'compact')!
+  const start = Array.from(prefix).length
+  const end = start + Array.from(row).length
+  const locator = 'needs review [' + start + ',' + end + ')'
+  const legacyText = original.text.replace(locator, 'needs review')
+  const legacyJson = JSON.stringify({ ...original.manifest, recipe: { layout: 'compact' } })
+  const legacy = verifyHandoff(legacyText, legacyJson, [first])
+  if (!legacy) throw new Error('Original /3 compact recipe did not verify')
+  const fresh = compileHandoff({ sources: [second], required: [] })!
+  const segments = [...handoffSegments(legacy), ...handoffSegments(fresh.manifest).map((segment) => ({ ...segment, end: segment.end + 1 }))]
+  const packed = packHandoff([first, second], segments, layout)!
+  const freshText = layout === 'combine' ? fresh.text.slice(fresh.text.indexOf('\n') + 1) : fresh.text
+  expect(packed.text).toBe(legacyText + '\n' + freshText)
+  expect(packed.text).toContain('Tool #12/0 (read): result recorded; file "./capture.txt"; line 1 ' + locator)
+  expect(verifyHandoff(packed.text, packed.rawOutput, [first, second])).toEqual(packed.manifest)
+  expect(verifyHandoff(packed.text.replace(locator, 'needs review [0,1)'), packed.rawOutput, [first, second])).toBeUndefined()
 })
