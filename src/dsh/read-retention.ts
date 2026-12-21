@@ -82,6 +82,7 @@ export interface ReadAttempt {
 
 export interface ReadRetentionFacts {
   attempted?(reads: readonly ReadAttempt[]): void
+  observed?(event: SessionEvent, step: RequestKey | undefined, claimed: boolean): void
   accepted(event: SessionEvent<'user/message'>, request: RequestKey): void
   closed(reads: readonly { readonly call: ToolCallBlock; readonly result: Result }[], event: SessionEvent<'step/end'>): void
   ended(turn: number): void
@@ -111,6 +112,13 @@ export function createReadRetentionFold(session: Session, facts?: ReadRetentionF
     ])
   }
   function observe(event: SessionEvent): boolean {
+    const claimed =
+      event.type === 'user/message' &&
+      event.surfaceOp === 'append' &&
+      !event.sourceEventSeqs &&
+      event.data.source.kind === 'user' &&
+      step?.claims.filter((message) => message.id === event.data.id && isDeepStrictEqual(message, event.data)).length === 1
+    if (event.seq >= inherited) facts?.observed?.(event, step, claimed)
     switch (event.type) {
       case 'agent/inbox/spliced': {
         const { target, start, removedCount = 0, inserted, outcome } = event.data

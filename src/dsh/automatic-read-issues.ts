@@ -18,11 +18,16 @@ interface StagedIssue {
   readonly request: RequestKey
   readonly input: GuardedInput
   readonly authorized: () => boolean
-  readonly reasons: readonly ReadLookupIssue[]
+  readonly reasons: readonly (ReadLookupIssue | { readonly reason: 'verification-uncertain' })[]
   entered?: true
 }
 
-function formatIssue({ target: { path, first, last }, reason }: ReadLookupIssue): string {
+function formatIssue(issue: StagedIssue['reasons'][number]): string {
+  if (issue.reason === 'verification-uncertain') return 'The current verification basis needs confirmation.'
+  const {
+    target: { path, first, last },
+    reason,
+  } = issue
   const lines = first === last ? 'line ' + first : 'lines ' + first + '–' + last
   return 'First read of ' + JSON.stringify(path) + ', ' + lines + '. ' + reasons[reason]
 }
