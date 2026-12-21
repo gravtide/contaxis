@@ -1,14 +1,23 @@
-import type { Context } from '@deepseek-ai/cordis'
+import type { Context, Plugin } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import { z } from 'zod'
 import type { ContaxisObserver } from './observer'
+import { localManagementStatus, type LocalManagementStatus } from './ownership'
 
 export const name = 'contaxis-preset'
 export const inject = ['contaxisHost', 'commands']
 
-type ReadView = ReturnType<ContaxisObserver['read']>
+interface PresetConfig {
+  readonly localManagement?: boolean
+}
 
+export const Config: NonNullable<Plugin.Base<PresetConfig>['Config']> = z
+  .object({ localManagement: z.boolean().default(false) })
+  .default({ localManagement: false })
+
+type ReadView = ReturnType<ContaxisObserver['read']>
 function estimateTokens(agent: Agent, meter: TokenMeter | undefined): number | 'unknown' {
   try {
     return meter?.measure(agent.session).totalTokens ?? 'unknown'
@@ -17,11 +26,12 @@ function estimateTokens(agent: Agent, meter: TokenMeter | undefined): number | '
   }
 }
 
-function formatStatus(agent: Agent, view: ReadView, tokens: number | 'unknown'): string {
+function formatStatus(agent: Agent, view: ReadView, tokens: number | 'unknown', localManagement: LocalManagementStatus): string {
   const { snapshot, requests, attempts, returned, failed, cancelled, unknown, unmapped, latest } = view
   const available = snapshot && !snapshot.uncertain
   return [
     `Contaxis active. Agent ${agent.status}. Estimated tokens ${tokens}.`,
+    `Local management ${localManagement}.`,
     `Visible nodes ${available ? snapshot.visible.length : 'unknown'}. Adopted replacements ${available ? snapshot.replacements : 'unknown'}.`,
     `Requests ${requests}, attempts ${attempts}, returned ${returned}, failed ${failed}, cancelled ${cancelled}, outcome unknown ${unknown}.`,
     `Presented nodes this runtime ${view.presented.size}. Returned attempts with unknown range ${unmapped}.`,
@@ -54,7 +64,7 @@ function formatInspect(view: ReadView): string {
   return [`Visible nodes ${nodes.length} of ${snapshot.visible.length} at revision ${snapshot.revision}.`, ...rows].join('\n')
 }
 
-export function apply(ctx: Context): void {
+export function apply(ctx: Context, config: PresetConfig = {}): void {
   const host = ctx.contaxisHost
   const preset = host.attachPreset()
   ctx.effect(() => preset.dispose)
@@ -80,7 +90,10 @@ export function apply(ctx: Context): void {
       const view = host.read(agent.session)
       return {
         kind: 'success',
-        text: action === 'status' ? formatStatus(agent, view, estimateTokens(agent, ctx.get('tokenMeter'))) : formatInspect(view),
+        text:
+          action === 'status'
+            ? formatStatus(agent, view, estimateTokens(agent, ctx.get('tokenMeter')), localManagementStatus(ctx, agent, config.localManagement === true))
+            : formatInspect(view),
       }
     },
   })
