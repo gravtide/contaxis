@@ -23,9 +23,11 @@ node scripts/managed-preset.mjs - < path/to/standard.patch.yml
 
 ## 安装、升级与回退
 
-`plugin_manager` 的 `install_bundle` 以目录为 `target` 时使用 `link:`，不会复制文件。必须先把 `.cache/contaxis-managed/` 复制到一个长期保留的版本目录，再把这个版本目录的绝对路径作为 `target` 安装；不要直接安装 `.cache/contaxis-managed/`，也不要删除或覆盖已安装的版本目录。安装与升级前保留原主包和预设 ID `contaxis-managed`；生成器本身不执行安装，也不声明会触发额外依赖安装的依赖项。
+1. 在同一 profile 中先用 `plugin_manager` 的 `install_bundle` 安装提供 `dsh-contaxis/engine` 和 `dsh-contaxis/preset` 的主包。`target` 填本地主包 `.tgz` 的绝对路径。
+2. 把生成的 `.cache/contaxis-managed/` 复制到长期保留的版本目录，再把该目录的绝对路径作为 `target` 安装。DSH 通过 `link:` 引用整个目录，使用期间须保留该目录及两个文件。
+3. 按提示重启后，新建会话并在发送首条消息前选择 **Contaxis Managed**。执行 `/contaxis status`，确认显示 `Local management ready.` 和 `Capacity management ready.`。
 
-同名 bundle 直接安装新目录会返回 `already-installed`。升级前先留存新旧两套稳定目录、原主包及预设 ID；任务空闲后，用 `remove_bundle` 仅移除配套预设 bundle，再用 `install_bundle` 安装新目录。主包同名同版也应走已验证的宿主更新流程。回退采用相同步骤。
+升级前先留存新旧两套版本目录和配套主包。若直接安装新目录返回 `already-installed`，等任务空闲后用 `remove_bundle` 仅移除配套预设 bundle，再用 `install_bundle` 安装新目录。主包同名同版替换时，可在桌面退出后通过桌面版 DSH CLI 运行 `dsh plugin --profile desktop add "file:D:/path/new.tgz" --offline --ignore-scripts`。回退时换回原主包和原预设目录。
 
 按提示重启后，检查 bundle 已激活，运行 `/contaxis status` 确认本地管理与容量管理均为 ready，并冷重开原受管会话；回退后同样检查。Standard 是新会话的退路。受管会话冷重开需要相同预设 ID `contaxis-managed` 且配套引擎 `dsh-contaxis/engine` 可用。`Unknown agent preset: contaxis-managed` 仅表示预设缺失；若预设已注册但引擎状态为 `never started`，应检查预设诊断。
 
