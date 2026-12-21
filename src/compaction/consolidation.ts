@@ -1,3 +1,4 @@
+import { projectDecisionEffects } from '../session/decisions'
 import type { SourceSpan } from '../session/sources'
 import {
   compileHandoff,
@@ -6,6 +7,8 @@ import {
   handoffSourceKey,
   packHandoff,
   rebuildHandoff,
+  sameHandoffEffects,
+  sameHandoffQuestionStates,
   sameHandoffRevisions,
   verifyHandoff,
   type CompiledHandoff,
@@ -74,10 +77,21 @@ export function canSeparateHandoffSources(exiting: readonly HandoffSource[], ret
     const reply = timeline.settled.get(call)
     if (reply && crosses(pending, reply)) return false
   }
-  return !handoffRevisions(
-    scope.filter((source) => !source.question),
-    false
-  ).revisions.some(({ previous, current }) => crosses(previous, current))
+  if (handoffRevisions(scope, false).revisions.some(({ previous, current }) => crosses(previous, current))) return false
+  const full = projectDecisionEffects(scope, true)
+  if (full.effects.some((effect) => 'endedBy' in effect && crosses(effect.value, effect.endedBy))) return false
+  const prior = projectDecisionEffects(exiting, true)
+  if (
+    !sameHandoffEffects(
+      prior.effects,
+      full.effects.filter(({ value }) => exitingKeys.has(handoffSourceKey(value)))
+    )
+  )
+    return false
+  return sameHandoffQuestionStates(
+    prior.questions,
+    full.questions.filter(({ source }) => exitingKeys.has(handoffSourceKey(source)))
+  )
 }
 
 /** Ordered choices for one newly exiting region. All content is replayed from original blocks. */
@@ -105,22 +119,30 @@ export function* consolidateHandoffs(
     const reply = timeline.settled.get(call)
     return reply && !freshSources.has(pending) && freshSources.has(reply)
   })
-  const sourceKeys = new Set(sources.map(handoffSourceKey))
-  const revisions = handoffRevisions(before.filter((source) => !source.question)).revisions.filter(({ previous }) => sourceKeys.has(handoffSourceKey(previous)))
   if (!fresh.length && required.length) return
-  // A checkpoint's recipe must survive on its own original sources. A later,
-  // retained correction may block the cut but cannot serve as durable evidence for it.
-  if (revisions.some(({ current }) => !sourceKeys.has(handoffSourceKey(current)))) return
-
+  const projection = projectDecisionEffects(sources, true)
+  const { revisions } = projection
   const segment = compileHandoff({ sources: fresh, required })
   if (fresh.length && !segment) return
   const local = [...prior.map(({ manifest }) => manifest), ...(segment ? [segment.manifest] : [])]
+  const localQuestions = []
+  let start = 0
+  for (const manifest of local) {
+    const end = start + manifest.sources.length
+    localQuestions.push(...projectDecisionEffects(sources.slice(start, end), true).questions)
+    start = end
+  }
   const canReuse =
     !hasCrossSegmentReply &&
     sameHandoffRevisions(
       revisions,
       local.flatMap(({ revisions }) => revisions)
-    )
+    ) &&
+    sameHandoffEffects(
+      projection.effects,
+      local.flatMap((manifest) => ('effects' in manifest ? manifest.effects : []))
+    ) &&
+    sameHandoffQuestionStates(projection.questions, localQuestions)
   if (canReuse && segment) yield { kind: 'append', value: segment }
   const rendered = new Set<string>()
   if (canReuse && local.length >= 2) {

@@ -164,7 +164,13 @@ export function questionTimeline(sources: readonly HandoffSource[]) {
   return { evidenceBySource, pending, settled }
 }
 
-export function renderQuestion(source: HandoffSource, evidence: VerifiedQuestion, quote: (text: string) => string, settled?: HandoffSource): string {
+export function renderQuestion(
+  source: HandoffSource,
+  evidence: VerifiedQuestion,
+  quote: (text: string) => string,
+  settled?: HandoffSource,
+  ambiguous: ReadonlySet<string> = new Set()
+): string {
   const { callSeq, resultSeq } = evidence
   const key = `#${source.seq}/${source.block}`
   if (settled) return `Question result ${key} (call #${callSeq}): pending at this result; late reply recorded at #${settled.seq}/${settled.block}.`
@@ -181,7 +187,7 @@ export function renderQuestion(source: HandoffSource, evidence: VerifiedQuestion
       const leading = `Question #${callSeq} ${quote(item.id)} (${origin}): model asked ${prompt}`
       if (!('answer' in item)) {
         const options = item.options?.map(({ label, description }) => (description === undefined ? quote(label) : `${quote(label)} (${quote(description)})`))
-        const offered = options?.length ? `; model offered [${options.join(', ')}]` : ''
+        const offered = options?.length ? `; model offered [${options.join(', ')}]${item.multiSelect ? ' (multiple choices allowed)' : ''}` : ''
         return `${leading}${offered}; awaiting a reply when the foreground wait ended. Later replies count at admission.`
       }
       if (item.answer.state === 'skipped') return `${leading}; user skipped this question.`
@@ -191,7 +197,7 @@ export function renderQuestion(source: HandoffSource, evidence: VerifiedQuestion
       })
       const choice = selected.length ? `; user selected [${selected.join(', ')}]` : ''
       const custom = item.answer.custom === undefined ? '' : `; user supplied ${quote(item.answer.custom)}`
-      return `${leading}${choice}${custom}.`
+      return `${leading}${choice}${custom}.${ambiguous.has(item.id) ? ' Current applicability needs verification.' : ''}`
     })
     .join('\n')
 }
