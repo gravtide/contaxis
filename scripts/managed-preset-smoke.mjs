@@ -1,29 +1,42 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { evaluatePluginCompatibility, getDshRuntimeVersion, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
-import { PACKAGE_NAME, PACKAGE_VERSION, PRESET_ID, PRESET_ROW_ID, STANDARD_PATCH_SHA256 } from './managed-preset.mjs'
+import { loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
+import {
+  BUNDLE_PATCH_PATH,
+  DSH_VERSION,
+  MANAGED_PATCH_SHA256,
+  PACKAGE_NAME,
+  PRESET_ID,
+  PRESET_NAME,
+  PRESET_ROW_ID,
+  STANDARD_PATCH_BYTES,
+  STANDARD_PATCH_SHA256,
+  STANDARD_SAMPLE_PATH,
+  buildBundlePatch,
+  buildManagedPresetPatch,
+} from './managed-preset.mjs'
 
-const USAGE = 'Usage: node scripts/managed-preset-smoke.mjs <path/to/standard.patch.yml>\n'
-const sampleArgs = process.argv.slice(2)
-if (sampleArgs.length !== 1) {
+const USAGE = 'No arguments. Reads the embedded DSH 0.3.0-rc.3 Standard sample and verifies the committed bundle patch.\n'
+if (process.argv.slice(2).length !== 0) {
   process.stderr.write(USAGE)
   process.exit(1)
 }
 
-// The caller supplies the real DSH 0.3.0-rc.3 Standard patch. Read it without
-// writing to that path and pin its identity before copying it into temp workspaces.
-const STANDARD_PATCH = readFileSync(sampleArgs[0], 'utf8').replaceAll('\r\n', '\n')
+const SAMPLE = readFileSync(STANDARD_SAMPLE_PATH)
+const STANDARD_PATCH = SAMPLE.toString('utf8').replaceAll('\r\n', '\n')
+assert.equal(SAMPLE.toString('utf8').includes('\r'), false, 'The embedded sample must use LF line endings')
+assert.equal(Buffer.byteLength(STANDARD_PATCH, 'utf8'), STANDARD_PATCH_BYTES)
 assert.equal(
   createHash('sha256').update(STANDARD_PATCH, 'utf8').digest('hex'),
   STANDARD_PATCH_SHA256,
-  'The supplied file is not the verified DSH 0.3.0-rc.3 Standard patch'
+  'The embedded file is not the verified DSH ' + DSH_VERSION + ' Standard patch'
 )
-assert.equal(Buffer.byteLength(STANDARD_PATCH, 'utf8'), 7247)
+assert.equal(DSH_VERSION, '0.3.0-rc.3')
 
 const generatorScript = fileURLToPath(new URL('./managed-preset.mjs', import.meta.url))
 const roots = []
@@ -33,11 +46,14 @@ function workspace() {
   roots.push(root)
   mkdirSync(join(root, 'scripts'))
   copyFileSync(generatorScript, join(root, 'scripts', 'managed-preset.mjs'))
+  const sample = join(root, 'third_party', 'deepseek-harness', DSH_VERSION, 'standard.patch.yml')
+  mkdirSync(dirname(sample), { recursive: true })
+  writeFileSync(sample, SAMPLE)
   return root
 }
 
-function outputDirectory(root) {
-  return join(root, '.cache', 'contaxis-managed')
+function bundlePatchFile(root) {
+  return join(root, 'cordis.patch.yml')
 }
 
 function runGenerator(root, args = [], input) {
@@ -75,53 +91,41 @@ function walkRows(rows, visit) {
 }
 
 try {
-  const root = workspace()
-  const output = outputDirectory(root)
-  const source = join(root, 'standard.patch.yml')
-  writeFileSync(source, STANDARD_PATCH)
+  const derived = buildManagedPresetPatch(SAMPLE)
+  const bundle = buildBundlePatch(SAMPLE)
+  assert.equal(
+    createHash('sha256').update(derived, 'utf8').digest('hex'),
+    MANAGED_PATCH_SHA256,
+    'The derived preset declaration must stay the verified M5-A artifact'
+  )
+  assert.equal(readFileSync(BUNDLE_PATCH_PATH, 'utf8'), bundle, 'cordis.patch.yml must match the embedded sample and generator')
+  assert.equal(createHash('sha256').update(bundle, 'utf8').digest('hex'), '7982ada09b1f2d1f72bf80c14be0bced495442d2aa969eb33bbd4a81fd56dd05')
+  assert(!bundle.includes('workspace:'), 'The bundle patch must not contain workspace references')
+  assert(!/dsh-blackhole|D:\/Code|\/Users\/|C:\\\\Users/u.test(bundle), 'The bundle patch must stay free of local paths and research trees')
 
-  succeeded(runGenerator(root, [], STANDARD_PATCH), 'stdin generation')
-  assert.deepEqual(readdirSync(output).sort(), ['cordis.patch.yml', 'package.json'])
-  const patchBytes = readFileSync(join(output, 'cordis.patch.yml'))
-  const manifestBytes = readFileSync(join(output, 'package.json'))
-  const patchText = patchBytes.toString('utf8')
-  const manifestText = manifestBytes.toString('utf8')
-
-  const manifest = JSON.parse(manifestText)
-  assert.deepEqual(manifest, {
-    name: PACKAGE_NAME,
-    version: PACKAGE_VERSION,
-    private: true,
-    type: 'module',
-    engines: { dsh: '0.3.0-rc.3' },
-    dsh: { bundle: { patch: './cordis.patch.yml' } },
-  })
-  assert.equal(manifest.engines.dsh, '0.3.0-rc.3', 'The manifest must pin the exact DSH version')
-  assert.equal(manifestText, JSON.stringify(manifest, null, 2) + '\n')
-  assert.equal(getDshRuntimeVersion(), manifest.engines.dsh, 'The installed DSH runtime must be the pinned version')
-  assert.equal(evaluatePluginCompatibility(manifest), undefined, 'DSH 0.3.0-rc.3 must accept the generated manifest')
-  for (const runtime of ['0.3.0-rc.4', '0.3.0', '0.4.0']) {
-    assert.deepEqual(
-      evaluatePluginCompatibility(manifest, {}, runtime)?.requirements,
-      { 'engines.dsh': manifest.engines.dsh },
-      `DSH ${runtime} must reject the generated manifest`
-    )
-  }
-
-  const originalPatches = loadOverlayPatches('managed-preset-smoke', source)
-  const generatedPatches = loadOverlayPatches('managed-preset-smoke', join(output, 'cordis.patch.yml'))
+  const originalPatches = loadOverlayPatches('managed-preset-smoke', STANDARD_SAMPLE_PATH)
   assert.equal(originalPatches.length, 1)
-  assert.equal(generatedPatches.length, 1)
-  assert.deepEqual(Object.keys(generatedPatches[0]), ['insert'])
+  assert.deepEqual(Object.keys(originalPatches[0]), ['insert'])
   assert.equal(originalPatches[0].insert.length, 1)
-  assert.equal(generatedPatches[0].insert.length, 1)
-
   const originalDeclaration = originalPatches[0].insert[0]
+  assert.equal(originalDeclaration.config.id, 'standard')
+  assert.equal(originalDeclaration.config.order, 1)
+
+  const bundlePatches = loadOverlayPatches('managed-preset-smoke', BUNDLE_PATCH_PATH)
+  assert.equal(bundlePatches.length, 2)
+  assert.deepEqual(
+    bundlePatches.map((patch) => Object.keys(patch)),
+    [['insert'], ['insert']]
+  )
+  assert.deepEqual(bundlePatches[0], { insert: [{ id: 'contaxis', name: PACKAGE_NAME }] }, 'The original Contaxis host entry must stay first')
+
+  const generatedPatches = [bundlePatches[1]]
+  assert.equal(generatedPatches[0].insert.length, 1)
   const generatedDeclaration = generatedPatches[0].insert[0]
   assert.equal(generatedDeclaration.id, PRESET_ROW_ID)
   assert.equal(generatedDeclaration.name, originalDeclaration.name)
   assert.equal(generatedDeclaration.config.id, PRESET_ID)
-  assert.equal(generatedDeclaration.config.name, 'Contaxis Managed')
+  assert.equal(generatedDeclaration.config.name, PRESET_NAME)
   assert.equal(generatedDeclaration.config.order, originalDeclaration.config.order)
   assert.equal('description' in generatedDeclaration.config, 'description' in originalDeclaration.config)
   assert.deepEqual(Object.keys(generatedDeclaration.config), ['id', 'name', 'order', 'plugins'])
@@ -185,31 +189,36 @@ try {
     collectJsExpressions(originalPlugins).sort(),
     'Loader expressions must remain inert AST values'
   )
-  assert.equal((patchText.match(/!!js\b/g) ?? []).length, (STANDARD_PATCH.match(/!!js\b/g) ?? []).length, 'The serialized patch must keep every !!js scalar')
+  assert.equal((derived.match(/!!js\b/g) ?? []).length, (STANDARD_PATCH.match(/!!js\b/g) ?? []).length, 'The serialized patch must keep every !!js scalar')
   const expressionLines = (text) => text.split('\n').filter((line) => line.includes('!!js'))
-  assert.deepEqual(expressionLines(patchText), expressionLines(STANDARD_PATCH))
+  assert.deepEqual(expressionLines(derived), expressionLines(STANDARD_PATCH))
 
-  const again = runGenerator(root, [source])
-  succeeded(again, 'idempotent path generation')
+  const root = workspace()
+  failed(runGenerator(root, ['--check']), 'check must report a missing generated patch', /out of date/u)
+  succeeded(runGenerator(root), 'initial generation')
+  assert.equal(readFileSync(bundlePatchFile(root), 'utf8'), bundle)
+  const again = runGenerator(root)
+  succeeded(again, 'idempotent generation')
   assert.match(again.stdout, /already up to date/u)
-  assert.deepEqual(readFileSync(join(output, 'cordis.patch.yml')), patchBytes)
-  assert.deepEqual(readFileSync(join(output, 'package.json')), manifestBytes)
-  assert.deepEqual(readdirSync(output).sort(), ['cordis.patch.yml', 'package.json'])
+  succeeded(runGenerator(root, ['--check']), 'checked generation')
+  assert.equal(readFileSync(bundlePatchFile(root), 'utf8'), bundle)
 
   const crlfRoot = workspace()
-  succeeded(runGenerator(crlfRoot, [], STANDARD_PATCH.replaceAll('\n', '\r\n')), 'CRLF transport variant')
-  assert.deepEqual(readFileSync(join(outputDirectory(crlfRoot), 'cordis.patch.yml')), patchBytes)
+  succeeded(runGenerator(crlfRoot, ['-'], STANDARD_PATCH.replaceAll('\n', '\r\n')), 'CRLF transport variant')
+  assert.equal(readFileSync(bundlePatchFile(crlfRoot), 'utf8'), bundle)
 
   const help = runGenerator(root, ['--help'])
   succeeded(help, 'help')
   assert.match(help.stdout, /^Usage: node scripts\/managed-preset\.mjs/u)
-  failed(runGenerator(root, ['one', 'two']), 'too many arguments')
+  failed(runGenerator(root, ['one', 'two']), 'too many arguments', /expected at most one Standard patch path/u)
+  failed(runGenerator(root, ['--unknown']), 'unknown options', /unknown option/u)
 
   const rejectedRoot = workspace()
   const rejects = [
     ['malformed YAML', '[\n'],
     ['empty composition', '[]\n'],
     ['truncated source', STANDARD_PATCH.slice(0, 200)],
+    ['lone CR line endings', STANDARD_PATCH.replaceAll('\n', '\r')],
     [
       'duplicate plugin id',
       STANDARD_PATCH.replace('          - id: tool-fs\n', "          - id: tool-fs\n            name: '@deepseek-ai/dsh-tool-fs'\n          - id: tool-fs\n"),
@@ -230,53 +239,15 @@ try {
     ],
   ]
   for (const [label, input] of rejects) {
-    failed(runGenerator(rejectedRoot, [], input), label, /managed-preset: refusing Standard patch/u)
-    assert.equal(existsSync(outputDirectory(rejectedRoot)), false, label)
+    const expected = label === 'lone CR line endings' ? /refusing lone CR line endings/u : /managed-preset: refusing Standard patch/u
+    failed(runGenerator(rejectedRoot, ['-'], input), label, expected)
+    assert.equal(existsSync(bundlePatchFile(rejectedRoot)), false, label)
   }
 
-  const userFileRoot = workspace()
-  const userFileOutput = outputDirectory(userFileRoot)
-  mkdirSync(userFileOutput, { recursive: true })
-  writeFileSync(join(userFileOutput, 'keep.txt'), 'user-owned\n')
-  failed(runGenerator(userFileRoot, [], STANDARD_PATCH), 'refuse an extra user file', /refusing to overwrite/u)
-  assert.deepEqual(readdirSync(userFileOutput), ['keep.txt'])
-  assert.equal(readFileSync(join(userFileOutput, 'keep.txt'), 'utf8'), 'user-owned\n')
-
-  const conflictingRoot = workspace()
-  const conflictingOutput = outputDirectory(conflictingRoot)
-  mkdirSync(conflictingOutput, { recursive: true })
-  writeFileSync(join(conflictingOutput, 'package.json'), '{"user":true}\n')
-  failed(runGenerator(conflictingRoot, [], STANDARD_PATCH), 'refuse a conflicting generated file', /refusing to overwrite/u)
-  assert.deepEqual(readdirSync(conflictingOutput), ['package.json'])
-  assert.equal(readFileSync(join(conflictingOutput, 'package.json'), 'utf8'), '{"user":true}\n')
-
-  const mismatchedRoot = workspace()
-  const mismatchedOutput = outputDirectory(mismatchedRoot)
-  mkdirSync(mismatchedOutput, { recursive: true })
-  writeFileSync(join(mismatchedOutput, 'cordis.patch.yml'), 'user-owned patch\n')
-  writeFileSync(join(mismatchedOutput, 'package.json'), manifestBytes)
-  failed(runGenerator(mismatchedRoot, [], STANDARD_PATCH), 'refuse a differing generated file', /refusing to overwrite/u)
-  assert.deepEqual(readdirSync(mismatchedOutput).sort(), ['cordis.patch.yml', 'package.json'])
-  assert.equal(readFileSync(join(mismatchedOutput, 'cordis.patch.yml'), 'utf8'), 'user-owned patch\n')
-  assert.deepEqual(readFileSync(join(mismatchedOutput, 'package.json')), manifestBytes)
-
-  const cacheFileRoot = workspace()
-  writeFileSync(join(cacheFileRoot, '.cache'), 'not a directory\n')
-  failed(runGenerator(cacheFileRoot, [], STANDARD_PATCH), 'refuse a non-directory cache')
-  assert.equal(readFileSync(join(cacheFileRoot, '.cache'), 'utf8'), 'not a directory\n')
-
-  const targetFileRoot = workspace()
-  const targetFile = outputDirectory(targetFileRoot)
-  mkdirSync(join(targetFileRoot, '.cache'))
-  writeFileSync(targetFile, 'user-owned target\n')
-  failed(runGenerator(targetFileRoot, [], STANDARD_PATCH), 'refuse a non-directory output target')
-  assert.equal(readFileSync(targetFile, 'utf8'), 'user-owned target\n')
-
-  const emptyTargetRoot = workspace()
-  const emptyTarget = outputDirectory(emptyTargetRoot)
-  mkdirSync(emptyTarget, { recursive: true })
-  succeeded(runGenerator(emptyTargetRoot, [], STANDARD_PATCH), 'empty target generation')
-  assert.deepEqual(readdirSync(emptyTarget).sort(), ['cordis.patch.yml', 'package.json'])
+  const unsafeRoot = workspace()
+  mkdirSync(bundlePatchFile(unsafeRoot))
+  failed(runGenerator(unsafeRoot), 'refuse a non-file bundle patch target', /refusing unsafe bundle patch target/u)
+  assert.equal(existsSync(bundlePatchFile(unsafeRoot)), true)
 } finally {
   for (const root of roots) rmSync(root, { recursive: true, force: true })
 }

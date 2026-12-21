@@ -1,7 +1,7 @@
 {
   "name": "dsh-contaxis",
   "version": "0.0.0",
-  "description": "Adaptive context management for AI agents in DeepSeek Harness.",
+  "description": "Managed context for DeepSeek Harness with exact historical recall and local, pressure-aware compaction.",
   "type": "module",
   "author": "yangxu52",
   "license": "Apache-2.0",
@@ -42,6 +42,11 @@
     "dist",
     "cordis.patch.yml",
     "locale/*.json",
+    "docs",
+    "third_party",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
     "icon.svg",
     "CHANGELOG.md"
   ],
@@ -52,7 +57,7 @@
   },
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
-    "dsh": "^0.3.0-rc.3"
+    "dsh": "0.3.0-rc.3"
   },
   "packageManager": "pnpm@12.30.1",
   "scripts": {
@@ -65,12 +70,15 @@
     "lint:fix": "eslint . --fix --cache",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
+    "managed-preset": "node scripts/managed-preset.mjs",
+    "managed-preset:check": "node scripts/managed-preset.mjs --check",
+    "test:managed-preset": "node scripts/managed-preset-smoke.mjs",
     "test": "vitest run",
     "test:unit": "vitest run --project unit",
     "test:contract": "vitest run --project contract",
     "test:integration": "vitest run --project integration",
     "test:tarball": "pnpm pack --out .cache/dsh-contaxis.tgz && node scripts/tarball-smoke.mjs && node scripts/capacity-smoke.mjs && node scripts/memory-smoke.mjs && node scripts/recovery-smoke.mjs --b2",
-    "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test && pnpm test:tarball",
+    "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm run managed-preset:check && pnpm run test:managed-preset && pnpm test && pnpm test:tarball",
     "release": "commit-and-tag-version --path . -t dsh-contaxis@",
     "prepare": "husky"
   },

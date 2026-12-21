@@ -56,5 +56,11 @@ jobs:
       - name: Check formatting
         run: pnpm run format:check
 
+      - name: Verify managed preset generation
+        run: pnpm run managed-preset:check
+
+      - name: Run managed preset smoke test
+        run: pnpm run test:managed-preset
+
       - name: Build and smoke the packed bundle
         run: pnpm run test:tarball

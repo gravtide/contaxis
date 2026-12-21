@@ -43,6 +43,53 @@ function verifyDeclarations(root, capacity = false) {
   })
 }
 
+function rows(plugins, found = []) {
+  for (const row of plugins) {
+    found.push(row)
+    if (row.group && Array.isArray(row.config)) rows(row.config, found)
+  }
+  return found
+}
+
+function verifyManagedDeclaration(patches) {
+  assert.equal(patches.length, 2, 'The bundle patch must carry the host entry and one managed preset declaration')
+  assert.deepEqual(patches[0], { insert: [{ id: 'contaxis', name: manifest.name }] })
+  assert.equal(patches[1].insert.length, 1)
+  const declaration = patches[1].insert[0]
+  assert.equal(declaration.id, 'preset-contaxis-managed')
+  assert.equal(declaration.name, '@deepseek-ai/dsh-agent-preset')
+  assert.equal(declaration.config.id, 'contaxis-managed')
+  assert.equal(declaration.config.name, 'Contaxis Managed')
+  assert.equal(declaration.config.order, 1)
+  assert.equal('description' in declaration.config, false)
+  const plugins = declaration.config.plugins
+  const all = rows(plugins)
+  assert.equal(all.filter((row) => row.name === manifest.name + '/engine').length, 1)
+  assert.equal(all.filter((row) => row.name === manifest.name + '/preset').length, 1)
+  assert.equal(
+    all.some((row) => row.id === 'tool-result-pruner' || row.name === '@deepseek-ai/dsh-compaction-tool-result-pruner'),
+    false
+  )
+  assert.equal(
+    all.some((row) => row.name === '@deepseek-ai/dsh-compaction-basic'),
+    false
+  )
+  const compaction = plugins.find((row) => row.id === 'compaction')
+  assert.deepEqual(compaction.isolate, { compaction: true, toolResultPruner: true })
+  assert.deepEqual(
+    compaction.config.map((row) => row.id),
+    ['compaction-basic', 'command-compact']
+  )
+  assert.equal(compaction.config[0].name, manifest.name + '/engine')
+  assert.deepEqual(compaction.config[0].config, { auto: false })
+  assert.equal(compaction.config[1].name, '@deepseek-ai/dsh-command-compact')
+  assert.deepEqual(plugins.at(-1), {
+    id: 'contaxis',
+    name: manifest.name + '/preset',
+    config: { localManagement: true, capacityManagement: true },
+  })
+}
+
 async function verifyComposition(root, patches, enablePreset, capacity = false) {
   const configPath = join(root, capacity ? 'capacity.cordis.yml' : enablePreset ? 'managed.cordis.yml' : 'cordis.yml')
   const entries = [...hostServices]
@@ -114,17 +161,33 @@ try {
   assert.deepEqual(loaded.skippedBundles, [])
   assert.equal(loaded.layers.length, 1)
   const [layer] = loaded.layers
-  assert.deepEqual(layer.patches, [{ insert: [{ id: 'contaxis', name: manifest.name }] }])
+  verifyManagedDeclaration(layer.patches)
   const packed = JSON.parse(readFileSync(join(layer.packageDir, 'package.json'), 'utf8'))
   assert.equal(packed.name, manifest.name)
   assert.equal(packed.version, manifest.version)
+  assert.equal(packed.engines.dsh, '0.3.0-rc.3')
   assert.equal(packed.main, './dist/index.js')
   assert.equal(packed.types, './dist/index.d.ts')
   assert.deepEqual(packed.exports, manifest.exports)
   assert.deepEqual(packed.peerDependencies, manifest.peerDependencies)
   assert.deepEqual(packed.peerDependenciesMeta, manifest.peerDependenciesMeta)
   assert(!JSON.stringify(packed).includes('workspace:'))
-  for (const file of ['README.md', 'CHANGELOG.md', 'LICENSE', packed.types, packed.exports['./preset'].types, packed.exports['./engine'].types]) {
+  for (const file of [
+    'README.md',
+    'CHANGELOG.md',
+    'LICENSE',
+    'THIRD_PARTY_NOTICES.md',
+    'docs/managed-preset.md',
+    'third_party/deepseek-harness/LICENSE',
+    'third_party/deepseek-harness/NOTICE.md',
+    'third_party/deepseek-harness/0.3.0-rc.3/standard.patch.yml',
+    'locale/en.json',
+    'locale/zh.json',
+    'icon.svg',
+    packed.types,
+    packed.exports['./preset'].types,
+    packed.exports['./engine'].types,
+  ]) {
     assert(existsSync(join(layer.packageDir, file)), 'Missing from tarball: ' + file)
   }
 
@@ -135,6 +198,8 @@ try {
     assert.equal(hostMeta.title[locale], 'Contaxis')
     assert(hostMeta.description[locale]?.length > 0)
   }
+  assert.match(hostMeta.description.en, /Contaxis Managed/u)
+  assert.match(hostMeta.description.zh, /Contaxis Managed|受管/u)
   assert.deepEqual(readPluginMeta(presetName, baseUrl), hostMeta)
   const resolvePackedEntry = (name, file) => {
     const entry = realpathSync(resolvePluginResource(name, baseUrl))
@@ -154,8 +219,12 @@ try {
   const requiredPeers = peers.filter((name) => !optionalPeers.includes(name))
   linkHostPackages(root, [...requiredPeers, ...hostServices.map(({ name }) => name), '@types/node'])
   verifyDeclarations(root)
-  await verifyComposition(root, layer.patches, false)
-  await verifyComposition(root, layer.patches, true)
+  // The Standard preset's DSH-provided plugins are not all installed in this
+  // source-tree consumer. Its declaration is asserted above; boot the host
+  // entry and the explicit preset/engine compositions below.
+  const hostPatches = [layer.patches[0]]
+  await verifyComposition(root, hostPatches, false)
+  await verifyComposition(root, hostPatches, true)
 
   linkHostPackages(
     root,
@@ -170,7 +239,7 @@ try {
   }
 
   verifyDeclarations(root, true)
-  await verifyComposition(root, layer.patches, true, true)
+  await verifyComposition(root, hostPatches, true, true)
   process.stdout.write('DSH bundle smoke test passed for ' + packed.name + '@' + packed.version + '\n')
 } finally {
   consumer.remove()
