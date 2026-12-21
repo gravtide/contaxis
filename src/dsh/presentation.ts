@@ -18,16 +18,21 @@ export function matchRequest(session: Session, snapshot: SessionSnapshot, reques
   if (messages.length !== request.messages.length) return undefined
 
   const matched: VisibleMessage[] = []
+  let index = 0
   for (const node of snapshot.visible) {
     if (node.empty) continue
-    const index = matched.length
     const message = messages[index]
     if (message?.role !== node.role || message.id !== node.messageId || !isDeepStrictEqual(message, request.messages[index])) {
       return undefined
     }
+    index++
+    // The route can filter whole developer nodes after this hook. Attachments can also become placeholder text.
+    if (message.role === 'developer') continue
+    const hasAttachment = message.content.some(({ type }) => type === 'file' || type === 'image')
+    if (hasAttachment && !message.content.some((block) => block.type === 'text' && block.text.length > 0)) continue
     matched.push({ node, message })
   }
-  if (matched.length === messages.length) return matched
+  if (index === messages.length) return matched
 }
 
 export interface TextCoverage {

@@ -1,6 +1,13 @@
 import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
-import { createAssistantMessage, createSystemMessage, createToolResultMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
+import {
+  createAssistantMessage,
+  createDeveloperMessage,
+  createSystemMessage,
+  createToolResultMessage,
+  createUserMessage,
+  ToolCallId,
+} from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { deriveEventMessage, SESSION_FORMAT_VERSION, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionEventMap, SessionHeader, SurfaceOp } from '@deepseek-ai/dsh-session'
 import { foldSurface } from '@deepseek-ai/dsh-session-store'
@@ -62,14 +69,14 @@ function fixture() {
           observer.onRequest(agent, request)
           observer.onRequest(agent, request)
         },
-        finish() {
+        finish(kind: 'stop' | 'max-tokens' = 'stop') {
           observer.onFrame(agent, {
             type: 'chunk',
             attemptId: id,
             revision: ++revision,
             time: 0,
             index: 0,
-            chunk: { type: 'finish', reason: { kind: 'stop' } },
+            chunk: { type: 'finish', reason: { kind } },
           })
         },
         end(event: SessionEvent<'assistant/attempt' | 'assistant/message'>) {
@@ -94,14 +101,14 @@ function fixture() {
         current.announce()
         return current
       },
-      reply(interrupted = false) {
+      reply(interrupted = false, content = [text('response')]) {
         return append(
           'assistant/message',
           {
             ...position,
             stream: [],
             ...(interrupted ? { interrupted: true } : {}),
-            message: createAssistantMessage({ content: [text('response')], source: route }),
+            message: createAssistantMessage({ content, source: route }),
           },
           'append'
         )
@@ -130,7 +137,8 @@ it('settles only the successful retry and verifies a tool result that cites its 
   failed.announce()
   expect(f.read()).toMatchObject({ requests: 0, attempts: 0 })
   failed.stream()
-  failed.end(step.fail())
+  const failure = step.fail()
+  failed.end(failure)
   expect(f.read()).toMatchObject({ requests: 1, attempts: 1, failed: 1, returned: 0, presented: new Map() })
   expect(f.readEvents).not.toHaveBeenCalled()
 
@@ -138,6 +146,7 @@ it('settles only the successful retry and verifies a tool result that cites its 
   retry.stream()
   expect(f.read()).toMatchObject({ requests: 1, attempts: 1 })
   retry.announce()
+  f.observer.onEvent(f.session, failure)
   retry.finish()
   const reply = step.reply()
   retry.end(reply)
@@ -201,7 +210,7 @@ it.each([true, false])('keeps cancellation separate from presentation when inter
   expect(f.readEvents).not.toHaveBeenCalled()
 })
 
-it.each(['start', 'stream'])('discards a lone %s on settlement before matching a retry', (firstHalf) => {
+it.each(['start', 'stream'])('blocks pairing for the step after an unpaired %s settles', (firstHalf) => {
   const f = fixture()
   const user = createUserMessage({ content: [text('original')], source: { kind: 'user' } })
   const input = f.append('user/message', user, 'append')
@@ -210,20 +219,89 @@ it.each(['start', 'stream'])('discards a lone %s on settlement before matching a
   if (firstHalf === 'start') orphan.announce()
   else orphan.stream()
   orphan.finish()
-  if (firstHalf === 'start') orphan.stream()
   orphan.end(step.fail())
-  // An envelope arriving after an unpaired terminal is ambiguous until a fresh start opens.
-  step.attempt().stream()
   const retry = step.attempt()
   retry.announce()
+  // The first actual observation of A's envelope can arrive after B.start.
+  orphan.stream()
   expect(f.read()).toMatchObject({ requests: 0, attempts: 0 })
-  retry.stream()
   retry.finish()
   const reply = step.reply()
   retry.end(reply)
   step.end()
+  expect(f.read()).toMatchObject({ requests: 0, attempts: 0, returned: 0, presented: new Map() })
+  expect(f.readEvents).not.toHaveBeenCalled()
+
+  const newStep = f.begin(2)
+  const current = newStep.start()
+  current.finish()
+  const currentReply = newStep.reply()
+  current.end(currentReply)
+  newStep.end()
   expect(f.read()).toMatchObject({ requests: 1, attempts: 1, returned: 1 })
+  expect(f.read().presented.get(input.seq)?.replySeq).toBe(currentReply.seq)
+})
+
+it('keeps route-dependent nodes visible while only recording known text coverage', async () => {
+  const f = fixture()
+  const source = { kind: 'user' } as const
+  const developer = f.append(
+    'developer/message',
+    {
+      turn: 1,
+      step: 1,
+      message: createDeveloperMessage({ content: [text('route-dependent developer content')], source }),
+    },
+    'append'
+  )
+  const attachmentId = 'fixture-attachment' as Extract<ContentBlock, { type: 'file' }>['attachment']['attachmentId']
+  const file = { type: 'file', attachment: { attachmentId, name: 'fixture.txt', bytes: 4 } } as const
+  const image = { type: 'image', attachment: { attachmentId, mediaType: 'image/png', bytes: 4, width: 1, height: 1 } } as const
+  const attachments = f.append('user/message', createUserMessage({ content: [file, image], source }), 'append')
+  const mixed = f.append('user/message', createUserMessage({ content: [file, text('A🧪'), image], source }), 'append')
+  const step = f.begin(1)
+  const attempt = step.start()
+  attempt.finish()
+  attempt.end(step.reply())
+  step.end()
+
+  expect(f.read().snapshot?.visible.map(({ seq }) => seq)).toEqual(expect.arrayContaining([developer.seq, attachments.seq, mixed.seq]))
+  expect(f.read().presented.has(developer.seq)).toBe(false)
+  expect(f.read().presented.has(attachments.seq)).toBe(false)
+  await vi.waitFor(() =>
+    expect(f.read().presented.get(mixed.seq)).toMatchObject({
+      complete: false,
+      original: [{ span: { seq: mixed.seq, block: 1, start: 0, end: 2 } }],
+    })
+  )
+  expect(f.readEvents.mock.calls).toEqual([[mixed.seq, mixed.seq + 1]])
+})
+
+it.each(['implicit-stop', 'max-tokens'])('counts a normal committed reply with %s', (finish) => {
+  const f = fixture()
+  const input = f.append('user/message', createUserMessage({ content: [text('input')], source: { kind: 'user' } }), 'append')
+  const step = f.begin(1)
+  const attempt = step.start()
+  if (finish === 'max-tokens') attempt.finish('max-tokens')
+  const reply = finish === 'max-tokens' ? step.reply(false, []) : step.reply()
+  attempt.end(reply)
+  step.end()
+  expect(f.read()).toMatchObject({ requests: 1, attempts: 1, returned: 1, unknown: 0, latest: { outcome: 'returned' } })
   expect(f.read().presented.get(input.seq)?.replySeq).toBe(reply.seq)
+})
+
+it.each(['step/end', 'turn/end'] as const)('closes an attempt exactly once when %s arrives without a stream end', (boundary) => {
+  const f = fixture()
+  const step = f.begin(1)
+  const attempt = step.start()
+  attempt.finish()
+  const reply = step.reply()
+  if (boundary === 'step/end') step.end()
+  else f.append('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'disposed' } } })
+  const outcome = boundary === 'step/end' ? 'unknown' : 'cancelled'
+  attempt.end(reply)
+  step.end()
+  expect(f.read()).toMatchObject({ requests: 1, attempts: 1, returned: 0, [outcome]: 1, latest: { outcome }, presented: new Map() })
 })
 
 it('does not count an overlapping pair of distinct main envelopes as one attempt', () => {
@@ -254,5 +332,5 @@ it('requires the real step boundary and a live preset registration', () => {
   attempt.finish()
   attempt.end(second.reply())
   second.end()
-  expect(f.read()).toMatchObject({ requests: 1, attempts: 1, returned: 0, presented: new Map() })
+  expect(f.read()).toMatchObject({ requests: 1, attempts: 1, returned: 0, unknown: 1, latest: { outcome: 'unknown' }, presented: new Map() })
 })
