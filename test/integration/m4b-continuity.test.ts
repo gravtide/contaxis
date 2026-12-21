@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import * as storageDomain from '@deepseek-ai/dsh-storage-domain'
 import { expect, it, vi } from 'vitest'
 import { capacityPresets } from '../support/capacity-fixture'
 import { read } from '../support/contaxis-fixture'
@@ -459,9 +460,9 @@ it('preserves the live basis when an exact withdrawal is rejected before admissi
   })
 })
 
-it('locates a previously retired chosen source without injecting its text or a user cue', async () => {
+it.each(['retained', 'missing'])('reopens a retired choice with %s explicit confirmation evidence', async (witness) => {
   await withQuestionFixture(async (fixture) => {
-    const { ctx, model, resume } = fixture
+    const { ctx, model, resume, storageRoot } = fixture
     const handle = await fixture.create('b2-retired-basis', managed)
     const { agent } = handle
     const source = await readRecord(fixture, agent)
@@ -474,6 +475,17 @@ it('locates a previously retired chosen source without injecting its text or a u
     await compact(fixture, agent)
     const id = agent.id
     await handle.dispose()
+    if (witness === 'missing') {
+      // Keep the genuine M4-A handoff and JSONL, but withdraw the separate per-call witness.
+      const directory = join(storageRoot, 'contaxis_question_observations', 'calls')
+      const calls = (await readdir(directory)).filter((name) => name.endsWith('.json'))
+      expect(calls).toHaveLength(1)
+      const facilities = [...(ctx.registry.get(storageDomain)?.fibers ?? [])]
+      expect(facilities).toHaveLength(1)
+      await facilities[0].dispose()
+      await rename(join(directory, calls[0]), join(storageRoot, 'removed-confirmation.json'))
+      await ctx.plugin(storageDomain, { backend: 'json' })
+    }
     await writeFile(join(fixture.workspace, recordFile), record(9000))
     const reopened = (await resume(id, managed)).agent
     const start = reopened.session.seq
@@ -492,7 +504,11 @@ it('locates a previously retired chosen source without injecting its text or a u
     const visible = reopened.session.deriveMessages()
     const inspected = await ctx.commands.execute(reopened, '/contaxis inspect', [], signal())
     expect(inspected?.result.kind).toBe('success')
-    expect(inspected?.result.text).toContain(address)
+    if (witness === 'retained') expect(inspected?.result.text).toContain(address)
+    else {
+      expect(inspected?.result.text).toContain('The current verification basis needs confirmation.')
+      expect(inspected?.result.text).not.toContain(address)
+    }
     expect(inspected?.result.text).not.toContain(row(16))
     expect(model.requests).toHaveLength(count)
     expect(reopened.session.deriveMessages()).toEqual(visible)
