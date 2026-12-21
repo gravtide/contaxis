@@ -1,6 +1,6 @@
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createSystemMessage, createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { expect, it } from 'vitest'
 import { measureCapacityBudget, type CapacityBudget } from '../../src/dsh/capacity-budget'
 import { capacityPresets, withCapacityFixture } from '../support/capacity-fixture'
@@ -9,7 +9,15 @@ import { readFileThroughAgent } from '../support/read-fixture'
 
 it('matches the first normal DSH request and reprices admitted text, route and reserve once after reopening', async () => {
   await withCapacityFixture(async ({ ctx, create, resume, model }) => {
-    ctx.systemPrompt.section({ name: 'budget-test', order: 0, text: 'Do not change the recorded tool role.' })
+    let providerRuns = 0
+    ctx.systemPrompt.section({
+      name: 'budget-test',
+      order: 0,
+      text: () => {
+        providerRuns++
+        return 'Do not change the recorded tool role.'
+      },
+    })
     const handle = await create('budget-real-admission', capacityPresets.local, { maxTokens: 320 })
     const { agent } = handle
     let measured: CapacityBudget | undefined
@@ -24,15 +32,22 @@ it('matches the first normal DSH request and reprices admitted text, route and r
       })
       return decision
     })
+    await send(agent, 'First request with no committed system price.')
+    expect(measured).toBeUndefined()
+    const before = providerRuns
     await send(agent, 'Count only this admitted input once.')
+    expect(providerRuns - before).toBe(1)
     dispose()
-    expect(model.requests).toHaveLength(1)
-    const first = model.requests[0]
-    expect(first.maxTokens).toBe(320)
-    expect(measured?.inputTokens).toBe(first.estimatedInputTokens)
-    expect(measured?.systemTokens).toBe(0)
+    await send(agent, 'Control request without a budget preview.')
+    expect(providerRuns - before).toBe(2)
+    expect(model.requests).toHaveLength(3)
+    const priced = model.requests[1]
+    expect(priced.maxTokens).toBe(320)
+    expect(measured?.inputTokens).toBe(priced.estimatedInputTokens)
+    expect(measured?.systemTokens).toBeGreaterThan(0)
     expect(measured?.toolTokens).toBeGreaterThan(0)
     expect(measured?.admittedTokens).toBeGreaterThan(0)
+    expect(measured?.rebuildKnown).toBe(false)
 
     await ctx.sessions.flush(agent.session)
     const id = agent.session.id
@@ -61,7 +76,8 @@ it('matches the first normal DSH request and reprices admitted text, route and r
     expect(budget!.inputTokens).toBe(budget!.committedTokens + budget!.admittedTokens + 71 + 43)
     expect(budget!.B + budget!.fixedTokens).toBe(3400 - 240 - 9)
     expect(budget!.U + budget!.fixedTokens).toBe(budget!.inputTokens)
-    expect(model.requests).toHaveLength(1)
+    expect(budget?.rebuildKnown).toBe(true)
+    expect(model.requests).toHaveLength(3)
   })
 })
 
@@ -97,7 +113,13 @@ it('previews first-time natural inputs and tool results once per logical request
     const pre = ctx.on('agent/pre-step', async (input, next) => {
       const decision = await next()
       if (input.agent !== agent || decision.kind !== 'enter') return decision
-      const budget = await measureCapacityBudget({ agent, signal: input.signal, admitted: decision.messages, target: input.modelSelection })
+      const budget = await measureCapacityBudget({
+        agent,
+        signal: input.signal,
+        admitted: decision.messages,
+        target: input.modelSelection,
+        systemRebuildTokens: 0,
+      })
       if (budget) {
         const samples = await tracker.preview(agent, input.signal, input, budget, decision.messages)
         previews.push({ turn: input.turn, step: input.step, samples })
@@ -145,5 +167,39 @@ it('previews first-time natural inputs and tool results once per logical request
     reopened.agent.model.select({ provider: 'fixture', model: 'new-growth-route' })
     const switched = (await measureCapacityBudget({ agent: reopened.agent, signal, admitted: [] }))!
     expect(await tracked.preview(reopened.agent, signal, { turn: 4, step: 1 }, switched, [])).toEqual([])
+  })
+})
+
+it('charges a supplied delayed system update once without invoking its provider during the preview', async () => {
+  await withCapacityFixture(async ({ ctx, create, model }) => {
+    const { agent } = await create('budget-late-system', capacityPresets.local)
+    await send(agent, 'Commit the original system prompt')
+    const update = 'Only use the local evidence records and preserve the path unchanged. '.repeat(5).trim()
+    let providerRuns = 0
+    ctx.systemPrompt.section({
+      name: 'budget-late-system',
+      order: 1000,
+      text: () => {
+        providerRuns++
+        return update
+      },
+    })
+    let withoutReserve: CapacityBudget | undefined
+    let withReserve: CapacityBudget | undefined
+    const dispose = ctx.on('agent/pre-step', async (step, next) => {
+      const decision = await next()
+      if (step.agent !== agent || decision.kind !== 'enter') return decision
+      const request = { agent, signal: step.signal, target: step.modelSelection, admitted: decision.messages }
+      withoutReserve = await measureCapacityBudget(request)
+      withReserve = await measureCapacityBudget({ ...request, systemRebuildTokens: ctx.tokenMeter.estimateMessage(createSystemMessage(update)) })
+      return decision
+    })
+    await send(agent, 'Use the new instructions')
+    dispose()
+    expect(providerRuns).toBe(1)
+    expect(withoutReserve?.rebuildKnown).toBe(false)
+    expect(withReserve?.rebuildKnown).toBe(true)
+    expect(withReserve!.inputTokens - withoutReserve!.inputTokens).toBe(ctx.tokenMeter.estimateMessage(createSystemMessage(update)))
+    expect(withReserve?.inputTokens).toBe(model.requests.at(-1)?.estimatedInputTokens)
   })
 })
