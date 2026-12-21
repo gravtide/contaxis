@@ -8,9 +8,10 @@ import type {} from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import type { Message, TextBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type Session } from '@deepseek-ai/dsh-session'
 import { isDeepStrictEqual } from 'node:util'
+import { handoffModel, handoffProvider } from '../compaction/handoff'
 import { sessionKeyFromHeader } from '../session/session-log'
 import { sameSessionKey } from '../session/sources'
-import type { CompactionPlan, EngineAdoption, EngineFailure, EngineInput, EnginePolicy } from './engine-policy'
+import type { CompactionPlan, EngineAdoption, EngineFailure, EngineInput, EnginePolicy, LocalSummary } from './engine-policy'
 import { checkCompactionAdoption, type CompactionAdoption } from './engine-receipt'
 import { captureSurface, containsRange, matchCompactionRegion, sameSurface, type CompactionSurface } from './engine-selection'
 
@@ -25,7 +26,8 @@ interface Binding {
 interface TransactionState {
   failedSurface?: string
   readonly failed: Set<string>
-  pending?: { readonly adoption: CompactionAdoption; readonly window: Window; retried: boolean }
+  pending?: { readonly adoption: CompactionAdoption; readonly window: Window; readonly plan?: CompactionPlan }
+  confirmed?: { readonly adoption: CompactionAdoption; readonly plan?: CompactionPlan }
   uncertain?: true
 }
 
@@ -43,6 +45,7 @@ interface Operation {
   readonly controller: AbortController
   readonly from: number
   input?: EngineInput
+  compiled?: LocalSummary
 }
 
 function error(code: 'busy' | 'changed' | 'summary' | 'commit' | 'persistence', message: string): ManualCompactionError {
@@ -77,12 +80,38 @@ function originalAgent(agent: Agent): Agent {
   return (agent as Agent & { readonly [symbols.original]?: Agent })[symbols.original] ?? agent
 }
 
+function compactionResult(adoption: CompactionAdoption & { readonly end: NonNullable<CompactionAdoption['end']> }): CompactionResult {
+  const { compactionId, sourceCommandId, summary, shadowedRange, shadowedSeqs, shadowedTokenCount } = adoption.summary.data
+  return {
+    compactionId,
+    sourceCommandId,
+    summary: structuredClone(summary),
+    shadowedRange: { ...shadowedRange },
+    shadowedSeqs: [...shadowedSeqs],
+    shadowedTokenCount,
+    startSeq: adoption.start.seq,
+    summarySeq: adoption.summary.seq,
+    endSeq: adoption.end.seq,
+  }
+}
+
+function samePlan(left: CompactionPlan | undefined, right: CompactionPlan): boolean {
+  return (
+    !!left &&
+    left.trigger === right.trigger &&
+    left.basis === right.basis &&
+    left.contentGeneration === right.contentGeneration &&
+    isDeepStrictEqual(left.shadowedSeqs, right.shadowedSeqs)
+  )
+}
+
 /** Local-only summarization over the host's own metered replacement transaction. */
 export class ContaxisEngine extends BasicCompactionEngine {
   private readonly engineIdentity = Symbol('ContaxisEngine')
   private readonly bindings = new WeakMap<Agent, Binding>()
   private readonly transactions = new WeakMap<Session, TransactionState>()
   private readonly running = new WeakMap<Session, Operation>()
+  private readonly reconciling = new WeakSet<Session>()
   private readonly liveOperations = new Set<Operation>()
   private active = true
 
@@ -138,6 +167,13 @@ export class ContaxisEngine extends BasicCompactionEngine {
     signal.throwIfAborted()
     agent = originalAgent(agent)
     const surface = captureSurface(agent.session)
+    const state = this.transactions.get(agent.session)
+    // A retry of the exact plan may find its own checkpoint already occupying the old range.
+    if (samePlan(state?.pending?.plan, plan) || samePlan(state?.confirmed?.plan, plan)) {
+      const result = await this.execute(agent, signal, { kind: 'planned', plan, selected: plan.shadowedSeqs.map(SessionSeq) }, surface)
+      if (result) return result
+      throw error('commit', 'The selected compaction produced no result')
+    }
     if (
       surface.contentGeneration !== plan.contentGeneration ||
       plan.shadowedSeqs.length === 0 ||
@@ -174,8 +210,28 @@ export class ContaxisEngine extends BasicCompactionEngine {
       state = { failed: new Set() }
       this.transactions.set(session, state)
     }
+    if (this.running.has(session) || this.reconciling.has(session)) throw error('busy', 'A Contaxis compaction is already active')
+    const ownsBinding = () => this.bindings.get(agent) === binding && this.owns(agent)
+    const sameOperation = (attempt: { adoption: CompactionAdoption; plan?: CompactionPlan }) =>
+      mode.kind === 'planned'
+        ? samePlan(attempt.plan, mode.plan)
+        : mode.commandId !== undefined && mode.commandId === attempt.adoption.start.data.sourceCommandId
+    if (state.pending) {
+      const pending = state.pending
+      const adoption = await this.reconcilePending(agent, binding, state, signal)
+      signal.throwIfAborted()
+      if (!ownsBinding()) throw error('changed', 'The Contaxis compaction policy changed during reconciliation')
+      if (adoption?.end && sameOperation(pending)) {
+        return compactionResult({ ...adoption, end: adoption.end })
+      }
+      if (!sameSurface(session, surface)) throw error('changed', 'The Contaxis compaction surface changed during reconciliation')
+    }
     if (state.pending || state.uncertain) throw error('commit', 'An earlier Contaxis compaction still needs reconciliation')
-    if (this.running.has(session)) throw error('busy', 'A Contaxis compaction is already active')
+    const confirmed = state.confirmed
+    if (confirmed?.adoption.end && sameOperation(confirmed)) return compactionResult({ ...confirmed.adoption, end: confirmed.adoption.end })
+    if (this.running.has(session) || this.reconciling.has(session)) throw error('busy', 'A Contaxis compaction is already active')
+    const turn = mode.kind === 'manual' ? null : this.ctx.get('agents')?.turnBoundaryOf(session).lastTurn
+    if (turn === undefined) throw error('changed', 'No Contaxis compaction turn could be verified')
     const key = JSON.stringify([trigger(mode), mode.kind === 'planned' && mode.plan.basis, mode.kind === 'planned' && mode.selected])
     const failedSurface = JSON.stringify([surface.contentGeneration, surface.nodes.at(-1)])
     if (state.failedSurface !== failedSurface) {
@@ -202,24 +258,28 @@ export class ContaxisEngine extends BasicCompactionEngine {
       const window: Window = {
         from: operation.from,
         to: session.seq,
-        generation: surface.contentGeneration,
-        manual: mode.kind === 'manual',
+        before: surface.nodes,
+        turn,
         ...(mode.kind === 'manual' && { sourceCommandId: mode.commandId }),
         selected: operation.input?.shadowedSeqs,
+        compiled: operation.compiled,
         result: result ?? undefined,
       }
       if (result !== null || session.seq !== operation.from) {
         const checked = await checkCompactionAdoption(session, window).catch(() => ({ kind: 'unknown' }) as const)
         if (checked.kind === 'adopted') {
           const { adoption } = checked
-          const confirmed = !failure && (await this.confirmDurability(session, adoption, mode.kind === 'planned'))
+          const confirmed = !failure && (await this.confirmDurability(session, adoption, mode.kind === 'planned', ownsBinding))
+          const attempt = { adoption, plan: mode.kind === 'planned' ? { ...mode.plan, shadowedSeqs: [...mode.selected] } : undefined }
           if (!confirmed) {
-            state.pending = { adoption, window, retried: false }
+            state.pending = { ...attempt, window }
             failure ??= { error: error('persistence', 'Contaxis applied compaction but could not confirm durability') }
-          }
+          } else state.confirmed = attempt
           const adopted = receipt(adoption, confirmed ? 'confirmed' : 'pending')
-          this.notify(() => binding.policy.onAdopt?.(adopted))
-          if (failure) this.fail(binding, { kind: 'adopted-pending', trigger: trigger(mode), error: failure.error, adoption: adopted })
+          if (ownsBinding()) {
+            this.notify(() => binding.policy.onAdopt?.(adopted))
+            if (failure) this.fail(binding, { kind: 'adopted-pending', trigger: trigger(mode), error: failure.error, adoption: adopted })
+          }
         } else if (checked.kind === 'unknown') {
           state.uncertain = true
           failure ??= { error: error('commit', 'Contaxis could not verify the compaction transaction') }
@@ -241,45 +301,61 @@ export class ContaxisEngine extends BasicCompactionEngine {
     }
   }
 
-  private async confirmDurability(session: Session, adoption: CompactionAdoption, flush: boolean): Promise<boolean> {
+  private async confirmDurability(session: Session, adoption: CompactionAdoption, flush: boolean, current = () => true): Promise<boolean> {
     const end = adoption.end
     const persistence = this.ctx.get('sessionPersistence')
     if (!persistence || !end || end.data.error) return false
     try {
       if (flush && !(await this.ctx.sessions.flush(session))) return false
-      if (this.ctx.get('sessionPersistence')?.identity !== persistence.identity) return false
+      if (!current() || this.ctx.get('sessionPersistence')?.identity !== persistence.identity) return false
       const handle = await persistence.open(session.id, 'read')
       try {
         if (!sameSessionKey(sessionKeyFromHeader(handle.header, handle.inheritedEventCount), sessionKeyFromHeader(session.header, session.inheritedEventCount)))
           return false
         for (const expected of [adoption.start, adoption.summary, adoption.checkpoint, end]) {
+          if (!current()) return false
           const { events } = await handle.read(expected.seq, 1)
           if (events.length !== 1 || !isDeepStrictEqual(events[0], expected)) return false
         }
       } finally {
         await handle.close()
       }
-      return this.ctx.get('sessionPersistence')?.identity === persistence.identity
+      return current() && this.ctx.get('sessionPersistence')?.identity === persistence.identity
     } catch {
       return false
     }
   }
 
-  /** Retry only the durability check, once, without starting another transaction. */
+  private async reconcilePending(agent: Agent, binding: Binding, state: TransactionState, signal?: AbortSignal): Promise<CompactionAdoption | undefined> {
+    const { session } = binding
+    const pending = state.pending
+    if (!pending || !pending.adoption.end || pending.adoption.end.data.error || this.reconciling.has(session)) return undefined
+    const isCurrent = () => !signal?.aborted && this.bindings.get(agent) === binding && state.pending === pending && this.owns(agent)
+    this.reconciling.add(session)
+    try {
+      const match = await checkCompactionAdoption(session, pending.window).catch(() => ({ kind: 'unknown' }) as const)
+      if (match.kind !== 'adopted' || !isDeepStrictEqual(match.adoption, pending.adoption) || !isCurrent()) return undefined
+      if (!(await this.confirmDurability(session, match.adoption, true, isCurrent)) || !isCurrent()) return undefined
+      state.pending = undefined
+      state.confirmed = { adoption: match.adoption, plan: pending.plan }
+      this.notify(() => binding.policy.onAdopt?.(receipt(match.adoption, 'confirmed')))
+      return match.adoption
+    } finally {
+      this.reconciling.delete(session)
+    }
+  }
+
+  /** Resolve a pending durability receipt without starting another transaction. */
   async reconcile(agent: Agent): Promise<EngineAdoption | undefined> {
     agent = originalAgent(agent)
     const binding = this.bindings.get(agent)
     const session = agent.session
     const state = this.transactions.get(session)
     const pending = state?.pending
-    if (!binding || !state || !pending || binding.session !== session || this.running.has(session) || !this.owns(agent)) return undefined
-    if (pending.retried || !pending.adoption.end || pending.adoption.end.data.error) return receipt(pending.adoption, 'pending')
-    pending.retried = true
-    const match = await checkCompactionAdoption(session, pending.window).catch(() => ({ kind: 'unknown' }) as const)
-    if (match.kind !== 'adopted' || !this.owns(agent) || !(await this.confirmDurability(session, match.adoption, true)))
-      return receipt(pending.adoption, 'pending')
-    state.pending = undefined
-    return receipt(match.adoption, 'confirmed')
+    if (!binding || !state || !pending || binding.session !== session || this.running.has(session) || this.reconciling.has(session) || !this.owns(agent))
+      return undefined
+    const adoption = await this.reconcilePending(agent, binding, state)
+    return adoption ? receipt(adoption, 'confirmed') : receipt(pending.adoption, 'pending')
   }
 
   private fail(binding: Binding, failure: EngineFailure): void {
@@ -359,7 +435,8 @@ export class ContaxisEngine extends BasicCompactionEngine {
       const rawOutput = cloneText(compiled.rawOutput)
       if (!summary.some(({ text }) => text.trim()) || rawOutput.length === 0) throw error('summary', 'The Contaxis policy produced an empty handoff')
       validate()
-      return { provider: 'local', model: 'contaxis-handoff', summary, rawOutput }
+      operation.compiled = { summary, rawOutput }
+      return { provider: handoffProvider, model: handoffModel, summary, rawOutput }
     } catch (cause) {
       // The parent's recover loop consults its abort signal before invoking any recovery middleware.
       const refused = signal.aborted
