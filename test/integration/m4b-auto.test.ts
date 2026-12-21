@@ -82,6 +82,21 @@ it('accepts an independently worded exact request for a relative path', async ()
   }, composition)
 })
 
+it('recovers a polite direct question while leaving the same question quoted untouched', async () => {
+  await withCapacityFixture(async (fixture) => {
+    const { agent, source, turn } = await excerpted(fixture, 'b1-polite-question')
+    const prompt = '请问，' + query(16)
+    const before = await toolResults(agent)
+    const quoted = await turn('同事问：“' + prompt + '”只改标点。')
+    assertExcerpt(quoted.messages, source)
+    expect(await toolResults(agent)).toEqual(before)
+
+    const direct = await turn(prompt)
+    assertRows(direct.messages, pairedRead(direct.messages, source), [16, 32])
+    expect(await toolResults(agent)).toHaveLength(before.length + 1)
+  }, composition)
+})
+
 it.each([
   '同事问“' + query(16) + '”只改标点。',
   '不要回查旧版，也不要摘录首次读取 record.txt 的第 16 行。',
