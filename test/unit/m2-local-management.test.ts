@@ -6,7 +6,7 @@ import * as toolFs from '@deepseek-ai/dsh-tool-fs'
 import WorkingDirectoryService from '@deepseek-ai/dsh-working-directory'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { readToolReplacement } from '../../src/dsh/tool-replacement'
 import { loadContaxis, managedDefinition, read } from '../support/contaxis-fixture'
 import { send, withDshFixture, type DshFixture } from '../support/dsh-fixture'
@@ -48,7 +48,13 @@ it('reduces the earlier native read, keeps the replacement representative and it
     expect(fixture.model.requests).toHaveLength(4)
     expect((await agent.session.readEvents()).filter((event) => event.type === 'compaction/prune')).toHaveLength(1)
 
+    await expect.poll(() => read(fixture.ctx, agent.session).presented.get(representative.seq)?.complete).toBe(true)
+    const reads = vi.spyOn(agent.session, 'readEvents')
     await send(agent, 'Continue without reading')
+    await send(agent, 'Continue again without reading')
+    const observed = new Set<number>([source.seq, representative.seq, replacement.seq])
+    expect(reads.mock.calls.filter(([seq]) => seq !== undefined && observed.has(seq))).toEqual([])
+    reads.mockRestore()
     expect(await results(agent)).toHaveLength(3)
     const { agent: native } = await fixture.create('native-read', nativeReadPreset)
     await readFileThroughAgent(fixture.model, native, { file_path: file })
@@ -64,6 +70,28 @@ it('reduces the earlier native read, keeps the replacement representative and it
       }
     })()
     expect(persisted).toEqual(first)
+  })
+})
+
+it('does not retry a finished evaluation until a new native read arrives', async () => {
+  await withReadFixture(async (fixture) => {
+    const { agent, file } = await setup(fixture)
+    await writeFile(file, readFixtureLines.join('\n') + '\n')
+    await readFileThroughAgent(fixture.model, agent, { file_path: file })
+    const [first] = await results(agent)
+    await expect.poll(() => read(fixture.ctx, agent.session).presented.get(first.seq)?.complete).toBe(true)
+    const reads = vi.spyOn(agent.session, 'readEvents')
+    await send(agent, 'Evaluate the original')
+    expect(reads.mock.calls.filter(([seq]) => Number(seq) === first.seq)).toHaveLength(1)
+    reads.mockClear()
+    await send(agent, 'Continue without reading')
+    await send(agent, 'Continue once more')
+    expect(reads.mock.calls.filter(([seq]) => Number(seq) === first.seq)).toEqual([])
+    reads.mockRestore()
+
+    await readFileThroughAgent(fixture.model, agent, { file_path: file })
+    const [, representative, replacement] = await results(agent)
+    expect(await readToolReplacement(agent.session, replacement)).toMatchObject({ originalSeq: first.seq, representativeSeq: representative.seq })
   })
 })
 

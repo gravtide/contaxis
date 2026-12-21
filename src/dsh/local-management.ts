@@ -23,6 +23,7 @@ interface ManagedSession {
   readonly binding: ReadBinding
   readonly representativeBySeq: Map<number, number | null>
   processed?: number
+  evaluated?: { readonly readSeq: number; readonly generation: number; readonly writeEpoch: number }
 }
 
 interface ProposedReplacement {
@@ -144,30 +145,36 @@ async function propose(
   view: View,
   snapshot: SessionSnapshot,
   records: readonly ReadObservation[],
-  currentEpoch: number | undefined,
+  latest: CompleteRead,
   protectedNodes: ReadonlySet<number>,
   meter: TokenMeter
-): Promise<ProposedReplacement | undefined> {
-  const latest = records.at(-1)
-  if (latest?.kind !== 'complete' || latest.writeEpoch !== currentEpoch) return undefined
+): Promise<ProposedReplacement | 'settled' | undefined> {
+  if (!snapshot.visible.some(({ seq }) => seq === latest.seq)) return 'settled'
   const latestEvent = await original(session, snapshot, latest)
   const newest = latestEvent && candidate(latestEvent, latest, view)
   if (!latestEvent || !newest) return undefined
+  let pendingPresentation = !newest.presented
 
   // A barrier or any change of object, version, arguments or write epoch ends this run.
   for (let index = records.length - 2; index >= 0; index--) {
     const earlier = records[index]
     if (earlier.kind !== 'complete' || !sameRead(earlier, latest)) break
+    if (!snapshot.visible.some(({ seq }) => seq === earlier.seq)) break
     const current = await original(session, snapshot, earlier)
     const older = current && candidate(current, earlier, view)
-    if (!current || !older || older.text !== newest.text) break
-    if (protectedNodes.has(earlier.seq) || !older.presented) continue
+    if (!current || !older) return undefined
+    if (older.text !== newest.text) break
+    if (protectedNodes.has(earlier.seq)) continue
+    if (!older.presented) {
+      pendingPresentation = true
+      continue
+    }
     const result = planDuplicate(older, newest, estimateResult(meter, current))
     if (result) return { current, representative: latestEvent, retained: [], text: result.text }
   }
-  if (protectedNodes.has(latest.seq)) return undefined
-  const excerpt = planLogExcerpt(newest, estimateResult(meter, latestEvent))
+  const excerpt = !protectedNodes.has(latest.seq) && planLogExcerpt(newest, estimateResult(meter, latestEvent))
   if (excerpt) return { current: latestEvent, retained: excerpt.retained, text: excerpt.text }
+  if (!pendingPresentation) return 'settled'
 }
 
 /** Install once in the managed preset; the caller runs it only for an admitted pre-step. */
@@ -267,18 +274,30 @@ export function createLocalManagement(
       member.processed = window
       writing.add(session)
 
+      const latest = reader.latest(agent)
+      const writeEpoch = reader.currentWriteEpoch(agent)
+      if (latest?.kind !== 'complete' || latest.writeEpoch !== writeEpoch) return
+      const generation = session.surface.contentGeneration
+      const evaluation = { readSeq: latest.seq, generation, writeEpoch }
+      if (isDeepStrictEqual(member.evaluated, evaluation)) return
+
       const meter = ctx.get('tokenMeter')
       const sessions = ctx.get('sessions')
       const persistence = ctx.get('sessionPersistence')
       const host = ctx.get('contaxisHost')
-      const observations = reader.read(agent)
-      if (!meter || !sessions || !persistence || !host || observations.at(-1)?.kind !== 'complete') return
+      if (
+        !meter ||
+        !sessions ||
+        !persistence ||
+        !host ||
+        sessions.get(session.id) !== session ||
+        agent.ctx.get('sessionPersistence')?.identity !== persistence.identity
+      )
+        return
       const view = host.read(session)
       const { snapshot } = view
       if (!snapshot || snapshot.uncertain) return
       const seq = session.seq
-      const generation = session.surface.contentGeneration
-      const writeEpoch = reader.currentWriteEpoch(agent)
       const valid = () =>
         !signal.aborted &&
         agent.session === session &&
@@ -292,7 +311,11 @@ export function createLocalManagement(
 
       const representatives = await visibleRepresentatives(session, snapshot, member.representativeBySeq)
       if (!representatives || !valid()) return
-      const proposal = await propose(session, view, snapshot, observations, writeEpoch, representatives, meter)
+      const proposal = await propose(session, view, snapshot, reader.read(agent), latest, representatives, meter)
+      if (proposal === 'settled') {
+        if (valid()) member.evaluated = evaluation
+        return
+      }
       if (!proposal || !valid() || !(await sessions.flush(session)) || !valid()) return
       // Verify the exact originals on a read handle after the live writer's durability barrier.
       const readerHandle = await persistence.open(session.id, 'read', { signal })
@@ -330,6 +353,8 @@ export function createLocalManagement(
       if (!result && session.seq === seq) return
       if (!result || !session.surface.nodes.includes(result.seq) || session.surface.nodes.includes(proposal.current.seq) || !(await sessions.flush(session))) {
         suspended.add(session)
+      } else if (session.surface.contentGeneration === generation + 1 && reader.currentWriteEpoch(agent) === writeEpoch) {
+        member.evaluated = { ...evaluation, generation: generation + 1 }
       }
     } catch {
       // Loss of observation or persistence must never reject the normal model step.
