@@ -1,5 +1,13 @@
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
-import type { ContentBlock, LlmCallConfig, Message, ToolSchema, UserMessage } from '@deepseek-ai/dsh-llm'
+import {
+  createSystemMessage,
+  type ContentBlock,
+  type LlmCallConfig,
+  type Message,
+  type ToolSchema,
+  type ToolUpdate,
+  type UserMessage,
+} from '@deepseek-ai/dsh-llm'
 import type { EpochHeader } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { isDeepStrictEqual } from 'node:util'
@@ -10,6 +18,7 @@ export interface CapacityRoute {
   readonly outputTokens: number
   readonly config: LlmCallConfig
   readonly adapterDefaults: EpochHeader['adapterDefaults']
+  readonly toolUpdate?: ToolUpdate
 }
 
 export interface CapacityBudgetRequest {
@@ -68,7 +77,7 @@ export async function resolveCapacityRoute(agent: Agent, signal: AbortSignal, pr
       selection.reasoningEffort !== current?.reasoningEffort
     )
       return undefined
-    return { window, outputTokens, config: prepared.config, adapterDefaults: prepared.adapterDefaults }
+    return { window, outputTokens, config: prepared.config, adapterDefaults: prepared.adapterDefaults, toolUpdate: prepared.toolUpdate }
   } catch {
     return undefined
   }
@@ -76,6 +85,50 @@ export async function resolveCapacityRoute(agent: Agent, signal: AbortSignal, pr
 
 export function sameRoute(config: ModelSelection, selection: Readonly<ModelSelection> | undefined): boolean {
   return config.provider === selection?.provider && config.model === selection.model
+}
+
+export interface AdmissionPrompt {
+  readonly systemText?: string
+  readonly tools: readonly ToolSchema[]
+}
+
+/** A lower bound in DSH's pricing model, independent of removable history and request-usage anchors. */
+export async function measureAdmissionFloor(agent: Agent, route: CapacityRoute, admitted: readonly UserMessage[], prompt?: AdmissionPrompt) {
+  const { estimateContent, estimateSystemMessage, estimateToolsTokens, ROLE_OVERHEAD } = await import('@deepseek-ai/dsh-token-meter/estimate')
+  const previous = agent.session.requestHeader()
+  const priorCap = previous?.adapterDefaults?.maxTokens ? undefined : previous?.config.maxTokens
+  // A fresh loop can seed a cap different from the one logged by the prior loop.
+  const output = previous && priorCap !== agent.options.maxTokens ? Math.min(priorCap ?? 0, agent.options.maxTokens ?? 0) : route.outputTokens
+  const system = prompt?.systemText ? estimateSystemMessage(createSystemMessage(prompt.systemText)) : 0
+  // For routes using tool updates the adapter may send only a subset of declarations.
+  const tools =
+    route.toolUpdate === undefined && prompt
+      ? estimateToolsTokens({ config: route.config, tools: prompt.tools.map(({ name, description, parameters }) => ({ name, description, parameters })) })
+      : 0
+  const fixed = output + system + tools
+  const ordinary = admitted.filter(({ source }) => source.kind === 'user')
+  const textTokens = ({ content }: Message) => {
+    const blocks = content.filter(({ type }) => type === 'text')
+    return blocks.length ? estimateContent(blocks) + ROLE_OVERHEAD : 0
+  }
+  const largest = ordinary.reduce((max, message) => Math.max(max, textTokens(message)), 0)
+  return {
+    fixed,
+    largest,
+    /** Prove the retained request is still too large after cuts and paging have been tried. */
+    retained(): number {
+      const seen = new Set(ordinary.map(({ id }) => id))
+      let tokens = 0
+      for (const message of agent.session.deriveMessages()) {
+        if (message.role === 'system' || message.role === 'developer' || seen.has(message.id)) continue
+        seen.add(message.id)
+        tokens += textTokens(message)
+      }
+      // All pending ordinary inputs are still mandatory. Their IDs are separate from the retained messages.
+      for (const message of new Map(ordinary.map((message) => [message.id, message])).values()) tokens += textTokens(message)
+      return fixed + tokens
+    },
+  }
 }
 
 export function capacityHeader(agent: Agent, route: CapacityRoute, tools?: readonly ToolSchema[]): EpochHeader | undefined {
@@ -146,23 +199,26 @@ function admissionTokens(
 }
 
 /** Resolve the next request against the latest committed surface after the metadata await. */
-export async function measureCapacityBudget({
-  agent,
-  signal,
-  admitted,
-  target,
-  phase = 'pre-step',
-  recallTokens = 0,
-  systemRebuildTokens: suppliedRebuildTokens,
-  marginTokens = 0,
-  tools,
-}: CapacityBudgetRequest): Promise<CapacityBudget | undefined> {
+export async function measureCapacityBudget(
+  {
+    agent,
+    signal,
+    admitted,
+    target,
+    phase = 'pre-step',
+    recallTokens = 0,
+    systemRebuildTokens: suppliedRebuildTokens,
+    marginTokens = 0,
+    tools,
+  }: CapacityBudgetRequest,
+  resolvedRoute?: CapacityRoute
+): Promise<CapacityBudget | undefined> {
   const meter = agent.ctx.get('tokenMeter')
   if (!meter || signal.aborted) return undefined
   const selection = target ?? (phase === 'request-error' ? agent.session.requestHeader()?.config : agent.model.current())
   if (!selection || (phase === 'request-error' && admitted.length > 0)) return undefined
   // A pre-step selection contains route/effort; caps resolve from the current instance and target defaults.
-  const route = await resolveCapacityRoute(agent, signal, selection, phase === 'pre-step')
+  const route = resolvedRoute ?? (await resolveCapacityRoute(agent, signal, selection, phase === 'pre-step'))
   if (!route || !sameRoute(selection, route.config) || signal.aborted) return undefined
   try {
     const estimators = await import('@deepseek-ai/dsh-token-meter/estimate')
