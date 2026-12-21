@@ -155,5 +155,18 @@ export function createAutomaticReadIndex(session: Session, liveFrom: number) {
     if (valid()) return { spans, issues }
   }
 
-  return { attempted, locate }
+  function possibleSequences(targets: readonly ReadTarget[]): readonly number[] {
+    const result = new Set<number>()
+    for (const target of targets) {
+      const wanted = { ...target, path: lookupPath(target.path) }
+      const paths = new Set(origins.filter((origin) => resolveReadTarget(wanted, [origin]).kind === 'found').map((origin) => origin.path))
+      for (const origin of origins) {
+        if (paths.delete(origin.path)) result.add(origin.seq)
+        if (!paths.size) break
+      }
+    }
+    return [...result]
+  }
+
+  return { attempted, locate, possibleSequences }
 }

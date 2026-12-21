@@ -194,6 +194,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
       // A missed registration leaves this step unobserved.
       return
     }
+    manage?.proposeVerification(agent, input)
     if (input && capacity && recall && manage) {
       try {
         const located = await manage.locateAutomatic(agent, { turn, step }, input, signal)
@@ -234,6 +235,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
       const pageFirstResults = await createFirstResultPager(ctx)
       capacity = createCapacityManagement(ctx, {
         engine,
+        ...{ verificationReads: local.verificationReads },
         protects: (agent, input) => local.protects(agent, input) || recall.lockedSeqs(agent) === undefined,
         recallPlan: recall.recallPlan,
         retainedReadSeqs: (agent) => [...local.retainedReadSeqs(agent), ...(recall.lockedSeqs(agent) ?? [])],

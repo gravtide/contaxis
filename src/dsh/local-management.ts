@@ -7,6 +7,7 @@ import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import type { ToolDefinition, ToolStep } from '@deepseek-ai/dsh-tools'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { resumesVerification } from '../recovery/dependencies'
 import { explicitReadTargets } from '../recovery/need'
 import { planDuplicate, planLogExcerpt, type ReadCandidate } from '../context/pruning'
 import { readLineIntents, requestsOriginalRetention } from '../context/retention'
@@ -26,6 +27,8 @@ import { createReadObserver, type CompleteRead, type ReadBinding, type ReadObser
 import type { GuardedInput } from './request-input-guard'
 import { restoreReadRetentionFold } from './read-retention'
 import { matchesToolReplacementPrice, readToolReplacement, replaceToolResult } from './tool-replacement'
+import { createVerificationJournal } from './verification-journal'
+import { createVerificationReads } from './verification-reads'
 
 type ToolResult = SessionEvent<'tool/result'>
 type View = ReturnType<ContaxisObserver['read']>
@@ -180,11 +183,12 @@ async function propose(
   meter: TokenMeter,
   memory: readonly MemoryEntry[],
   required: readonly SourceSpan[],
+  verification: readonly SourceSpan[],
   at: number,
   query: string
 ): Promise<ProposedReplacement | 'settled' | undefined> {
   const exactReads = new Map<number, SourceSpan[]>()
-  for (const span of required) {
+  for (const span of [...required, ...verification]) {
     const ranges = exactReads.get(span.seq)
     if (ranges) ranges.push(span)
     else exactReads.set(span.seq, [span])
@@ -204,7 +208,7 @@ async function propose(
   // These equally protected candidates all keep their line locks. Among their
   // optional rows prefer releasing the less relevant and less recently used.
   const order = rankMemory(options, { session: snapshot.key, at, query, visible })
-  const oldFirst = [...new Set(order.reverse().map(({ entry }) => entry.source.span.seq))]
+  const oldFirst = [...new Set([...order.reverse().map(({ entry }) => entry.source.span.seq), ...verification.map(({ seq }) => seq)])]
   const excerptProtectedRead = (read: CompleteRead, event: ToolResult, input: ReadCandidate, ranges: readonly SourceSpan[] = []) => {
     const known = formMemory(snapshot.key, { seq: read.seq, block: 0, role: 'tool', turn: read.turn, toolName: 'read', isError: false, text: input.text })
     return planLogExcerpt(input, estimateResult(meter, event), [...ranges, ...known.map(({ source }) => source.span)])
@@ -262,6 +266,7 @@ export function createLocalManagement(
   const replays = new WeakMap<Session, Promise<void>>()
   const lineMemory = new WeakMap<Session, ReadLineMemory>()
   const lookupIssues = automaticRecovery ? createAutomaticReadIssues() : undefined
+  const verification = automaticRecovery ? createVerificationReads() : undefined
   const readWitnesses = new WeakMap<Session, Set<number>>()
   const automaticReads = new WeakMap<Session, ReturnType<typeof createAutomaticReadIndex>>()
   const declarations = new WeakMap<Agent, { readonly turn: number; readonly signal: AbortSignal; readonly tools: ToolStep }>()
@@ -286,11 +291,13 @@ export function createLocalManagement(
     if (existing) return existing
     const memory = createReadLineMemory(session)
     const index = automaticRecovery && session.inheritedEventCount === 0 ? createAutomaticReadIndex(session, session.seq) : undefined
-    const replay = restoreReadRetentionFold(session, signal, { ...memory.facts, attempted: index?.attempted })
+    const journal = index && createVerificationJournal(session)
+    const replay = restoreReadRetentionFold(session, signal, { ...memory.facts, attempted: index?.attempted, observed: journal?.observe })
       .then(async (state) => {
         if (!state || agent.session !== session || !ownership(agent)) return
         restored.set(session, state)
         lineMemory.set(session, memory)
+        if (journal) verification?.install(session, journal)
         if (index) {
           automaticReads.set(session, index)
           readWitnesses.set(session, new Set())
@@ -319,7 +326,10 @@ export function createLocalManagement(
     return undefined
   })
   if (lookupIssues) {
-    ctx.on('tools/change', lookupIssues.revalidate)
+    ctx.on('tools/change', () => {
+      lookupIssues.revalidate()
+      for (const agent of ctx.get('agents')?.list() ?? []) if (ownership(agent)) verification?.invalidate(agent)
+    })
     ctx.on('system-prompt/assemble', async (_input, assembly, next) => {
       const result = await next()
       const { agent, session, signal, toolStep } = assembly
@@ -413,6 +423,7 @@ export function createLocalManagement(
     automaticReads.delete(session)
     readWitnesses.delete(session)
     lookupIssues?.release(session)
+    verification?.release(session)
     invalidReplay.delete(session)
     replays.delete(session)
     windows.delete(session)
@@ -420,8 +431,10 @@ export function createLocalManagement(
   })
 
   async function locateAutomatic(agent: Agent, request: RequestKey, input: GuardedInput, signal: AbortSignal) {
-    const targets = explicitReadTargets(input.text)
-    if (!automaticRecovery || !targets.length || !input.valid()) return undefined
+    if (!automaticRecovery || !input.valid()) return undefined
+    const explicit = explicitReadTargets(input.text)
+    const resumes = !explicit.length && resumesVerification(input.text)
+    if (!explicit.length && !resumes) return undefined
     const { session } = agent
     const step = declarations.get(agent)
     if (step?.turn !== request.turn || step.signal !== signal) return undefined
@@ -429,6 +442,8 @@ export function createLocalManagement(
     const fold = restored.get(session)
     const index = automaticReads.get(session)
     if (!fold || !index || fold.admittedAt(input.message.id) !== undefined) return undefined
+    const linkage = resumes ? await verification?.linked(agent, signal) : undefined
+    const dependency = linkage?.kind === 'linked' ? linkage.dependency : undefined
     resolveRead ??= await readIdentity
     const definition = resolveRead?.(ctx, agent)
     if (!definition || !step.tools.declares(definition)) return undefined
@@ -442,8 +457,14 @@ export function createLocalManagement(
       fileSystemOf(ctx) === fs &&
       fileSystemOf(agent.ctx) === fs &&
       resolveRead?.(ctx, agent) === definition
-    const valid = () => input.valid() && authorized() && declarations.get(agent) === step && step.tools.declares(definition)
+    const valid = () => input.valid() && authorized() && declarations.get(agent) === step && step.tools.declares(definition) && (dependency?.valid() ?? true)
     if (!valid()) return undefined
+    if (linkage?.kind === 'uncertain') {
+      lookupIssues?.stage(agent, { request, input, authorized, reasons: [{ reason: 'verification-uncertain' }] })
+      return undefined
+    }
+    const targets = dependency?.targets ?? explicit
+    if (!targets.length) return undefined
     const { name, description, parameters, deferLoading } = definition
     const schema = { name, description, parameters, ...(deferLoading === true && { deferLoading }) }
     const observed = readWitnesses.get(session)
@@ -457,6 +478,34 @@ export function createLocalManagement(
     if (!located) return undefined
     lookupIssues?.stage(agent, { request, input, authorized, reasons: located.issues })
     if (located.spans.length) return { spans: located.spans, valid, tools: step.tools.declarations }
+  }
+
+  async function readProtection(agent: Agent, signal: AbortSignal) {
+    if (!verification || !ownership(agent)) return { seqs: [], spans: [] }
+    const { session } = agent
+    await restore(agent, signal)
+    if (signal.aborted || agent.session !== session || !ownership(agent) || invalidReplay.has(session)) return undefined
+    const index = automaticReads.get(session)
+    if (!index) return { seqs: [], spans: [] }
+    const plan = await verification.protections(agent, signal)
+    if (!plan || !plan.valid()) return undefined
+    if (!plan.targets.length) return plan.complete ? { seqs: [], spans: [] } : undefined
+    const seqs = index.possibleSequences(plan.targets)
+    const valid = () => plan.valid() && ownership(agent) && automaticReads.get(session) === index && !invalidReplay.has(session)
+    if (!seqs.length) return plan.complete ? { seqs, spans: [] } : undefined
+    resolveRead ??= await readIdentity
+    const definition = resolveRead?.(ctx, agent)
+    if (!valid()) return undefined
+    if (!definition) return { seqs, spans: [] }
+    const { name, description, parameters, deferLoading } = definition
+    const schema = { name, description, parameters, ...(deferLoading === true && { deferLoading }) }
+    const observed = readWitnesses.get(session)
+    const located = await index.locate(plan.targets, schema, (seq) => observed?.has(seq) === true, valid)
+    if (located && valid()) return { seqs, spans: located.spans }
+  }
+
+  async function verificationReads(agent: Agent, signal: AbortSignal): Promise<readonly number[] | undefined> {
+    return (await readProtection(agent, signal))?.seqs
   }
 
   function newRetentionInput(session: Session, message: UserMessage): boolean {
@@ -562,7 +611,15 @@ export function createLocalManagement(
 
       const representatives = await visibleRepresentatives(session, snapshot, member.representativeBySeq)
       if (!representatives || !valid()) return
-      const protectedReads = new Set([...representatives, ...fullRetainedReadSeqs(agent), ...(lineMemory.get(session)?.guards() ?? [])])
+      const obligations = await readProtection(agent, signal)
+      if (!obligations || !valid()) return
+      const exact = new Set(obligations.spans.map(({ seq }) => seq))
+      const protectedReads = new Set([
+        ...representatives,
+        ...fullRetainedReadSeqs(agent),
+        ...(lineMemory.get(session)?.guards() ?? []),
+        ...obligations.seqs.filter((seq) => !exact.has(seq)),
+      ])
       const memory = lineMemory.get(session)
       const proposal = await propose(
         session,
@@ -574,6 +631,7 @@ export function createLocalManagement(
         meter,
         memory?.read() ?? [],
         memory?.required(seq) ?? [],
+        obligations.spans,
         seq,
         step?.messages
           .filter(({ source }) => source.kind === 'user')
@@ -634,6 +692,8 @@ export function createLocalManagement(
 
   return Object.assign(manage, {
     locateAutomatic,
+    verificationReads,
+    proposeVerification: (agent: Agent, input: GuardedInput | undefined) => verification?.proposal(agent, input),
     lastReadLookupIssue: (agent: Agent) => lookupIssues?.read(agent),
     protects,
     retainedReadSeqs,

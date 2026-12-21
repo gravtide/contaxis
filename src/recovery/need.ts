@@ -104,6 +104,19 @@ function splitOutsideQuotes(text: string, boundary: RegExp): string[] {
   return parts
 }
 
+/** Parse a list of complete bare addresses without assigning action or authority. */
+export function parseReadTargetList(text: string): readonly ReadTarget[] | undefined {
+  const single = parseReadTarget(text)
+  if (single) return [single]
+  const targets: ReadTarget[] = []
+  for (const part of splitOutsideQuotes(text, quotedOrListJoin)) {
+    const target = parseReadTarget(part)
+    if (!target) return undefined
+    targets.push(target)
+  }
+  return targets
+}
+
 /** Accept full requests whose clauses are all direct, first-read requests. */
 export function explicitReadTargets(text: string): readonly ReadTarget[] {
   if (/^(?: {4}|\t)[ \t]*\S/mu.test(text) || /\x60{3}|~~~/u.test(text)) return []

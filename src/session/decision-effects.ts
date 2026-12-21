@@ -83,6 +83,16 @@ function readChange(text: string): Change | undefined {
   }
 }
 
+/** Preview the wording proposed by a complete correction. The reference still needs verification. */
+export function proposedDecisionText(text: string): string | undefined {
+  const change = readChange(text)
+  if (!change?.replacement) return undefined
+  if (change.part === undefined) return change.replacement.text
+  const start = change.reference.indexOf(change.part)
+  if (!change.part.trim() || start < 0 || change.reference.indexOf(change.part, start + 1) >= 0) return undefined
+  return change.reference.slice(0, start) + change.replacement.text + change.reference.slice(start + change.part.length)
+}
+
 function scopeCues(text: string): string[] {
   return [...text.matchAll(applicability)].map(([value]) => {
     // Common condition/occasion prefixes end at a separator. Preserve the qualifier itself.
