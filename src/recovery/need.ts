@@ -138,7 +138,9 @@ export function resolveReadTarget(
 ): { kind: 'found'; origin: ReadOrigin } | { kind: 'ambiguous' | 'no-source' } {
   const wanted = normalizePath(target.path)
   if (!isFilePath(target.path)) return { kind: 'no-source' }
-  const allowSuffix = !/^(?:[A-Za-z]:|\/)|(?:^|\/)\.\.(?:\/|$)/u.test(wanted)
+  // A leading dot segment makes the relative reference exact even after normalization removes it.
+  const explicitRelative = /^\.[/\\]/u.test(target.path)
+  const allowSuffix = !explicitRelative && !/^(?:[A-Za-z]:|\/)|(?:^|\/)\.\.(?:\/|$)/u.test(wanted)
   const paths = new Set<string>()
   for (const origin of origins) {
     const path = normalizePath(origin.path)
