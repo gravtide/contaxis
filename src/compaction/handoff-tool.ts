@@ -41,25 +41,48 @@ const reportFields = new Map([
   ['line', count],
 ])
 
-function isStructuredReport(line: string): boolean {
-  if (!line || line.length > 320) return false
-  const fields = line.split(/; *| +(?=[a-z]+=)/u)
-  const seen = new Set<string>()
+const extendedIdentifiers = new Set(['evidence', 'evidence_id', 'proof', 'proof_id', 'job'])
+
+function structuredReport(line: string, extended: boolean): Map<string, string> | undefined {
+  if (!line || line.length > 320) return undefined
+  const fields = line.split(extended ? /; *| +(?=[a-z_]+=)/u : /; *| +(?=[a-z]+=)/u)
+  const seen = new Map<string, string>()
   for (const field of fields) {
     const split = field.indexOf('=')
-    if (split <= 0) return false
+    if (split <= 0) return undefined
     const key = field.slice(0, split)
     const value = field.slice(split + 1)
-    if (seen.has(key) || !reportFields.get(key)?.test(value)) return false
-    seen.add(key)
+    const pattern = extended && extendedIdentifiers.has(key) ? identifier : reportFields.get(key)
+    if (seen.has(key) || !pattern?.test(value)) return undefined
+    seen.set(key, value)
   }
-  return seen.has('status') || seen.has('result') || seen.has('state')
+  if (seen.has('status') || seen.has('result') || seen.has('state')) return seen
+}
+
+/** Correlate only a complete, single-record report with a stable job identifier. */
+export function reportedJob(source: HandoffSource): { key: string; state: 'open' | 'terminal' } | undefined {
+  const { role, toolName, isError, text } = source
+  // Stdout and file contents may print status-like records. Keep them as evidence
+  // without letting them close another report.
+  if (role !== 'tool' || isError !== false || !toolName || toolName === 'read' || shellTools.has(toolName) || !/^[a-zA-Z_][\w.-]{0,63}$/u.test(toolName)) {
+    return undefined
+  }
+  const fields = structuredReport(text, true)
+  if (!fields?.has('job') || fields.has('state') || fields.has('result')) return undefined
+  const phase = fields.get('status')?.toLowerCase() ?? ''
+  const state = /^(?:running|pending)$/u.test(phase)
+    ? 'open'
+    : /^(?:pass|fail|complete|error|cancelled|canceled|timeout)$/u.test(phase)
+      ? 'terminal'
+      : undefined
+  fields.delete('status')
+  if (state) return { key: JSON.stringify([toolName, ...[...fields].sort()]), state }
 }
 
 const failureCue = /(?:\b(?:fail(?:ed|ure)?|error|timed?[- ]out|interrupted|pending|unsigned)\b|失败|中断|待验|未验|未签|超时)/iu
 const eol = /\r?\n/u
 
-function readEvidence(text: string): ToolEvidence[] | undefined {
+function readEvidence(text: string, extended: boolean): ToolEvidence[] | undefined {
   const lines = text.split(eol)
   const pathLine = lines[0]
   const path = /^<path>([^<>\r\n]+)<\/path>$/u.exec(pathLine)?.[1]
@@ -83,7 +106,7 @@ function readEvidence(text: string): ToolEvidence[] | undefined {
     const number = Number(label)
     if (!Number.isSafeInteger(number) || (previousLine !== undefined && number !== previousLine + 1)) return undefined
     const end = offset + countCodePoints(row)
-    if (isStructuredReport(body)) records.push({ text: `line ${label} reports ${body}`, start: offset, end })
+    if (structuredReport(body, extended)) records.push({ text: `line ${label} reports ${body}`, start: offset, end })
     else if (failureCue.test(body)) records.push({ text: `line ${label} needs review`, start: offset, end })
     previousLine = number
     offset = end + 1
@@ -107,29 +130,33 @@ function lineEvidence(text: string, project: (line: string) => string | undefine
   return output
 }
 
-function shellEvidence(line: string): string | undefined {
+function shellEvidence(line: string, extended: boolean): string | undefined {
   // Shell stdout can mimic the terminal renderer's markers, so report them as output.
   const spill = spillMarker.exec(line)?.[1]
   if (spill && pathValue.test(spill)) return `reported full output ${JSON.stringify(spill)}`
   if (shellStatus.test(line)) return `output reports ${line}`
-  if (isStructuredReport(line)) return `output reports ${line}`
+  if (structuredReport(line, extended)) return `output reports ${line}`
 }
 
-export function projectToolEvidence(source: HandoffSource, mode: 'status-only' | 'evidence'): { readonly detail: string; readonly spans: SourceSpan[] } {
+export function projectToolEvidence(
+  source: HandoffSource,
+  mode: 'status-only' | 'evidence' | 'extended-evidence'
+): { readonly detail: string; readonly spans: SourceSpan[] } {
   const { seq, block, text, isError, toolName } = source
   const operation = toolName && /^[a-zA-Z_][\w.-]{0,63}$/u.test(toolName) ? ` (${toolName})` : ''
   const outcome = isError ? 'execution failed' : 'result recorded'
   let records: ToolEvidence[] = []
-  if (mode === 'evidence' && isError === false && toolName && operation) {
-    if (toolName === 'read') records = readEvidence(text) ?? []
-    else if (toolName && shellTools.has(toolName)) records = lineEvidence(text, shellEvidence)
-    else records = lineEvidence(text, (line) => (isStructuredReport(line) ? `output reports ${line}` : undefined))
+  if (mode !== 'status-only' && isError === false && toolName && operation) {
+    const extended = mode === 'extended-evidence'
+    if (toolName === 'read') records = readEvidence(text, extended) ?? []
+    else if (shellTools.has(toolName)) records = lineEvidence(text, (line) => shellEvidence(line, extended))
+    else records = lineEvidence(text, (line) => (structuredReport(line, extended) ? `output reports ${line}` : undefined))
   }
   // An opaque body may be important. Record the need to inspect it without copying instructions
   // or assigning a business outcome based on arbitrary stdout, file content, or error prose.
   const detail = records.length
     ? `${outcome}; ${records.map((record) => record.text).join('; ')}`
-    : `${outcome}${mode === 'evidence' && text.trim() ? '; body available at source' : ''}`
+    : `${outcome}${mode !== 'status-only' && text.trim() ? '; body available at source' : ''}`
   const spans = records.map(({ start, end }) => ({ seq, block, start, end }))
   return { detail: `${operation}: ${detail}.`, spans: spans.length ? spans : [{ seq, block, start: 0, end: 0 }] }
 }
