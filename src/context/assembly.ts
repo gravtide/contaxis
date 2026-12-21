@@ -1,10 +1,12 @@
 import { compileHandoff, handoffRevisions, handoffSourceKey, sameHandoffRevisions, type CompiledHandoff, type HandoffSource } from '../compaction/handoff'
-import { consolidateHandoffs, verifyHandoffHistory, type HistoricalHandoff } from '../compaction/consolidation'
+import { canSeparateHandoffSources, consolidateHandoffs, verifyHandoffHistory, type HistoricalHandoff } from '../compaction/consolidation'
 import type { PressureDecision } from '../compaction/pressure'
 import { selectSafeCut, type CompiledCut, type SafeCut } from '../compaction/selection'
 import { requiredToolSpans } from '../recovery/evidence'
 import type { SourceSpan } from '../session/sources'
 import { isTokenCount, type ContextBudget } from './budget'
+
+export { canSeparateHandoffSources } from '../compaction/consolidation'
 
 /** A tool failure keeps its original role and body even when its format is unknown. */
 export function compileCapacityHandoff(sources: readonly HandoffSource[], locked: readonly SourceSpan[] = []): CompiledHandoff | undefined {
@@ -101,6 +103,7 @@ export async function assembleCapacityCut({
         const sources = await readSources(cut)
         const handoff = sources && isCurrent() && compileCapacityHandoff(sources)
         if (handoff && sources && retainedSources?.length) {
+          if (!canSeparateHandoffSources(sources, retainedSources)) return []
           const keys = new Set(sources.map(handoffSourceKey))
           const revisions = handoffRevisions([...sources, ...retainedSources]).revisions.filter(({ previous }) => keys.has(handoffSourceKey(previous)))
           if (!sameHandoffRevisions(revisions, handoff.manifest.revisions)) return []
