@@ -1,4 +1,4 @@
-import { assembleContextFor, type Agent, type ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock, LlmCallConfig, Message, ToolSchema, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { EpochHeader } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
@@ -38,6 +38,8 @@ export interface CapacityBudget extends ContextBudget {
   readonly admittedTokens: number
   readonly recallTokens: number
   readonly systemRebuildTokens: number
+  /** Whether the caller supplied a verified incremental rebuild estimate. */
+  readonly rebuildKnown: boolean
   readonly systemTokens: number
   readonly toolTokens: number
 }
@@ -89,10 +91,9 @@ export function capacityHeader(agent: Agent, route: CapacityRoute, tools?: reado
     parameters,
     ...(deferLoading === true ? { deferLoading } : {}),
   }))
-  const previous = current?.tools ?? []
-  const known = new Set(previous.map((tool) => JSON.stringify(tool)))
-  const combined = [...previous, ...declared.filter((tool) => !known.has(JSON.stringify(tool)))]
-  return combined.length ? { ...header, tools: combined } : header
+  const combined = new Map((current?.tools ?? []).map((tool) => [tool.name, tool]))
+  for (const tool of declared) combined.set(tool.name, tool)
+  return combined.size ? { ...header, tools: [...combined.values()] } : header
 }
 
 type Image = Extract<ContentBlock, { type: 'image' }>
@@ -166,16 +167,13 @@ export async function measureCapacityBudget({
   try {
     const estimators = await import('@deepseek-ai/dsh-token-meter/estimate')
     const { session } = agent
-    // The host can supply a verified preview of its captured assembly. Otherwise preview
-    // through DSH to include dynamic/system tool guidance even on the first step.
-    const prompt = agent.ctx.get('systemPrompt')
-    const assembly =
-      suppliedRebuildTokens === undefined && prompt ? await prompt.assemble({ ...assembleContextFor(agent, signal), modelSelection: selection }) : undefined
+    // The driver has already assembled this step. Its eventual refresh is not
+    // visible here, so never request another provider pass just to estimate it.
     if (signal.aborted || !sameRoute(route.config, agent.model.current())) return undefined
-    const systemRebuildTokens =
-      suppliedRebuildTokens ?? assembly?.systemUpdates(phase === 'request-error').reduce((sum, { message }) => sum + meter.estimateMessage(message), 0)
-    if (systemRebuildTokens === undefined) return undefined
-    const header = capacityHeader(agent, route, tools ?? assembly?.tools)
+    const rebuildKnown = suppliedRebuildTokens !== undefined
+    if (!rebuildKnown && !session.requestHeader()) return undefined
+    const systemRebuildTokens = suppliedRebuildTokens ?? 0
+    const header = capacityHeader(agent, route, tools)
     if (!header) return undefined
     const measurement = meter.measure(session, header)
     const committed = session.deriveMessages()
@@ -204,7 +202,19 @@ export async function measureCapacityBudget({
     })
     if (!budget || signal.aborted || session.seq !== measurement.logRevision) return undefined
     const pricingKey = capacityPricingKey(route.config, route.window, route.outputTokens)
-    return { ...budget, route, measurement, pricingKey, committedTokens, admittedTokens, recallTokens, systemRebuildTokens, systemTokens, toolTokens }
+    return {
+      ...budget,
+      route,
+      measurement,
+      pricingKey,
+      committedTokens,
+      admittedTokens,
+      recallTokens,
+      systemRebuildTokens,
+      rebuildKnown,
+      systemTokens,
+      toolTokens,
+    }
   } catch {
     return undefined
   }
