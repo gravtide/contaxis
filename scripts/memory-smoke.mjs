@@ -68,7 +68,7 @@ async function compose(ctx, root, workspace, mode) {
     import('@deepseek-ai/dsh-working-directory'),
     import('@deepseek-ai/dsh-tool-fs'),
   ])
-  ctx.baseUrl = pathToFileURL(join(root, 'package.json')).href
+  ctx.baseUrl = new URL('./package.json', import.meta.url).href
   await ctx.plugin(Storage)
   await ctx.plugin(json, { root: join(root, 'storage') })
   await ctx.plugin(domain, { backend: 'json' })
@@ -110,7 +110,7 @@ async function compose(ctx, root, workspace, mode) {
 
 async function scenario(state, name, mode, test) {
   const { root, phase, writerPid, withDshFixture, send } = state
-  const resuming = phase === 'reopen'
+  const resuming = phase === 'reopen' || phase === 'compat-reopen'
   const storage = join(root, 'sessions', name)
   const metadataPath = join(storage, 'fixture.json')
   const seed = resuming ? JSON.parse(readFileSync(metadataPath, 'utf8')) : undefined
@@ -207,6 +207,10 @@ async function scenario(state, name, mode, test) {
   })
 }
 
+function recipe(summary) {
+  return JSON.parse(summary.data.rawOutput[0].text)
+}
+
 function latestCheckpoint(model) {
   const request = model.requests.at(-1)
   const text = request.messages
@@ -226,10 +230,24 @@ async function immediate(state, mode, selection) {
       const payload = await ask('archive-choice', selection.batch, selection.questions)
       assert.deepEqual(payload, selection.batch)
       assert.equal(readQuestions().settled.length, mode === 'timed' ? 1 : 0)
+      const log = await session.readEvents()
+      const call = log.find(({ type, data }) => type === 'tool/call' && data.callId === 'archive-choice')
+      const result = log.find(({ type, data }) => type === 'tool/result' && data.message.toolCallId === 'archive-choice')
+      assert.ok(call && result)
+      assert.deepEqual(result.sourceEventSeqs, [call.seq])
+      assert.deepEqual(JSON.parse(call.data.arguments).questions, selection.questions ?? [question])
+      assert.deepEqual(JSON.parse(body(result.data.message)), selection.batch)
+      const source = { callSeq: call.seq, resultSeq: result.seq }
       for (const [index, line] of ['/compact', '/contaxis compact'].entries()) {
         await pad(index)
         const summary = await compact(line)
         adopted.push(summary.seq + 1)
+        if (!state.baseline && index === 0) {
+          const evidence = recipe(summary).sources.find(({ question }) => question?.form === 'immediate')
+          assert.equal(evidence?.seq, source.resultSeq)
+          assert.equal(evidence.question.callSeq, source.callSeq)
+          assert.equal(evidence.question.resultSeq, source.resultSeq)
+        }
         await turn('Continue cataloguing the archive.')
         stages.push(latestCheckpoint(model))
         assert.ok(!model.requests.at(-1).messages.some((message) => message.toolCallId === 'archive-choice'))
@@ -269,6 +287,7 @@ async function delayed(state, pasted) {
     await agent.whenIdle()
     assert.equal(readQuestions().active[0].callId, callId)
     assert.equal(model.requests.length, 0)
+    assert.ok(!(await session.readEvents()).some(({ type, data }) => type === 'user/message' && data.source.kind === 'user-question-reply'))
     const batch = { kind: 'answer_to_pending_question', tool: askName, callId, questions: [question], answers: answer.answers }
     if (pasted) await turn(JSON.stringify(batch))
     else {
@@ -286,10 +305,27 @@ async function delayed(state, pasted) {
     await pad(1)
     const summary = await compact('/contaxis compact', !pasted && state.baseline ? 'error' : 'success')
     if (state.baseline && !pasted) assert.match(summary.data.error, /policy declined to compile/u)
-    else assert.ok(summary.data.shadowedSeqs.includes(admitted.seq))
+    else {
+      assert.ok(summary.data.shadowedSeqs.includes(admitted.seq))
+      const published = recipe(summary)
+      const entry = published.sources.find(({ seq }) => seq === admitted.seq)
+      assert.equal(entry?.role, 'user')
+      assert.equal(entry.question?.form, pasted ? undefined : 'late')
+      if (!pasted) {
+        const earlier = await engine.readCompactionAdoption(session, seed.checkpoint)
+        const pending = recipe(earlier.summary).sources.find(({ question }) => question?.form === 'pending')
+        assert.equal(entry.question.callSeq, pending?.question.callSeq)
+        assert.equal(entry.question.resultSeq, pending.question.resultSeq)
+      }
+    }
     await turn('Continue reviewing the archive settings.')
     assert.equal(model.requests.length, 4)
-    report({ scenario: pasted ? 'pasted' : 'late', pending: view.active.length, settled: view.settled.length, input: latestCheckpoint(model).tokens })
+    const checkpoint = latestCheckpoint(model)
+    if (!state.baseline) {
+      if (pasted) assert.doesNotMatch(checkpoint.text, /late user reply/u)
+      else assert.match(checkpoint.text, /late user reply #\d+\/0/u)
+    }
+    report({ scenario: pasted ? 'pasted' : 'late', pending: view.active.length, settled: view.settled.length, input: checkpoint.tokens })
   })
 }
 
@@ -312,20 +348,52 @@ async function revisions(state, cuts) {
         (input) => log.find(({ type, data }) => type === 'user/message' && data.source.kind === 'user' && body(data) === input).seq
       )
       const current = log.findLast(({ type }) => type === 'compaction/summary')
-      const recipe = JSON.parse(current.data.rawOutput[0].text)
+      const manifest = recipe(current)
       const expected = [
         [seqs[0], seqs[1]],
         [seqs[1], seqs[2]],
       ]
       assert.deepEqual(
-        recipe.revisions.map(({ previous, current }) => [previous.seq, current.seq]),
+        manifest.revisions.map(({ previous, current }) => [previous.seq, current.seq]),
         state.baseline ? expected.slice(0, 1) : expected
       )
       const { text, tokens } = latestCheckpoint(model)
       assert.ok(text.includes(seedValue))
-      report({ scenario: 'revision', cuts, edges: recipe.revisions.length, input: tokens })
+      if (!state.baseline) {
+        const last = manifest.revisions.at(-1).current
+        const original = log[last.seq]
+        const block = original.data.content[last.block]
+        assert.equal(Array.from(block.text).slice(last.start, last.end).join(''), seedValue)
+      }
+      report({ scenario: 'revision', cuts, edges: manifest.revisions.length, input: tokens })
     }
     return { adopted }
+  })
+}
+
+async function previousArtifact(state) {
+  const phrase = 'Keep the raw pressure observations until independent review.'
+  await scenario(state, 'previous-handoff', 'legacy', async ({ session, model, pad, compact, turn, engine, seed }) => {
+    if (!seed) {
+      await turn(phrase)
+      await pad(0)
+      const summary = await compact('/compact')
+      assert.equal(recipe(summary).schema, 'contaxis-handoff/3')
+      return { checkpoint: summary.seq + 1 }
+    }
+    const before = await engine.readCompactionAdoption(session, seed.checkpoint)
+    assert.ok(before)
+    const older = recipe(before.summary)
+    assert.equal(older.schema, 'contaxis-handoff/3')
+    await pad(1)
+    const summary = await compact('/contaxis compact')
+    assert.ok(summary.data.shadowedSeqs.includes(seed.checkpoint), 'The candidate must extract the previous checkpoint')
+    const adopted = recipe(summary)
+    assert.ok(older.sources.every(({ seq, block }) => adopted.sources.some((source) => source.seq === seq && source.block === block)))
+    await turn('Continue with the independent review.')
+    assert.equal(model.requests.length, 3)
+    assert.ok(latestCheckpoint(model).text.includes(phrase))
+    report({ scenario: 'm3-compatibility', previous: older.schema, adopted: adopted.schema })
   })
 }
 
@@ -334,8 +402,12 @@ function report(record) {
 }
 
 async function worker(root, fixtureUrl, phase, baseline, writerPid) {
-  if (phase === 'reopen') assert.notEqual(writerPid, process.pid)
+  if (phase === 'reopen' || phase === 'compat-reopen') assert.notEqual(writerPid, process.pid)
   const state = { root, phase, baseline, writerPid, ...(await import(fixtureUrl)) }
+  if (phase === 'compat-write' || phase === 'compat-reopen') {
+    await previousArtifact(state)
+    return
+  }
   for (const mode of ['legacy', 'timed']) {
     const runs = []
     for (const selection of [...choices, ...(mode === 'timed' ? [multi] : [])]) runs.push(await immediate(state, mode, selection))
@@ -343,12 +415,23 @@ async function worker(root, fixtureUrl, phase, baseline, writerPid) {
       const texts = runs.slice(0, choices.length).map((run) => run[stage].text)
       assert.equal(new Set(texts).size, baseline ? 1 : choices.length, 'Answer selection must change actual delivered checkpoint text')
       if (!baseline) {
-        assert.ok(texts[0].includes(question.question) && texts[0].includes(question.options[0].label))
-        assert.ok(texts[1].includes(question.question) && texts[1].includes(question.options[1].label))
-        assert.match(texts[2], /skip|跳过/iu)
+        for (const [index, text] of texts.entries()) {
+          const matching = text.split('\n').filter((line) => line.includes(question.question))
+          assert.equal(matching.length, 1)
+          const [record] = matching
+          assert.match(record, /^Question #\d+ .*model asked/u)
+          if (index === 2) assert.match(record, /user skipped this question/u)
+          else {
+            assert.ok(record.includes('user selected ["' + question.options[index].label + '"'))
+            assert.ok(!record.includes(question.options[1 - index].label))
+          }
+        }
         if (mode === 'timed') {
           const { text } = runs.at(-1)[stage]
-          for (const expected of [platform.question, 'Bench A', 'Bench B', custom]) assert.ok(text.includes(expected))
+          const row = text.split('\n').find((line) => line.includes(platform.question))
+          assert.ok(row?.includes('user selected ["Bench B", "Bench A"]'))
+          assert.ok(row.includes('user supplied ' + JSON.stringify(custom)))
+          assert.match(text.split('\n').find((line) => line.includes(question.question)) ?? '', /user skipped this question/u)
         }
       }
       report({
@@ -366,19 +449,12 @@ async function worker(root, fixtureUrl, phase, baseline, writerPid) {
   for (const cuts of [[3], [1, 3], [2, 3]]) await revisions(state, cuts)
 }
 
-function runSmoke(args) {
-  const baseline = args[0] === '--m3-baseline'
-  const files = baseline ? args.slice(1) : args
-  assert.ok(files.length <= 1, 'Usage: node scripts/memory-smoke.mjs [--m3-baseline] [local-tarball]')
-  const tarball = files[0] ?? new URL('../.cache/dsh-contaxis.tgz', import.meta.url)
+function installConsumer(root, tarball, env) {
   const fixture = new URL('../test/support/dsh-fixture.ts', import.meta.url)
   const hostModules = fileURLToPath(new URL('../node_modules/', import.meta.url))
-  using scratch = mkdtempDisposableSync(join(tmpdir(), 'contaxis-memory-smoke-'))
-  const root = scratch.path
+  mkdirSync(root, { recursive: true })
   copyFileSync(tarball, join(root, 'bundle.tgz'))
   writeFileSync(join(root, 'package.json'), JSON.stringify({ private: true, type: 'module', dependencies: { 'dsh-contaxis': 'file:bundle.tgz' } }))
-  const env = { ...process.env, DSH_HOME: join(root, 'home'), TMP: root, TEMP: root, TMPDIR: root }
-  for (const key of ['NODE_OPTIONS', 'NODE_PATH']) delete env[key]
   execSync('npm install --offline --ignore-scripts --legacy-peer-deps --no-audit --no-fund --no-package-lock', { cwd: root, env, stdio: 'inherit' })
   const packed = JSON.parse(readFileSync(join(root, 'node_modules', 'dsh-contaxis', 'package.json'), 'utf8'))
   for (const entry of ['.', './preset', './engine']) assert.ok(packed.exports?.[entry], 'Missing packed export: ' + entry)
@@ -393,20 +469,37 @@ function runSmoke(args) {
   copyFileSync(fixture, fixturePath)
   const script = join(root, 'memory-smoke.mjs')
   copyFileSync(fileURLToPath(import.meta.url), script)
-  const launch = (phase, pid) =>
-    execFileSync(process.execPath, [script, '--worker', root, pathToFileURL(fixturePath).href, phase, String(baseline), String(pid)], {
+  return (dataRoot, phase, baseline, pid = 0) =>
+    execFileSync(process.execPath, [script, '--worker', dataRoot, pathToFileURL(fixturePath).href, phase, String(baseline), String(pid)], {
       cwd: root,
       env,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'inherit'],
+      stdio: 'inherit',
       timeout: 60_000,
       windowsHide: true,
     })
-  const output = launch('write', 0)
-  process.stdout.write(output)
-  const { pid } = JSON.parse(readFileSync(join(root, 'sessions', 'late', 'fixture.json'), 'utf8'))
-  process.stdout.write(launch('reopen', pid))
-  process.stdout.write('Packed memory smoke passed in two processes.\n')
+}
+
+function runSmoke(args) {
+  const baseline = args[0] === '--m3-baseline'
+  const previous = args[0] === '--previous-m3'
+  const files = args.slice(baseline ? 1 : previous ? 2 : 0)
+  assert.ok(files.length <= 1 && (!previous || args[1]), 'Usage: node scripts/memory-smoke.mjs [--m3-baseline | --previous-m3 old-tarball] [local-tarball]')
+  const tarball = files[0] ?? new URL('../.cache/dsh-contaxis.tgz', import.meta.url)
+  using scratch = mkdtempDisposableSync(join(tmpdir(), 'contaxis-memory-smoke-'))
+  const root = scratch.path
+  const env = { ...process.env, DSH_HOME: join(root, 'home'), TMP: root, TEMP: root, TMPDIR: root }
+  for (const key of ['NODE_OPTIONS', 'NODE_PATH']) delete env[key]
+  const run = installConsumer(join(root, 'consumer'), tarball, env)
+  const creator = (dataRoot, name) => JSON.parse(readFileSync(join(dataRoot, 'sessions', name, 'fixture.json'), 'utf8')).pid
+  run(root, 'write', baseline)
+  run(root, 'reopen', baseline, creator(root, 'late'))
+  if (previous) {
+    const older = installConsumer(join(root, 'm3-consumer'), args[1], env)
+    const migration = join(root, 'migration')
+    older(migration, 'compat-write', true)
+    run(migration, 'compat-reopen', false, creator(migration, 'previous-handoff'))
+  }
+  process.stdout.write('Packed memory smoke passed across fresh processes.\n')
 }
 
 const args = process.argv.slice(2)
