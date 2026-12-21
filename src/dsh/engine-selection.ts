@@ -90,3 +90,17 @@ export async function readCompactionEvent(session: Session, seq: number): Promis
   const rows = await session.readEvents(SessionLogOffset(seq), SessionLogOffset(seq + 1))
   return rows.length === 1 && rows[0].seq === seq ? rows[0] : undefined
 }
+
+/** Match the public DSH compaction envelope's initial system message and selected replay. */
+export function engineReplayMessages(session: Session, selected: readonly SessionSeq[]): readonly Message[] {
+  const first = session.surface.nodes[0]
+  const system = session.surface.systemNodes[0]
+  const seqs = system?.seq === first ? [first, ...selected] : selected
+  return Object.freeze(
+    seqs.flatMap((seq) => {
+      const event = session.eventAt(seq)
+      if (!event) throw new Error('Manual compaction could not read a selected event')
+      return session.deriveEventMessage(event) ?? []
+    })
+  )
+}

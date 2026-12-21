@@ -7,6 +7,7 @@ import { readUserOccurrence } from '../session/decisions'
 import { applyEvent, initSnapshot, type SessionSnapshot } from '../session/projection'
 import { getLoggedMessage } from '../session/session-log'
 import type { SourceSpan } from '../session/sources'
+import { checkpointClosing, checkpointOpening } from './engine-checkpoint'
 import { readToolReplacement } from './tool-replacement'
 import { lateQuestionKind, questionToolName } from './question-data'
 import { questionServiceFor } from './question-service'
@@ -18,10 +19,6 @@ type EventReader = (seq: number) => Promise<SessionEvent | undefined>
 
 const stepEvidenceLimit = 256
 const checkpointDepthLimit = 64
-// Framing written by the supported DSH basic compaction backend.
-const checkpointOpening =
-  'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.\n\n<compacted-summary>'
-const checkpointClosing = '</compacted-summary>'
 
 interface CheckpointReplay {
   offset: number

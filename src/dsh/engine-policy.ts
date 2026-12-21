@@ -53,6 +53,8 @@ export interface EngineFailure {
 }
 
 export interface EnginePolicy {
+  /** A smaller idle range when a live verification obligation prevents the native selection. */
+  selectManual?(agent: Agent, signal: AbortSignal): Promise<readonly SessionSeq[] | undefined>
   /** Resolve read-only manual facts while the host holds its maintenance window. */
   prepareManual?(input: EngineInput): Promise<void>
   /** Recheck execution ownership and all content protection, synchronously. */

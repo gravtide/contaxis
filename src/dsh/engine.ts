@@ -3,6 +3,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type { CommandId } from '@deepseek-ai/dsh-commands'
 import { ManualCompactionError, type CompactionResult } from '@deepseek-ai/dsh-compaction'
+import { commitManualCompaction } from './engine-manual'
 import { BasicCompactionEngine, type BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
 import type {} from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import type { Message, TextBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
@@ -13,7 +14,7 @@ import { sessionKeyFromHeader } from '../session/session-log'
 import { sameSessionKey } from '../session/sources'
 import type { CompactionPlan, EngineAdoption, EngineFailure, EngineInput, EnginePolicy, LocalSummary } from './engine-policy'
 import { checkCompactionAdoption, type CompactionAdoption } from './engine-receipt'
-import { captureSurface, containsRange, matchCompactionRegion, sameSurface, type CompactionSurface } from './engine-selection'
+import { captureSurface, containsRange, engineReplayMessages, matchCompactionRegion, sameSurface, type CompactionSurface } from './engine-selection'
 
 export type { CompactionPlan, EngineAdoption, EngineFailure, EngineInput, EnginePolicy, LocalSummary } from './engine-policy'
 export { readCompactionAdoption } from './engine-receipt'
@@ -43,12 +44,13 @@ interface Operation {
   readonly mode: Mode
   readonly surface: CompactionSurface
   readonly controller: AbortController
-  readonly from: number
   input?: EngineInput
   compiled?: LocalSummary
+  selectedManual?: boolean
+  from: number
 }
 
-function error(code: 'busy' | 'changed' | 'summary' | 'commit' | 'persistence', message: string): ManualCompactionError {
+function error(code: 'busy' | 'cancelled' | 'changed' | 'summary' | 'commit' | 'persistence', message: string): ManualCompactionError {
   return new ManualCompactionError(code, message)
 }
 
@@ -248,10 +250,12 @@ export class ContaxisEngine extends BasicCompactionEngine {
     let failure: { error: unknown } | undefined
     try {
       try {
-        result =
-          mode.kind === 'manual'
-            ? await super.compactNow(agent, operationSignal, mode.commandId)
-            : await super.compactRegion(mode.selected[0], mode.selected.at(-1)!, agent, operationSignal)
+        if (mode.kind === 'manual') {
+          const selected = binding.policy.selectManual ? await this.compactSelectedManual(operation, operationSignal, ownsBinding) : undefined
+          result = selected ?? (await super.compactNow(agent, operationSignal, mode.commandId))
+        } else {
+          result = await super.compactRegion(mode.selected[0], mode.selected.at(-1)!, agent, operationSignal)
+        }
       } catch (error) {
         failure = { error }
       }
@@ -265,7 +269,11 @@ export class ContaxisEngine extends BasicCompactionEngine {
         compiled: operation.compiled,
         result: result ?? undefined,
       }
-      if (result !== null || session.seq !== operation.from) {
+      if (
+        result !== null ||
+        (!operation.selectedManual && session.seq !== operation.from) ||
+        (operation.selectedManual && operation.compiled && session.seq !== operation.from)
+      ) {
         const checked = await checkCompactionAdoption(session, window).catch(() => ({ kind: 'unknown' }) as const)
         if (checked.kind === 'adopted') {
           const { adoption } = checked
@@ -298,6 +306,79 @@ export class ContaxisEngine extends BasicCompactionEngine {
     } finally {
       this.running.delete(session)
       this.liveOperations.delete(operation)
+    }
+  }
+
+  private compactSelectedManual(operation: Operation, signal: AbortSignal, ownsBinding: () => boolean): Promise<CompactionResult | undefined> {
+    const { agent, binding, surface, mode } = operation
+    const { session, policy } = binding
+    if (mode.kind !== 'manual' || !policy.selectManual) return Promise.resolve(undefined)
+    try {
+      return agent.runMaintenance(async (agentSignal) => {
+        const combined = AbortSignal.any([signal, agentSignal])
+        let at: number = session.seq
+        let changed = false
+        const stop = this.ctx.on('session/event', (subject, event) => {
+          if (subject !== session) return
+          if (event.seq !== at || (event.type !== 'command/run' && event.type !== 'command/done')) changed = true
+          at = event.seq + 1
+        })
+        const validate = () => {
+          if (agentSignal.aborted) throw error('cancelled', 'The manual compaction was cancelled')
+          combined.throwIfAborted()
+          if (
+            !ownsBinding() ||
+            this.ctx.get('agents')?.turnBoundaryOf(session).openTurnStartSeq !== null ||
+            changed ||
+            at !== session.seq ||
+            !sameSurface(session, surface)
+          )
+            throw error('changed', 'The manual compaction basis changed before commit')
+        }
+        try {
+          validate()
+          const selected = await policy.selectManual?.(agent, combined)
+          validate()
+          if (!selected) {
+            operation.from = session.seq
+            return undefined
+          }
+          operation.selectedManual = true
+          if (!containsRange(surface.nodes, selected)) throw error('changed', 'The manual compaction selection is stale')
+          const input: EngineInput = {
+            agent,
+            session,
+            trigger: 'manual',
+            sourceCommandId: mode.commandId,
+            shadowedSeqs: Object.freeze([...selected]),
+            surfaceSeqs: Object.freeze([...surface.nodes]),
+            contentGeneration: surface.contentGeneration,
+            messages: engineReplayMessages(session, selected),
+            tools: session.requestHeader()?.tools,
+            signal: combined,
+          }
+          operation.input = input
+          await policy.prepareManual?.(input)
+          validate()
+          if (!policy.canCommit(input)) throw error('changed', 'The manual compaction range is no longer eligible')
+          const compiled = await policy.compile(input)
+          validate()
+          if (!compiled || !policy.canCommit(input)) throw error('changed', 'The manual compaction handoff could not be verified')
+          const summary = cloneText(compiled.summary)
+          const rawOutput = cloneText(compiled.rawOutput)
+          if (!summary.some(({ text }) => text.trim()) || !rawOutput.length) throw error('summary', 'The Contaxis policy produced an empty handoff')
+          operation.compiled = { summary, rawOutput }
+          operation.from = session.seq
+          return await commitManualCompaction(this.ctx, input, operation.compiled, validate, () => policy.canCommit(input))
+        } catch (cause) {
+          if (agentSignal.aborted) throw new ManualCompactionError('cancelled', 'The manual compaction was cancelled', { cause })
+          throw cause
+        } finally {
+          stop()
+        }
+      })
+    } catch (cause) {
+      throw new ManualCompactionError('busy', 'Manual compaction requires an idle agent', { cause })
     }
   }
 
