@@ -7,6 +7,7 @@ import { activeMemoryReasons, type MemoryEntry } from '../memory/obligations'
 import { createLocalManagement } from './local-management'
 import type { ContaxisObserver } from './observer'
 import { localManagementAccess, type LocalManagementStatus } from './ownership'
+import { installRequestInputGuard } from './request-input-guard'
 import { createRecallHandler, inspectRecallRanges } from './recall'
 import { historyToolName } from '../recovery/evidence'
 import type { registerHistoryTool } from './history-tool'
@@ -186,22 +187,35 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
   let capacity: ReturnType<typeof import('./capacity').createCapacityManagement> | undefined
   let capacityTools: Awaited<ReturnType<typeof installCapacityTools>>
   ctx.effect(() => preset.dispose)
-  ctx.on('agent/pre-step', async ({ agent, turn, step, signal, messages, modelSelection }, next) => {
-    const decision = await next()
-    if (decision.kind !== 'enter') return decision
+  const onEnter: Parameters<typeof installRequestInputGuard>[2] = async ({ agent, turn, step, signal, messages, modelSelection }, decision, input) => {
     try {
       preset.bind(agent, { turn, step }, signal)
     } catch {
       // A missed registration leaves this step unobserved.
-      return decision
+      return
+    }
+    if (input && capacity && recall && manage) {
+      try {
+        const located = await manage.locateAutomatic(agent, turn, input, signal)
+        if (located?.valid()) await recall.stageAutomatic(agent, { turn, step, input: decision.messages, ...located }, signal)
+      } catch (error) {
+        ctx.logger.debug('Contaxis could not verify automatic read recovery for the current step.', error)
+      }
     }
     await manage?.(agent, signal, { turn, step, messages: decision.messages.filter((message) => messages.includes(message)) })
     await capacity?.onStep(agent, { turn, step, admitted: decision.messages, target: modelSelection }, signal)
-    return decision
-  })
+  }
+  const guard = capacityEnabled ? installRequestInputGuard(ctx, canManage, onEnter) : undefined
+  if (!guard)
+    ctx.on('agent/pre-step', async (step, next) => {
+      const decision = await next()
+      if (decision.kind === 'enter') await onEnter(step, decision, undefined)
+      return decision
+    })
   const recall = enabled
     ? createRecallHandler(ctx, canManage, {
         ...(capacityEnabled && {
+          registerRequest: guard?.registerRequest,
           canFitRecall: (agent, tokens, seqs, signal) => capacity?.canFitRecall(agent, tokens, seqs, signal) ?? Promise.resolve(false),
           async locateHistory(agent, span, signal) {
             if (!capacityTools) return undefined
@@ -211,7 +225,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
         }),
       })
     : undefined
-  if (recall) manage = createLocalManagement(ctx, (agent) => canManage(agent) && !recall.protects(agent), canManage)
+  if (recall) manage = createLocalManagement(ctx, (agent) => canManage(agent) && !recall.protects(agent), canManage, capacityEnabled)
   if (capacityEnabled && manage && recall) {
     const local = manage
     const modules = await Promise.all([import('./capacity'), import('./engine'), import('./paging')]).catch(() => undefined)
@@ -282,7 +296,11 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
       const history = await tools?.history(agent)?.inspectWithMemory(agent, 3 - memory.length, signal)
       const historicalRanges =
         tools && history ? history.locations.slice(0, 3).map((location) => tools.describe({ ...location, missing: location.missing.slice(0, 3) })) : []
-      return { kind: 'success', text: [text, ...ranges, ...historicalRanges, ...memory, ...(history?.memory ?? [])].join('\n') }
+      const issue = recall?.lastIssue(agent)
+      return {
+        kind: 'success',
+        text: [text, ...ranges, ...historicalRanges, ...memory, ...(history?.memory ?? []), ...(issue ? ['Recall blocked: ' + issue] : [])].join('\n'),
+      }
     },
   })
 }

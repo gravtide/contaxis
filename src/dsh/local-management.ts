@@ -4,9 +4,10 @@ import type { FileSystem } from '@deepseek-ai/dsh-fs'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolStep } from '@deepseek-ai/dsh-tools'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { explicitReadTargets } from '../recovery/need'
 import { planDuplicate, planLogExcerpt, type ReadCandidate } from '../context/pruning'
 import { readLineIntents, requestsOriginalRetention } from '../context/retention'
 import { formMemory } from '../memory/formation'
@@ -16,10 +17,12 @@ import type { SessionSnapshot } from '../session/projection'
 import type { RequestKey } from '../session/requests'
 import { sessionKeyFromHeader } from '../session/session-log'
 import { readSourceSpan, sameSessionKey, type SourceSpan } from '../session/sources'
+import { createAutomaticReadIndex } from './automatic-read-locator'
 import { createReadLineMemory, type ReadLineMemory } from './memory-read-retention'
 import type { ContaxisObserver } from './observer'
 import { loadReadIdentity } from './read-identity'
 import { createReadObserver, type CompleteRead, type ReadBinding, type ReadObservation } from './read-observation'
+import type { GuardedInput } from './request-input-guard'
 import { restoreReadRetentionFold } from './read-retention'
 import { matchesToolReplacementPrice, readToolReplacement, replaceToolResult } from './tool-replacement'
 
@@ -244,7 +247,12 @@ async function propose(
 }
 
 /** Install once in the managed preset; the caller runs it only for an admitted pre-step. */
-export function createLocalManagement(ctx: Context, canManage: (agent: Agent) => boolean, canObserve: (agent: Agent) => boolean = canManage) {
+export function createLocalManagement(
+  ctx: Context,
+  canManage: (agent: Agent) => boolean,
+  canObserve: (agent: Agent) => boolean = canManage,
+  automaticRecovery = false
+) {
   const presetRevision = randomUUID()
   const fileSystem = randomUUID()
   const members = new WeakMap<Session, ManagedSession>()
@@ -252,6 +260,8 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
   const invalidReplay = new WeakSet<Session>()
   const replays = new WeakMap<Session, Promise<void>>()
   const lineMemory = new WeakMap<Session, ReadLineMemory>()
+  const automaticReads = new WeakMap<Session, ReturnType<typeof createAutomaticReadIndex>>()
+  const declarations = new WeakMap<Agent, { readonly turn: number; readonly signal: AbortSignal; readonly tools: ToolStep }>()
   const windows = new WeakMap<Session, number>()
   const writing = new WeakSet<Session>()
   const suspended = new WeakSet<Session>()
@@ -272,11 +282,13 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
     const existing = replays.get(session)
     if (existing) return existing
     const memory = createReadLineMemory(session)
-    const replay = restoreReadRetentionFold(session, signal, memory.facts)
+    const index = automaticRecovery && session.inheritedEventCount === 0 ? createAutomaticReadIndex(session, session.seq) : undefined
+    const replay = restoreReadRetentionFold(session, signal, { ...memory.facts, attempted: index?.attempted })
       .then(async (state) => {
         if (!state || agent.session !== session || !ownership(agent)) return
         restored.set(session, state)
         lineMemory.set(session, memory)
+        if (index) automaticReads.set(session, index)
         await memory.resolve(signal)
       })
       .finally(() => replays.delete(session))
@@ -300,6 +312,16 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
     await restore(agent, signal)
     return undefined
   })
+  if (automaticRecovery)
+    ctx.on('system-prompt/assemble', async (_input, assembly, next) => {
+      const result = await next()
+      const { agent, session, signal, toolStep } = assembly
+      if (agent && session === agent.session && signal && !signal.aborted && toolStep?.agent === agent && ownership(agent)) {
+        const turn = ctx.get('agents')?.turnBoundaryOf(session).lastTurn
+        if (turn !== undefined) declarations.set(agent, { turn, signal, tools: toolStep })
+      }
+      return result
+    })
   ctx.on('agent/status', ({ agent, status }) => {
     if (status === 'idle' && ownership(agent)) return lineMemory.get(agent.session)?.resolve()
   })
@@ -365,11 +387,51 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
     members.delete(session)
     restored.delete(session)
     lineMemory.delete(session)
+    automaticReads.delete(session)
     invalidReplay.delete(session)
     replays.delete(session)
     windows.delete(session)
     reader.release(session)
   })
+
+  async function locateAutomatic(agent: Agent, turn: number, input: GuardedInput, signal: AbortSignal) {
+    const targets = explicitReadTargets(input.text)
+    if (!automaticRecovery || !targets.length || !input.valid()) return undefined
+    const { session } = agent
+    const step = declarations.get(agent)
+    if (step?.turn !== turn || step.signal !== signal) return undefined
+    await restore(agent, signal)
+    const fold = restored.get(session)
+    const index = automaticReads.get(session)
+    if (!fold || !index || fold.admittedAt(input.message.id) !== undefined) return undefined
+    resolveRead ??= await readIdentity
+    const definition = resolveRead?.(ctx, agent)
+    if (!definition || !step.tools.declares(definition)) return undefined
+    const fs = fileSystemOf(ctx)
+    const valid = () =>
+      input.valid() &&
+      ownership(agent) &&
+      !invalidReplay.has(session) &&
+      automaticReads.get(session) === index &&
+      declarations.get(agent) === step &&
+      fs !== undefined &&
+      fileSystemOf(ctx) === fs &&
+      fileSystemOf(agent.ctx) === fs &&
+      resolveRead?.(ctx, agent) === definition &&
+      step.tools.declares(definition)
+    if (!valid()) return undefined
+    const { name, description, parameters, deferLoading } = definition
+    const schema = { name, description, parameters, ...(deferLoading === true && { deferLoading }) }
+    const observed = new Set(reader.read(agent).flatMap((record) => (record.kind === 'complete' ? [record.seq] : [])))
+    const seq = session.seq
+    const spans = await index.locate(
+      targets,
+      schema,
+      (resultSeq) => observed.has(resultSeq),
+      () => session.seq === seq && valid()
+    )
+    if (spans.length) return { spans, valid }
+  }
 
   function newRetentionInput(session: Session, message: UserMessage): boolean {
     return restored.get(session)?.admittedAt(message.id) === undefined && (readLineIntents(message).length > 0 || requestsOriginalRetention(message))
@@ -545,6 +607,7 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
   }
 
   return Object.assign(manage, {
+    locateAutomatic,
     protects,
     retainedReadSeqs,
     memoryOf: (agent: Agent) => (ownership(agent) ? (lineMemory.get(agent.session)?.read() ?? []) : []),

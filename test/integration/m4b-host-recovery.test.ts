@@ -1,0 +1,230 @@
+import assert from 'node:assert/strict'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { expect, it } from 'vitest'
+import Engine from '../../src/dsh/engine'
+import * as preset from '../../src/dsh/preset'
+import { readToolReplacement } from '../../src/dsh/tool-replacement'
+import { capacityPresets, withCapacityFixture } from '../support/capacity-fixture'
+import { read } from '../support/contaxis-fixture'
+import { send } from '../support/dsh-fixture'
+import { readFileThroughAgent } from '../support/read-fixture'
+
+const modules = { engine: Engine, preset }
+const file = 'record.txt'
+const query = (line: number) => '首次读取 record.txt 的第 ' + line + ' 行原文是什么？'
+const lines = Array.from({ length: 64 }, (_, index) => 'log ' + String(index + 1).padStart(4, '0') + (index === 31 ? ' result FAIL' : ' status idle'))
+const payload = lines.join('\r\n') + '\r\n'
+const row = (line: number) => String(line) + ': ' + lines[line - 1]
+const body = (message: { content: readonly { type: string; text?: string }[] }) => message.content.flatMap((block) => block.text ?? []).join('')
+
+async function results(agent: Agent) {
+  return (await agent.session.readEvents()).filter((event) => event.type === 'tool/result')
+}
+
+it('recovers the missing original range after a cold reopen and reuses already covered rows', async () => {
+  await withCapacityFixture(async ({ ctx, create, resume, model, workspace }) => {
+    await writeFile(join(workspace, file), payload)
+    const handle = await create('host-cold-recovery', capacityPresets.managed)
+    const { agent } = handle
+    await readFileThroughAgent(model, agent, { file_path: file })
+    const [original] = await results(agent)
+    await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
+    await send(agent, 'Continue reviewing the record.')
+    const [, excerpt] = await results(agent)
+    assert.ok(excerpt)
+    expect(body(excerpt.data.message)).not.toContain(row(16))
+    expect(body(excerpt.data.message)).toContain(row(32))
+    const id = agent.id
+    await handle.dispose()
+
+    await writeFile(join(workspace, file), 'The file now contains only a new version.')
+    const { agent: reopened } = await resume(id, capacityPresets.managed)
+    await send(reopened, query(32))
+    expect(await results(reopened)).toHaveLength(2)
+
+    const cursor = reopened.session.seq
+    await send(reopened, query(16))
+    const logged = await reopened.session.readEvents(cursor)
+    const replacement = logged.find((event) => event.type === 'tool/result' && event.surfaceOp !== 'append')
+    assert.ok(replacement?.type === 'tool/result')
+    const admitted = logged.find((event) => event.type === 'user/message' && body(event.data) === query(16))
+    assert.ok(admitted)
+    expect(replacement.seq).toBeLessThan(admitted.seq)
+    expect(await readToolReplacement(reopened.session, replacement)).toMatchObject({ originalSeq: original.seq })
+    expect(replacement.data.message.id).toBe(original.data.message.id)
+    expect(replacement.data.message.toolCallId).toBe(original.data.message.toolCallId)
+    const delivered = model.requests.at(-1)?.messages.find((message) => message.id === original.data.message.id)
+    assert.ok(delivered)
+    expect(body(delivered).split(row(16))).toHaveLength(2)
+    expect(body(delivered)).toContain(row(32))
+    expect(body(delivered)).not.toContain('new version')
+    await expect.poll(() => read(ctx, reopened.session).presented.has(replacement.seq)).toBe(true)
+
+    await send(reopened, query(16))
+    expect(await results(reopened)).toHaveLength(3)
+    expect(model.requests.every(({ purpose }) => purpose === undefined)).toBe(true)
+  }, modules)
+})
+
+it.each(['failed', 'truncated'] as const)('never substitutes a later successful read after a %s first call', async (first) => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    const { agent } = await create('host-first-' + first, capacityPresets.managed)
+    if (first === 'truncated') await writeFile(join(workspace, file), payload)
+    await readFileThroughAgent(model, agent, { file_path: file, ...(first === 'truncated' && { limit: 5 }) })
+    const [early] = await results(agent)
+    expect(early.data.message.isError).toBe(first === 'failed')
+    expect(body(early.data.message)).not.toContain(row(16))
+
+    await writeFile(join(workspace, file), payload)
+    await readFileThroughAgent(model, agent, { file_path: file })
+    const [, later] = await results(agent)
+    await expect.poll(() => read(ctx, agent.session).presented.get(later.seq)?.complete).toBe(true)
+    await send(agent, 'Continue reviewing the record.')
+    const [, , excerpt] = await results(agent)
+    assert.ok(excerpt)
+    expect(body(excerpt.data.message)).not.toContain(row(16))
+
+    await send(agent, query(16))
+    expect(await results(agent)).toHaveLength(3)
+    expect(
+      model.requests
+        .at(-1)
+        ?.messages.filter((message) => message.role === 'tool')
+        .map(body)
+        .join('\n')
+    ).not.toContain(row(16))
+  }, modules)
+})
+
+it('leaves a same-name source ambiguous until the user supplies its directory', async () => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    const { agent } = await create('host-ambiguous-first-read', capacityPresets.managed)
+    await mkdir(join(workspace, 'east'))
+    await mkdir(join(workspace, 'west'))
+    await writeFile(join(workspace, 'east', file), payload.replaceAll('log 00', 'log 10'))
+    await writeFile(join(workspace, 'west', file), payload.replaceAll('log 00', 'log 20'))
+    for (const directory of ['east', 'west']) {
+      await readFileThroughAgent(model, agent, { file_path: directory + '/' + file })
+      const result = (await results(agent)).at(-1)
+      assert.ok(result)
+      await expect.poll(() => read(ctx, agent.session).presented.get(result.seq)?.complete).toBe(true)
+      await send(agent, 'Continue the review.')
+    }
+    const before = await results(agent)
+    await send(agent, query(16))
+    expect(await results(agent)).toHaveLength(before.length)
+    await send(agent, '首次读取 west/record.txt 的第 16 行原文是什么？')
+    const recovered = (await results(agent)).at(-1)
+    assert.ok(recovered)
+    expect(recovered.seq).toBeGreaterThan(before.at(-1)!.seq)
+    expect(body(recovered.data.message)).toContain(row(16).replace('0016', '2016'))
+    expect(body(recovered.data.message)).not.toContain(row(16).replace('0016', '1016'))
+  }, modules)
+})
+
+it('uses the final request controls and resumes after an applicable request prepend is removed', async () => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    await writeFile(join(workspace, file), payload)
+    const { agent } = await create('host-recovery-request-order', capacityPresets.managed)
+    await readFileThroughAgent(model, agent, { file_path: file })
+    const [original] = await results(agent)
+    await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
+    await send(agent, 'Continue.')
+    const before = await results(agent)
+    expect(body(before.at(-1)!.data.message)).not.toContain(row(16))
+
+    const off = ctx.on(
+      'agent/request',
+      async ({ agent: subject }, next) => {
+        const config = await next()
+        if (subject === agent) return { ...config, maxTokens: 99_900 }
+        return config
+      },
+      { prepend: true }
+    )
+    try {
+      await send(agent, query(16))
+      expect(model.requests.at(-1)?.maxTokens).toBe(99_900)
+      expect(await results(agent)).toHaveLength(before.length)
+    } finally {
+      off()
+    }
+
+    // An outside listener still receives its message replacement with the same ID.
+    const rewrite = ctx.on(
+      'agent/pre-step',
+      async ({ agent: subject }, next) => {
+        const step = await next()
+        if (subject !== agent || step.kind !== 'enter') return step
+        const substitute = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '只处理新版。' }] })
+        return { ...step, messages: step.messages.map((message) => (body(message) === query(16) ? { ...message, content: substitute.content } : message)) }
+      },
+      { prepend: true }
+    )
+    await send(agent, query(16))
+    rewrite()
+    expect(model.requests.at(-1)?.messages.at(-1)?.content).toEqual([{ type: 'text', text: '只处理新版。' }])
+    expect(await results(agent)).toHaveLength(before.length)
+
+    // The high cap was committed by DSH; restore the normal request window.
+    const reset = ctx.on('agent/request', async (_, next) => ({ ...(await next()), maxTokens: 1024 }), { prepend: true })
+    await send(agent, query(16))
+    reset()
+    expect(await results(agent)).toHaveLength(before.length + 1)
+  }, modules)
+})
+
+it.each(['before', 'after'] as const)('accounts for cancellation %s the replacement is adopted', async (when) => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    await writeFile(join(workspace, file), payload)
+    const { agent } = await create('host-recovery-cancel-' + when, capacityPresets.managed)
+    await readFileThroughAgent(model, agent, { file_path: file })
+    const [original] = await results(agent)
+    await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
+    await send(agent, 'Continue.')
+    const before = await results(agent)
+    expect(body(before.at(-1)!.data.message)).not.toContain(row(16))
+    const count = model.requests.length
+    const cancel = () => agent.cancel({ kind: 'user' }, { keepInbox: true })
+    const off =
+      when === 'before'
+        ? ctx.on(
+            'agent/request',
+            async ({ agent: subject }, next) => {
+              const config = await next()
+              if (subject === agent) cancel()
+              return config
+            },
+            { prepend: true }
+          )
+        : ctx.on('session/event', (session, event) => {
+            if (session === agent.session && event.type === 'tool/result' && event.surfaceOp !== 'append' && body(event.data.message).includes(row(16)))
+              cancel()
+          })
+    const cursor = agent.session.seq
+    try {
+      await send(agent, query(16))
+    } finally {
+      off()
+    }
+    expect(model.requests).toHaveLength(count)
+    expect((await agent.session.readEvents(cursor)).some((event) => event.type === 'user/message' && body(event.data) === query(16))).toBe(false)
+    const after = await results(agent)
+    expect(after).toHaveLength(before.length + Number(when === 'after'))
+    if (when === 'after') {
+      const adopted = after.at(-1)!
+      expect(agent.session.surface.nodes).toContain(adopted.seq)
+      expect(read(ctx, agent.session).presented.has(adopted.seq)).toBe(false)
+    }
+
+    agent.inbox.clear()
+    await send(agent, query(16))
+    const recovered = await results(agent)
+    expect(recovered).toHaveLength(before.length + 1)
+    if (when === 'after') expect(recovered.at(-1)?.seq).toBe(after.at(-1)?.seq)
+    await expect.poll(() => read(ctx, agent.session).presented.has(recovered.at(-1)!.seq)).toBe(true)
+  }, modules)
+})
