@@ -1,4 +1,4 @@
-import type { ToolCallBlock, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { ToolCallBlock, ToolSchema, UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { isDeepStrictEqual } from 'node:util'
 import { requestsOriginalRetention } from '../context/retention'
@@ -20,6 +20,8 @@ interface ToolCall {
 interface OpenStep extends RequestKey {
   readonly claims: readonly UserMessage[]
   readonly calls: Map<string, ToolCall>
+  readDeclaration?: ToolSchema
+  unpairedReads?: ToolCallBlock[]
   replied: boolean
   invalid: boolean
 }
@@ -72,7 +74,14 @@ function completeReadPath(call: ToolCall, result: Result): string | undefined {
 }
 
 /** Replay the live retention rule from committed, child-owned inputs and closed tool groups. */
+export interface ReadAttempt {
+  readonly call: ToolCallBlock
+  readonly result?: Result
+  readonly declaration?: ToolSchema
+}
+
 export interface ReadRetentionFacts {
+  attempted?(reads: readonly ReadAttempt[]): void
   accepted(event: SessionEvent<'user/message'>, request: RequestKey): void
   closed(reads: readonly { readonly call: ToolCallBlock; readonly result: Result }[], event: SessionEvent<'step/end'>): void
   ended(turn: number): void
@@ -87,6 +96,20 @@ export function createReadRetentionFold(session: Session, facts?: ReadRetentionF
   let lastBatch: ReadResult[] = []
   let retainingTurn: number | undefined
   let step: OpenStep | undefined
+  let readDeclaration: ToolSchema | undefined
+
+  function recordAttempts(current: OpenStep, closed: boolean) {
+    if (!facts?.attempted) return
+    const readCalls = [...current.calls.values()].filter(({ block }) => block.name === 'read')
+    if (!readCalls.length && !current.unpairedReads?.length) return
+    facts.attempted([
+      ...readCalls.map(({ block, result }) => ({
+        call: block,
+        ...(closed && !current.invalid && current.replied ? { result, declaration: current.readDeclaration } : {}),
+      })),
+      ...(current.unpairedReads ?? []).map((call) => ({ call })),
+    ])
+  }
   function observe(event: SessionEvent): boolean {
     switch (event.type) {
       case 'agent/inbox/spliced': {
@@ -105,14 +128,22 @@ export function createReadRetentionFold(session: Session, facts?: ReadRetentionF
         }
         break
       }
+      case 'request/header': {
+        if (!facts?.attempted) break
+        const declarations = event.data.header.tools?.filter(({ name }) => name === 'read')
+        readDeclaration = declarations?.length === 1 ? declarations[0] : undefined
+        break
+      }
       case 'session/end-seed':
       case 'turn/end':
         if (event.type === 'turn/end') facts?.ended(event.data.turn)
+        if (step && event.seq >= inherited) recordAttempts(step, false)
         retainingTurn = undefined
         pending = []
         step = undefined
         break
       case 'step/start':
+        if (step && event.seq >= inherited) recordAttempts(step, false)
         step = { ...event.data, claims: pending, calls: new Map(), replied: false, invalid: false }
         pending = []
         break
@@ -139,6 +170,7 @@ export function createReadRetentionFold(session: Session, facts?: ReadRetentionF
         if (!step || !sameStep(step, event.data) || event.surfaceOp !== 'append') break
         if (step.replied || event.data.interrupted || event.data.message.source.kind !== 'model') step.invalid = true
         step.replied = true
+        step.readDeclaration = readDeclaration
         for (const block of event.data.message.content) {
           if (block.type !== 'tool-call') continue
           if (step.calls.has(block.id)) step.invalid = true
@@ -148,8 +180,19 @@ export function createReadRetentionFold(session: Session, facts?: ReadRetentionF
       case 'tool/call': {
         if (!step || !sameStep(step, event.data)) break
         const call = step.calls.get(event.data.callId)
-        if (!call || call.seq !== undefined || call.block.name !== event.data.name || call.block.arguments !== event.data.arguments) step.invalid = true
-        else call.seq = event.seq
+        if (!call || call.seq !== undefined || call.block.name !== event.data.name || call.block.arguments !== event.data.arguments) {
+          step.invalid = true
+          // An unpaired read still prevents a later call from being taken as the first.
+          if (facts?.attempted && event.data.name === 'read') {
+            const reads = (step.unpairedReads ??= [])
+            reads.push({
+              type: 'tool-call',
+              id: event.data.callId,
+              name: event.data.name,
+              arguments: event.data.arguments,
+            })
+          }
+        } else call.seq = event.seq
         break
       }
       case 'tool/result': {
@@ -171,6 +214,7 @@ export function createReadRetentionFold(session: Session, facts?: ReadRetentionF
       case 'step/end': {
         if (!step || !sameStep(step, event.data)) break
         if (event.seq >= inherited) {
+          recordAttempts(step, true)
           const calls = [...step.calls.values()]
           const reads = calls.filter(({ block }) => block.name === 'read')
           if (!step.invalid && step.replied && calls.every(({ result }) => result)) {

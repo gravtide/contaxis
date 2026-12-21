@@ -94,7 +94,7 @@ function guardedPreset() {
         ...preset,
         async apply(ctx: Context, config: NonNullable<Parameters<typeof preset.apply>[1]>) {
           await preset.apply(ctx, config)
-          installRequestInputGuard(
+          const guard = installRequestInputGuard(
             ctx,
             (agent) => localManagementAccess(ctx, agent, config.localManagement === true).status === 'ready',
             async ({ agent, turn, step, signal }, _decision, input) => {
@@ -103,7 +103,7 @@ function guardedPreset() {
               pending.set(agent, { agent, input, turn, step, signal })
             }
           )
-          ctx.on('agent/request', async ({ agent, turn, step, signal }, next) => {
+          guard.registerRequest(async ({ agent, turn, step, signal }, next) => {
             const config = await next()
             const batch = pending.get(agent)
             if (batch?.turn === turn && batch.step === step && batch.signal === signal && batch.input.valid()) {

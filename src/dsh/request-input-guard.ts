@@ -1,13 +1,15 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { Context, Events } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import { carrierKeyOf, scopeChainOf, scopeOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
-import type { RequestKey } from '../session/requests'
+import type { LlmCallConfig, UserMessage } from '@deepseek-ai/dsh-llm'
+import { carrierKeyOf, scopeChainOf, scopeOf, scopeParentOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
 
 type PreStep = Events['agent/pre-step']
 type Step = Parameters<PreStep>[0]
 type Enter = Extract<Awaited<ReturnType<PreStep>>, { kind: 'enter' }>
+type Request = Events['agent/request']
+type RequestInput = Parameters<Request>[0]
+type Waterfall = 'agent/pre-step' | 'agent/request'
 
 export interface GuardedInput {
   readonly message: UserMessage
@@ -15,25 +17,74 @@ export interface GuardedInput {
   readonly valid: () => boolean
 }
 
+function outermost<K extends Waterfall>(ctx: Context, event: K, owns: (agent: Agent) => boolean) {
+  const scopedPrepend = new WeakMap<ScopeKey, number>()
+  let revision = 0
+  let globalPrepend = 0
+  let boundAt = 0
+  let listener: Events[K] | undefined
+  let unbind: (() => boolean) | undefined
+
+  const latestPrepend = (agent: Agent) => Math.max(globalPrepend, ...scopeChainOf(agent).map((key) => scopedPrepend.get(key) ?? 0))
+
+  // Cordis 4.2 declares a boolean here and passes EventOptions at runtime.
+  // Returning void observes registration without intercepting it.
+  ctx.on(
+    'internal/listener',
+    function (name, _listener, options: unknown) {
+      if (name !== event) return
+      const flags = options as { prepend?: boolean; global?: boolean } | undefined
+      if (options !== true && flags?.prepend !== true) return
+      const key = scopeOf(this)
+      if (key === undefined || flags?.global) globalPrepend = ++revision
+      else scopedPrepend.set(key, ++revision)
+    },
+    { global: true, prepend: true }
+  )
+
+  function bind() {
+    if (!listener) return
+    const unsubscribe = ctx.on(event, listener, { prepend: true })
+    unbind?.()
+    unbind = unsubscribe
+    boundAt = revision
+  }
+
+  ctx.on('internal/dispatch', (mode, name, args, carrier) => {
+    if (mode !== 'waterfall' || name !== event) return
+    const agent = (args[0] as Step | undefined)?.agent
+    // Cordis emits this notification before snapshotting the matching hooks.
+    // Rebind only for an affected dispatch in this preset.
+    if (agent && carrierKeyOf(carrier) === agent && owns(agent) && latestPrepend(agent) > boundAt) bind()
+  })
+
+  return {
+    register(callback: Events[K]) {
+      listener = callback
+      bind()
+    },
+    capture(agent: Agent) {
+      const order = boundAt
+      return () => latestPrepend(agent) <= order
+    },
+  }
+}
+
 /** Observe the inbox claim and the outermost pre-step result of this preset revision. */
 export function installRequestInputGuard(
   ctx: Context,
   canManage: (agent: Agent) => boolean,
   afterEnter: (step: Step, decision: Enter, input: GuardedInput | undefined) => Promise<void>
-): void {
+) {
   const preset = scopeOf(ctx)
   const claims = new WeakMap<Agent, { turn: number; messages: UserMessage[] }>()
-  const proposals = new WeakMap<Agent, RequestKey>()
-  const scopedPrepend = new WeakMap<ScopeKey, number>()
+  const proposals = new WeakMap<Agent, Pick<Step, 'turn' | 'step' | 'signal' | 'modelSelection'>>()
+  const requests = new WeakMap<Agent, { position: RequestInput; valid: () => boolean }>()
   let active = true
-  let revision = 0
-  let globalPrepend = 0
-  let boundAt = 0
-  let unbind: (() => boolean) | undefined
-
   const owns = (agent: Agent) =>
-    active && preset !== undefined && scopeChainOf(agent).includes(preset) && ctx.get('agents')?.get(agent.id) === agent && canManage(agent)
-  const latestPrepend = (agent: Agent) => Math.max(globalPrepend, ...scopeChainOf(agent).map((key) => scopedPrepend.get(key) ?? 0))
+    active && preset !== undefined && scopeParentOf(agent) === preset && ctx.get('agents')?.get(agent.id) === agent && canManage(agent)
+  const preSteps = outermost(ctx, 'agent/pre-step', owns)
+  const requestOrder = outermost(ctx, 'agent/request', owns)
 
   ctx.effect(() => () => {
     active = false
@@ -48,26 +99,11 @@ export function installRequestInputGuard(
     claim.messages.push(structuredClone(message))
   })
 
-  // Cordis 4.2 declares a boolean here and passes EventOptions at runtime.
-  // Returning void observes registration without intercepting it.
-  ctx.on(
-    'internal/listener',
-    function (name, _listener, options: unknown) {
-      if (name !== 'agent/pre-step') return
-      const flags = options as { prepend?: boolean; global?: boolean } | undefined
-      if (options !== true && flags?.prepend !== true) return
-      const key = scopeOf(this)
-      if (key === undefined || flags?.global) globalPrepend = ++revision
-      else scopedPrepend.set(key, ++revision)
-    },
-    { global: true, prepend: true }
-  )
-
-  const preStep: PreStep = async (step, next) => {
+  preSteps.register(async (step, next) => {
     const { agent, signal, turn } = step
     const session = agent.session
-    const order = boundAt
-    const position = { turn, step: step.step }
+    const ordered = preSteps.capture(agent)
+    const position = { turn, step: step.step, signal, modelSelection: { ...step.modelSelection } }
     const claim = claims.get(agent)
     proposals.set(agent, position)
     claims.delete(agent)
@@ -92,34 +128,43 @@ export function installRequestInputGuard(
       const agents = ctx.get('agents')
       const boundary = agents?.turnBoundaryOf(session)
       const valid = () => {
-        if (signal.aborted || !owns(agent) || agent.session !== session || proposals.get(agent) !== position || latestPrepend(agent) > order) return false
+        if (signal.aborted || !owns(agent) || agent.session !== session || proposals.get(agent) !== position || !ordered()) return false
         const current = agents?.turnBoundaryOf(session)
-        return (
-          boundary?.openTurnStartSeq != null &&
-          current?.openTurnStartSeq === boundary.openTurnStartSeq &&
-          current.lastTurn === turn &&
-          (current.lastStepStartSeq === boundary.lastStepStartSeq || current.lastStepBoundary?.kind === 'start') &&
-          isDeepStrictEqual(decision.messages, batch)
-        )
+        if (boundary?.openTurnStartSeq == null || current?.openTurnStartSeq !== boundary.openTurnStartSeq || current.lastTurn !== turn) return false
+        if (current.lastStepStartSeq !== boundary.lastStepStartSeq) {
+          const request = requests.get(agent)
+          if (
+            current.lastStepBoundary?.kind !== 'start' ||
+            request?.position.turn !== turn ||
+            request.position.step !== position.step ||
+            request.position.signal !== signal ||
+            !request.valid()
+          )
+            return false
+        }
+        return isDeepStrictEqual(decision.messages, batch)
       }
       if (valid()) input = { message, text: block.text, valid }
     }
     await afterEnter(step, decision, input)
     return decision
-  }
-
-  function bind() {
-    unbind?.()
-    unbind = ctx.on('agent/pre-step', preStep, { prepend: true })
-    boundAt = revision
-  }
-
-  bind()
-  ctx.on('internal/dispatch', (mode, name, args, carrier) => {
-    if (mode !== 'waterfall' || name !== 'agent/pre-step') return
-    const agent = (args[0] as Step | undefined)?.agent
-    // Cordis emits this notification before snapshotting the matching hooks.
-    // Rebind only for an affected dispatch in this preset.
-    if (agent && carrierKeyOf(carrier) === agent && owns(agent) && latestPrepend(agent) > boundAt) bind()
   })
+
+  return {
+    registerRequest(listener: Request) {
+      requestOrder.register(function (input, next) {
+        const { agent } = input
+        const ordered = requestOrder.capture(agent)
+        const selection = proposals.get(agent)?.modelSelection
+        let verified: { readonly config: LlmCallConfig; readonly snapshot: LlmCallConfig } | undefined
+        requests.set(agent, { position: input, valid: () => !!verified && ordered() && isDeepStrictEqual(verified.config, verified.snapshot) })
+        return listener.call(this, input, async () => {
+          const config = await next()
+          if (selection?.provider === config.provider && selection.model === config.model && selection.reasoningEffort === config.reasoningEffort)
+            verified = { config, snapshot: { ...config } }
+          return config
+        })
+      })
+    },
+  }
 }
