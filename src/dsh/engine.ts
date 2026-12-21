@@ -123,14 +123,13 @@ export class ContaxisEngine extends BasicCompactionEngine {
     const registry = this.ctx.get('agentPresets')
     const resolved = registry?.serviceFor(agent, 'compaction')
     const root = this.ctx[Context.root]
-    const competing = root.get('compaction') as BasicCompactionEngine | undefined
     return (
       resolved instanceof ContaxisEngine &&
       resolved.engineIdentity === this.engineIdentity &&
       !registry?.serviceFor(agent, 'toolResultPruner') &&
       !this.ctx.get('toolResultPruner') &&
       !root.get('toolResultPruner') &&
-      (!competing || competing.config?.auto === false)
+      !root.get('compaction')
     )
   }
 
@@ -257,10 +256,10 @@ export class ContaxisEngine extends BasicCompactionEngine {
           const { events } = await handle.read(expected.seq, 1)
           if (events.length !== 1 || !isDeepStrictEqual(events[0], expected)) return false
         }
-        return true
       } finally {
         await handle.close()
       }
+      return this.ctx.get('sessionPersistence')?.identity === persistence.identity
     } catch {
       return false
     }
@@ -318,8 +317,8 @@ export class ContaxisEngine extends BasicCompactionEngine {
         shadowedSeqs: Object.freeze([...shadowedSeqs]),
         surfaceSeqs: Object.freeze([...surface.nodes]),
         contentGeneration: surface.contentGeneration,
-        messages: input.messages,
-        tools: input.tools,
+        messages: Object.freeze([...input.messages]),
+        tools: input.tools && Object.freeze([...input.tools]),
         ...(mode.kind === 'manual' && mode.commandId !== undefined && { sourceCommandId: mode.commandId }),
       }
       operation.input = candidate
