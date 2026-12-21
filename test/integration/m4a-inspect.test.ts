@@ -36,6 +36,7 @@ it('shows at most three committed memory ranges and preserves confirmed use acro
       const first = await inspect()
       const second = await inspect()
       assert.ok(first?.result.kind === 'success' && second?.result.kind === 'success')
+      assert.ok(typeof first.result.text === 'string' && typeof second.result.text === 'string')
       const formatting = (text: string) => text.split('\n').filter((line) => line.startsWith('Memory #'))
       const lines = formatting(first.result.text)
       expect(lines).toHaveLength(3)
