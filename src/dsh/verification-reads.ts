@@ -1,7 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { proposedVerificationTargets, verificationDependency } from '../recovery/dependencies'
-import { parseReadTarget, type ReadTarget } from '../recovery/need'
+import { parseReadTargetList, type ReadTarget } from '../recovery/need'
 import type { DecisionSource } from '../session/decisions'
 import type { GuardedInput } from './request-input-guard'
 import { createVerificationJournal, verificationQuestion } from './verification-journal'
@@ -25,24 +25,19 @@ function possibleTargets(sources: readonly DecisionSource[]): readonly ReadTarge
     if (source.role === 'user' && !source.question && !source.userReplay) possible.push(...proposedVerificationTargets(source.text))
     const question = source.question
     if (!question) continue
+    const labels: string[] = []
     if (question.form === 'pending') {
       for (const entry of question.questions) {
-        if (verificationQuestion(entry)) {
-          for (const { label } of entry.options ?? []) {
-            const target = parseReadTarget(label)
-            if (target) possible.push(target)
-          }
-        }
+        if (verificationQuestion(entry)) labels.push(...(entry.options ?? []).map(({ label }) => label))
       }
     } else {
       for (const entry of question.questions) {
         if (!verificationQuestion(entry) || entry.answer.state !== 'answered') continue
-        for (const label of [...entry.answer.selected, ...(entry.answer.custom ? [entry.answer.custom] : [])]) {
-          const target = parseReadTarget(label)
-          if (target) possible.push(target)
-        }
+        labels.push(...entry.answer.selected)
+        if (entry.answer.custom) labels.push(entry.answer.custom)
       }
     }
+    for (const label of labels) possible.push(...(parseReadTargetList(label) ?? []))
   }
   return possible
 }

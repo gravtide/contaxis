@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { writeFile } from 'node:fs/promises'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import { expect, it } from 'vitest'
 import { questionServiceFor } from '../../src/dsh/question-service'
 import { capacityPresets } from '../support/capacity-fixture'
@@ -26,7 +26,7 @@ import {
 const address = (line: number) => '首次读取 ' + recordFile + ' 的第 ' + line + ' 行'
 const instruction = (line: number) => '验收依据采用' + address(line) + '。'
 const follow = '按刚才确认的方案继续验收。'
-const followEnglish = 'Resume verification using the previously confirmed plan.'
+const followEnglish = 'Continue the acceptance review using the basis we just confirmed.'
 const choose = '请让我选择验收依据。'
 const criteria: ModelQuestion = {
   id: 'evidence-choice',
@@ -86,11 +86,11 @@ it.each(['selected', 'covered', 'skipped', 'unrelated', 'qualified', 'pending', 
   }
 )
 
-it.each(['correction', 'revoke', 'ambiguous', 'undecided'] as const)(
+it.each(['correction', 'revoke', 'ambiguous', 'undecided', 'paused'] as const)(
   'rechecks committed revisions, and historical requests and repeated user IDs do not reactivate the old basis (%s)',
   async (mode) => {
     await withQuestionFixture(async (fixture) => {
-      const { model } = fixture
+      const { ctx, model } = fixture
       const { agent, source } = await seed(fixture, 'linked-revision-' + mode)
       const original = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: instruction(16) }] })
       agent.followup(original)
@@ -102,7 +102,9 @@ it.each(['correction', 'revoke', 'ambiguous', 'undecided'] as const)(
             ? '撤销我之前的要求“' + instruction(16) + '”。'
             : mode === 'ambiguous'
               ? instruction(18)
-              : '原来的验收依据取消了，稍后再定。'
+              : mode === 'paused'
+                ? '验收依据可能要调整，先暂停。'
+                : '原来的验收依据取消了，稍后再定。'
       await ordinaryTurn(model, agent, change)
       agent.followup(original)
       await agent.whenIdle()
@@ -110,6 +112,8 @@ it.each(['correction', 'revoke', 'ambiguous', 'undecided'] as const)(
       const paired = pairedRead(request.messages, source)
       expect(occurrences([paired], row(16))).toBe(0)
       expect(occurrences([paired], row(18))).toBe(mode === 'correction' ? 1 : 0)
+      const inspected = await ctx.commands.execute(agent, '/contaxis inspect', [], signal())
+      expect(inspected?.result.text?.includes('The current verification basis needs confirmation.')).toBe(mode === 'ambiguous' || mode === 'paused')
 
       const history = await ordinaryTurn(model, agent, query(16))
       expect(occurrences([pairedRead(history.messages, source)], row(16))).toBe(1)
@@ -195,5 +199,88 @@ it('locates a confirmed exact dependency even when the original tool group was a
       )
     ).toBe(1)
     expect(body(latest.messages.find((message) => message.role === 'tool' && body(message).includes(row(16)))!)).toContain('Historical tool evidence')
+  })
+})
+
+it.each(['reselect', 'unrelated-confirmation', 'skipped'] as const)(
+  'requires an explicit authorized re-selection before applying a later answer (%s)',
+  async (mode) => {
+    await withQuestionFixture(async (fixture) => {
+      const { ctx, model, questions } = fixture
+      const { agent, source } = await seed(fixture, 'linked-reselect-' + mode)
+      await questions.ask(agent, [criteria], { answers: [{ id: criteria.id, selected: [address(16)] }] }, { prompt: choose })
+      const next = { ...criteria, id: 'replacement-choice', options: [{ label: address(18) }, { label: address(32) }] }
+      await questions.ask(
+        agent,
+        [next],
+        { answers: [{ id: next.id, selected: mode === 'skipped' ? [] : [address(18)] }] },
+        { prompt: mode === 'unrelated-confirmation' ? choose : '改选验收依据，请再让我选择一次。' }
+      )
+      await ordinaryTurn(model, agent, '临时插问，样张纸张尺寸是多少？')
+      const request = await ordinaryTurn(model, agent, followEnglish)
+      const tool = pairedRead(request.messages, source)
+      expect(occurrences([tool], row(16))).toBe(0)
+      expect(occurrences([tool], row(18))).toBe(mode === 'reselect' ? 1 : 0)
+      const inspected = await ctx.commands.execute(agent, '/contaxis inspect', [], signal())
+      expect(inspected?.result.text?.includes('The current verification basis needs confirmation.')).toBe(mode !== 'reselect')
+    })
+  }
+)
+
+it('checks both selected platform versions independently in one ordinary continuation', async () => {
+  await withQuestionFixture(async ({ ctx, create, model, questions, workspace }) => {
+    const { agent } = await create('linked-multiple-platforms', capacityPresets.managed)
+    const paths = ['east/' + recordFile, 'west/' + recordFile]
+    for (const [index, directory] of ['east', 'west'].entries()) {
+      await mkdir(join(workspace, directory))
+      await writeFile(join(workspace, paths[index]), record(index * 9000))
+    }
+    const results = []
+    for (const [index, path] of paths.entries()) {
+      const source = await originalRead(model, agent, path)
+      results.push(source)
+      await expect.poll(() => read(ctx, agent.session).presented.get(source.seq)?.complete).toBe(true)
+      assertExcerpt((await ordinaryTurn(model, agent, '先检查这份记录。')).messages, source, path, index * 9000)
+    }
+    const selected = paths.map((path) => '首次读取 ' + path + ' 的第 16 行')
+    const item = { ...criteria, multi_select: true, options: selected.map((label) => ({ label })) }
+    await questions.ask(agent, [item], { answers: [{ id: item.id, selected }] }, { prompt: choose })
+    const request = await ordinaryTurn(model, agent, follow)
+    for (const [index, source] of results.entries()) {
+      const result = pairedRead(request.messages, source, paths[index])
+      expect(occurrences([result], row(16, index * 9000))).toBe(1)
+      expect(occurrences([result], row(16, (1 - index) * 9000))).toBe(0)
+    }
+  })
+})
+
+it('does not hold local management after unrelated multimodal input and an unrelated official answer', async () => {
+  await withQuestionFixture(async ({ ctx, create, model, questions, workspace }) => {
+    const { agent } = await create('linked-unrelated-multimodal', capacityPresets.managed)
+    const attachmentId = 'fixture-image' as Extract<ContentBlock, { type: 'image' }>['attachment']['attachmentId']
+    agent.followup(
+      createUserMessage({
+        source: { kind: 'user' },
+        content: [
+          { type: 'text', text: 'An image of the sample paper.' },
+          { type: 'image', attachment: { attachmentId, mediaType: 'image/png', bytes: 4, width: 1, height: 1 } },
+        ],
+      })
+    )
+    await agent.whenIdle()
+    expect(
+      model.requests
+        .at(-1)
+        ?.messages.at(-1)
+        ?.content.some(({ type }) => type === 'image')
+    ).toBe(true)
+    await questions.ask(agent, [unrelated], { answers: [{ id: unrelated.id, selected: ['A4'] }] }, { prompt: '先选择样张大小。' })
+    await writeFile(join(workspace, recordFile), record())
+    const source = await originalRead(model, agent)
+    await expect.poll(() => read(ctx, agent.session).presented.get(source.seq)?.complete).toBe(true)
+    const continued = await ordinaryTurn(model, agent, '继续整理记录。')
+    assertExcerpt(continued.messages, source)
+    const next = await ordinaryTurn(model, agent, query(16))
+    expect(occurrences([pairedRead(next.messages, source)], row(16))).toBe(1)
   })
 })
