@@ -99,7 +99,10 @@ async function worker(phase, root, fixtureUrl) {
       assert.equal((await run('/contaxis status'))?.result.kind, 'success')
 
       if (seed) {
-        model.setRoute('fixture', route)
+        const restoredModel = 'fixture-after-reopen'
+        const reopenedWindow = route.contextWindow - 500
+        model.setRoute(restoredModel, { contextWindow: reopenedWindow, maxInputTokens: reopenedWindow - outputReservation })
+        agent.model.select({ provider: 'fixture', model: restoredModel })
         assert.equal(readFileSync(join(workspace, filename), 'utf8'), diskUpdate)
         const adoption = await engine.readCompactionAdoption(session, seed.checkpointSeq)
         assert.ok(adoption, 'The packed engine must recover the durable adoption')
@@ -131,6 +134,9 @@ async function worker(phase, root, fixtureUrl) {
         await send(agent, 'Continue from the restored checkpoint.')
         assert.equal(model.requests.length, 1)
         assert.equal(model.requests[0].purpose, undefined)
+        assert.equal(model.requests[0].model, restoredModel)
+        assert.equal(model.requests[0].outcome, 'answer')
+        assert.equal(session.requestContext()?.contextWindow, reopenedWindow)
         assert.ok(JSON.stringify(model.requests[0].messages).includes(latestRequirement))
         const reopenedAdoptions = (await session.readEvents()).filter(({ type }) => type === 'compaction/summary')
         assert.ok(reopenedAdoptions.length >= seed.compactions)
