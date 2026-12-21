@@ -1,0 +1,192 @@
+import type { ToolCallBlock, UserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionLogOffset, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { isDeepStrictEqual } from 'node:util'
+import { requestsOriginalRetention } from '../context/retention'
+import type { RequestKey } from '../session/requests'
+
+type Result = SessionEvent<'tool/result'>
+
+interface ReadResult {
+  readonly seq: number
+  readonly path: string
+}
+
+interface ToolCall {
+  readonly block: ToolCallBlock
+  seq?: number
+  result?: Result
+}
+
+interface OpenStep extends RequestKey {
+  readonly claims: readonly UserMessage[]
+  readonly calls: Map<string, ToolCall>
+  replied: boolean
+  invalid: boolean
+}
+
+export interface RestoredReadRetention {
+  readonly protectedSeqs: readonly number[]
+  readonly previousBatch: readonly number[]
+}
+
+function sameStep(a: RequestKey, b: RequestKey): boolean {
+  return a.turn === b.turn && a.step === b.step
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
+}
+
+/** A journal carries the read window and its renderer output, but no filesystem version token. */
+function completeReadPath(call: ToolCall, result: Result): string | undefined {
+  const { message, meta, error } = result.data
+  const window = record(meta)
+  const [block] = message.content
+  if (error || message.isError || message.content.length !== 1 || block?.type !== 'text' || !window) return undefined
+  const { path, offset, lines, totalLines } = window
+  if (typeof path !== 'string' || !path || /[\n\r\0]/u.test(path) || offset !== 1 || !Array.isArray(lines) || lines.length !== totalLines) return undefined
+  let args: Record<string, unknown> | undefined
+  try {
+    args = record(JSON.parse(call.block.arguments))
+  } catch {
+    return undefined
+  }
+  if (
+    !args ||
+    typeof args.file_path !== 'string' ||
+    !args.file_path.trim() ||
+    (args.offset !== undefined && args.offset !== 1) ||
+    (args.limit !== undefined && (typeof args.limit !== 'number' || !Number.isSafeInteger(args.limit) || args.limit < 1 || lines.length > args.limit))
+  )
+    return undefined
+
+  const numbered: string[] = []
+  for (const [index, entry] of lines.entries()) {
+    const line = record(entry)
+    if (line?.number !== index + 1 || typeof line.text !== 'string' || /[\n\0]|\.\.\. \(line truncated to \d+ chars\)$/u.test(line.text)) return undefined
+    numbered.push(String(index + 1) + ': ' + line.text)
+  }
+  const body = numbered.length ? numbered.join('\n') + '\n\n' : ''
+  const expected = '<path>' + path + '</path>\n<type>file</type>\n<content>\n' + body + '(End of file - total ' + lines.length + ' lines)\n</content>'
+  return block.text === expected ? path : undefined
+}
+
+/** Replay the live retention rule from committed, child-owned inputs and closed tool groups. */
+export async function restoreReadRetention(session: Session, signal?: AbortSignal): Promise<RestoredReadRetention | undefined> {
+  const end = session.seq
+  const inherited = session.inheritedEventCount
+  const queues: Record<'next-turn' | 'next-step', (UserMessage | undefined)[]> = { 'next-turn': [], 'next-step': [] }
+  const protectedSeqs = new Set<number>()
+  let pending: UserMessage[] = []
+  let lastBatch: ReadResult[] = []
+  let retainingTurn: number | undefined
+  let step: OpenStep | undefined
+  try {
+    for (let from = 0; from < end;) {
+      const to = Math.min(from + 256, end)
+      if (signal?.aborted) return undefined
+      const events = await session.readEvents(SessionLogOffset(from), SessionLogOffset(to))
+      if (events.length !== to - from) return undefined
+      for (const event of events) {
+        if (event.seq !== from++) return undefined
+        switch (event.type) {
+          case 'agent/inbox/spliced': {
+            const { target, start, removedCount = 0, inserted, outcome } = event.data
+            const queue = queues[target]
+            if (start < 0 || removedCount < 0 || start + removedCount > queue.length) return undefined
+            // Only directives need their payload stored across reads; every other message still occupies a queue position.
+            const removed = queue.splice(start, removedCount, ...inserted.map((message) => (requestsOriginalRetention(message) ? message : undefined)))
+            if (outcome !== 'canceled') {
+              for (const message of removed) if (message) pending.push(message)
+            } else {
+              const reinserted = new Set(inserted.map(({ id }) => id))
+              const discarded = new Set(removed.flatMap((message) => (message && !reinserted.has(message.id) ? [message.id] : [])))
+              pending = pending.filter(({ id }) => !discarded.has(id))
+            }
+            break
+          }
+          case 'session/end-seed':
+          case 'turn/end':
+            retainingTurn = undefined
+            pending = []
+            step = undefined
+            break
+          case 'step/start':
+            step = { ...event.data, claims: pending, calls: new Map(), replied: false, invalid: false }
+            pending = []
+            break
+          case 'user/message':
+            if (
+              event.seq >= inherited &&
+              step &&
+              event.surfaceOp === 'append' &&
+              !event.sourceEventSeqs &&
+              event.data.source.kind === 'user' &&
+              step.claims.some((message) => message.id === event.data.id && isDeepStrictEqual(message, event.data))
+            ) {
+              for (const { seq } of lastBatch) protectedSeqs.add(seq)
+              retainingTurn = step.turn
+            }
+            break
+          case 'assistant/message':
+            if (!step || !sameStep(step, event.data) || event.surfaceOp !== 'append') break
+            if (step.replied || event.data.interrupted || event.data.message.source.kind !== 'model') step.invalid = true
+            step.replied = true
+            for (const block of event.data.message.content) {
+              if (block.type !== 'tool-call') continue
+              if (step.calls.has(block.id)) step.invalid = true
+              step.calls.set(block.id, { block })
+            }
+            break
+          case 'tool/call': {
+            if (!step || !sameStep(step, event.data)) break
+            const call = step.calls.get(event.data.callId)
+            if (!call || call.seq !== undefined || call.block.name !== event.data.name || call.block.arguments !== event.data.arguments) step.invalid = true
+            else call.seq = event.seq
+            break
+          }
+          case 'tool/result': {
+            if (!step || !sameStep(step, event.data) || event.surfaceOp !== 'append') break
+            const { message } = event.data
+            const call = step.calls.get(message.toolCallId)
+            if (
+              !call ||
+              call.result ||
+              call.seq === undefined ||
+              message.source.callId !== message.toolCallId ||
+              event.sourceEventSeqs?.length !== 1 ||
+              event.sourceEventSeqs[0] !== call.seq
+            )
+              step.invalid = true
+            else call.result = event
+            break
+          }
+          case 'step/end': {
+            if (!step || !sameStep(step, event.data)) break
+            if (event.seq >= inherited) {
+              const calls = [...step.calls.values()]
+              const reads = calls.filter(({ block }) => block.name === 'read')
+              if (reads.length && (step.invalid || calls.some((call) => !call.result))) lastBatch = []
+              else
+                for (const call of reads) {
+                  const result = call.result!
+                  const path = result.seq >= inherited ? completeReadPath(call, result) : undefined
+                  if (!path || lastBatch.at(-1)?.path !== path) lastBatch = []
+                  if (!path) continue
+                  lastBatch.push({ seq: result.seq, path })
+                  if (retainingTurn === step.turn) protectedSeqs.add(result.seq)
+                }
+            }
+            step = undefined
+            break
+          }
+        }
+      }
+    }
+    if (!signal?.aborted && session.seq === end) {
+      return { protectedSeqs: [...protectedSeqs], previousBatch: lastBatch.map(({ seq }) => seq) }
+    }
+  } catch {
+    // An unreadable or changing prefix cannot establish permission to reduce it.
+  }
+}

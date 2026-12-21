@@ -16,6 +16,7 @@ import { readSourceSpan, sameSessionKey, type SourceSpan } from '../session/sour
 import type { ContaxisObserver } from './observer'
 import { loadReadIdentity } from './read-identity'
 import { createReadObserver, type CompleteRead, type ReadBinding, type ReadObservation } from './read-observation'
+import { restoreReadRetention, type RestoredReadRetention } from './read-retention'
 import { matchesToolReplacementPrice, readToolReplacement, replaceToolResult } from './tool-replacement'
 
 type ToolResult = SessionEvent<'tool/result'>
@@ -207,6 +208,8 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
   const presetRevision = randomUUID()
   const fileSystem = randomUUID()
   const members = new WeakMap<Session, ManagedSession>()
+  const restored = new WeakMap<Session, RestoredReadRetention>()
+  const replays = new WeakMap<Session, Promise<void>>()
   const windows = new WeakMap<Session, number>()
   const writing = new WeakSet<Session>()
   const suspended = new WeakSet<Session>()
@@ -221,6 +224,20 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
     return active && ctx.get('agents')?.get(agent.session.id) === agent && canObserve(agent)
   }
 
+  function restore(agent: Agent, signal?: AbortSignal): Promise<void> | undefined {
+    const { session } = agent
+    if (!session.firstLifecycleSeq || restored.has(session) || !ownership(agent)) return undefined
+    const existing = replays.get(session)
+    if (existing) return existing
+    const replay = restoreReadRetention(session, signal)
+      .then((state) => {
+        if (state && agent.session === session && ownership(agent)) restored.set(session, state)
+      })
+      .finally(() => replays.delete(session))
+    replays.set(session, replay)
+    return replay
+  }
+
   function bindingOf(agent: Agent): ReadBinding | undefined {
     const member = members.get(agent.session)
     if (member?.agent !== agent || !ownership(agent) || fileSystemOf(ctx) !== member.fs || fileSystemOf(agent.ctx) !== member.fs) return undefined
@@ -231,6 +248,11 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
   ctx.effect(() => () => {
     active = false
     reader.dispose()
+  })
+  // DSH awaits created listeners before exposing a resumed Agent to commands or the driver.
+  ctx.on('agent/created', async ({ agent, signal }) => {
+    await restore(agent, signal)
+    return undefined
   })
   ctx.on('tools/execute', reader.observeDispatch)
   ctx.on('tools/result', (exec, result) => {
@@ -267,7 +289,9 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
       staged.ids.has(event.data.id) &&
       requestsOriginalRetention(event.data)
     ) {
-      retainPreviousBatch(member, reader.read(member.agent))
+      const records = reader.read(member.agent)
+      if (records.length) retainPreviousBatch(member, records)
+      else for (const seq of restored.get(session)?.previousBatch ?? []) member.retainedReads.add(seq)
       member.retainingTurn = staged.turn
       member.pendingRetention = undefined
     }
@@ -287,18 +311,26 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
   })
   ctx.on('session/disposed', (session) => {
     members.delete(session)
+    restored.delete(session)
+    replays.delete(session)
     windows.delete(session)
     reader.release(session)
   })
 
   function protects(agent: Agent, input: readonly UserMessage[] = []): boolean {
     const member = members.get(agent.session)
-    return (member?.agent === agent && member.retainingTurn !== undefined) || pendingRetention(agent) || input.some(requestsOriginalRetention)
+    return (
+      (agent.session.firstLifecycleSeq > 0 && !restored.has(agent.session) && ownership(agent)) ||
+      (member?.agent === agent && member.retainingTurn !== undefined) ||
+      pendingRetention(agent) ||
+      input.some(requestsOriginalRetention)
+    )
   }
 
   function retainedReadSeqs(agent: Agent): readonly number[] {
     const member = members.get(agent.session)
-    return member?.agent === agent ? [...member.retainedReads] : []
+    const saved = restored.get(agent.session)?.protectedSeqs ?? []
+    return member?.agent === agent ? [...saved, ...member.retainedReads] : saved
   }
 
   async function manage(agent: Agent, signal: AbortSignal, step?: AdmittedStep): Promise<void> {
@@ -308,6 +340,8 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
     if (window === undefined) return
     let adoptionStarted = false
     try {
+      const replay = restore(agent, signal)
+      if (replay) await replay
       if (!resolveRead) resolveRead = await readIdentity
       if (!resolveRead || signal.aborted || windows.get(session) !== window || writing.has(session) || suspended.has(session) || !ownership(agent)) return
       const fs = fileSystemOf(ctx)
