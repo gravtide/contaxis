@@ -1,16 +1,17 @@
 import { assembleCapacityCut, compileCapacityHandoff } from '../context/assembly'
-import { assessPressure } from '../compaction/pressure'
+import { assessPressure, type PressureDecision } from '../compaction/pressure'
 import type { CompiledHandoff } from '../compaction/handoff'
-import { measureCapacityBudget, sameRoute } from './capacity-budget'
+import { measureCapacityBudget, sameRoute, type CapacityBudget } from './capacity-budget'
 import { extractEvidence } from './evidence'
-import type { EnginePolicy, EngineInput, EngineAdoption, CompactionPlan } from './engine-policy'
+import type { CapacityTrigger, EnginePolicy, EngineInput, EngineAdoption, CompactionPlan } from './engine-policy'
 import { localManagementAccess } from './ownership'
 import { symbols, type Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import { ManualCompactionError, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
-import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionLogOffset, SessionSeq, type Session } from '@deepseek-ai/dsh-session'
+import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
+import { createUserMessage, LlmError, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionLogOffset, SessionSeq, type EpochHeader, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { isDeepStrictEqual } from 'node:util'
 import { enumerateSafeCuts, type CutNode, type SafeCut } from '../compaction/selection'
@@ -19,6 +20,8 @@ import type { ContaxisObserver } from './observer'
 import { createGrowthTracker } from './growth'
 import { readRecallEvent } from '../recovery/recall'
 import { readToolReplacement } from './tool-replacement'
+import { installOverflowRecovery, type OverflowAttempt } from './overflow'
+import type { SourceSpan } from '../session/sources'
 
 type View = ReturnType<ContaxisObserver['read']>
 
@@ -38,8 +41,39 @@ function oldEnough(seq: number, openTurnStart: number | null | undefined) {
   return openTurnStart !== undefined && (openTurnStart === null || seq < openTurnStart)
 }
 
+type CapacityNode = NonNullable<View['snapshot']>['visible'][number]
+
+function mayExit(
+  node: CapacityNode,
+  view: View,
+  session: Session,
+  boundary: number | null | undefined,
+  retained: ReadonlySet<number>,
+  closed: ReadonlySet<number>
+): boolean {
+  return (
+    node.role !== 'system' &&
+    node.role !== 'developer' &&
+    node.seq >= session.inheritedEventCount &&
+    !retained.has(node.seq) &&
+    (oldEnough(node.seq, boundary) ||
+      closed.has(node.seq) ||
+      (node.role === 'user' && node.replaced.length > 0 && node.replaced.every((seq) => oldEnough(seq, boundary)))) &&
+    (node.role !== 'tool' ||
+      view.presented.get(node.seq)?.complete === true ||
+      (node.replaced.length === 1 && node.sources.some((source) => view.presented.get(source)?.complete === true)))
+  )
+}
+
 /** Synchronous guard reused by compaction policy after every asynchronous input. */
-export function canExitCapacityRange(ctx: Context, agent: Agent, view: View, range: readonly number[], retained: readonly number[]): boolean {
+export function canExitCapacityRange(
+  ctx: Context,
+  agent: Agent,
+  view: View,
+  range: readonly number[],
+  retained: readonly number[],
+  closed: ReadonlySet<number> = new Set()
+): boolean {
   const { session } = agent
   const seqs = session.surface.nodes
   const start = seqs.indexOf(SessionSeq(range[0]))
@@ -57,30 +91,76 @@ export function canExitCapacityRange(ctx: Context, agent: Agent, view: View, ran
   )
     return false
   if (!toolPairingBalancedBefore(session, seqs[start]) || !toolPairingBalancedAfter(session, SessionSeq(range[range.length - 1]))) return false
+  const locks = new Set(retained)
   return range.every((seq, index) => {
     const node = snapshot.visible[start + index]
-    return (
-      node?.seq === seq &&
-      node.role !== 'system' &&
-      node.role !== 'developer' &&
-      seq >= session.inheritedEventCount &&
-      oldEnough(seq, boundary) &&
-      !retained.includes(seq) &&
-      (node.role !== 'tool' ||
-        view.presented.get(seq)?.complete === true ||
-        (node.replaced.length === 1 && node.sources.some((source) => view.presented.get(source)?.complete === true)))
-    )
+    return node?.seq === seq && mayExit(node, view, session, boundary, locks, closed)
   })
 }
 
+type CapacityCut = SafeCut & { readonly closed?: ReadonlySet<number> }
+
+function historyBoundaries(events: readonly SessionEvent[], openTurn: number, hard: boolean) {
+  const userTurns = new Set<number>()
+  const toolEnds = new Set<number>()
+  const closed = new Set<number>()
+  let firstUser = false
+  let group: { readonly request: RequestKey; assistant?: number; readonly results: number[] } | undefined
+  for (const event of events) {
+    if (event.type === 'step/start') {
+      firstUser = event.data.step === 1
+      group = hard ? { request: event.data, results: [] } : undefined
+    } else if (event.type === 'step/end') {
+      if (group?.assistant !== undefined && group.results.length && group.request.turn === event.data.turn && group.request.step === event.data.step) {
+        toolEnds.add(group.results.at(-1)!)
+        if (group.request.turn === openTurn) {
+          closed.add(group.assistant)
+          for (const seq of group.results) closed.add(seq)
+        }
+      }
+      firstUser = false
+      group = undefined
+    } else if (event.type === 'turn/end' || event.type === 'turn/start') {
+      firstUser = false
+      group = undefined
+    } else if (firstUser && event.type === 'user/message' && event.data.source.kind === 'user' && event.surfaceOp === 'append') {
+      userTurns.add(event.seq)
+      firstUser = false
+    } else if (
+      group &&
+      event.type === 'assistant/message' &&
+      !event.data.interrupted &&
+      event.data.message.content.some((block) => block.type === 'tool-call')
+    ) {
+      group.assistant = event.seq
+    } else if (
+      group &&
+      event.type === 'tool/result' &&
+      event.surfaceOp === 'append' &&
+      group.request.turn === event.data.turn &&
+      group.request.step === event.data.step
+    ) {
+      group.results.push(event.seq)
+    }
+  }
+  return { userTurns, toolEnds, closed }
+}
+
 /** Obtain old-turn boundaries from committed step markers and the actual visible positions. */
-export async function capacityCuts(ctx: Context, agent: Agent, view: View, step: CapacityStep, retained: readonly number[], hard: boolean): Promise<SafeCut[]> {
+export async function capacityCuts(
+  ctx: Context,
+  agent: Agent,
+  view: View,
+  step: CapacityStep | undefined,
+  retained: readonly number[],
+  hard: boolean
+): Promise<CapacityCut[]> {
   const { session } = agent
   const { snapshot } = view
   if (!snapshot || snapshot.uncertain || !snapshot.visible.length) return []
   const generation = session.surface.contentGeneration
   const boundary = ctx.get('agents')?.turnBoundaryOf(session)
-  if (!boundary || boundary.openTurnStartSeq === null || boundary.lastTurn !== step.turn) return []
+  if (!boundary || (step && (boundary.openTurnStartSeq === null || boundary.lastTurn !== step.turn))) return []
   const { visible } = snapshot
   const seqs = [...session.surface.nodes]
   if (
@@ -90,56 +170,51 @@ export async function capacityCuts(ctx: Context, agent: Agent, view: View, step:
     )
   )
     return []
-  const startIndex = visible[0].role === 'system' ? 1 : 0
-  if (startIndex >= visible.length) return []
+  const startIndex = visible.findIndex(({ role }) => role !== 'system' && role !== 'developer')
+  if (startIndex < 0) return []
   // Only inspect history when the measured budget calls for a cut.
-  const earliest = visible.reduce<number>((min, { seq }) => Math.min(min, seq), boundary.openTurnStartSeq)
+  const cursor = session.seq
+  const earliest = visible.reduce<number>((min, { seq }) => Math.min(min, seq), boundary.openTurnStartSeq ?? cursor)
   const from = Math.max(session.inheritedEventCount, earliest - 256)
-  const events = await session.readEvents(SessionLogOffset(from), SessionLogOffset(boundary.openTurnStartSeq))
-  const userTurnStarts = new Set<number>()
-  let firstUser = false
-  for (const event of events) {
-    if (event.type === 'step/start') firstUser = event.data.step === 1
-    else if (event.type === 'step/end' || event.type === 'turn/end' || event.type === 'turn/start') firstUser = false
-    else if (firstUser && event.type === 'user/message' && event.data.source.kind === 'user') {
-      userTurnStarts.add(event.seq)
-      firstUser = false
-    }
-  }
-  const nodes: CutNode[] = visible.map(({ seq, role, sources, replaced }, index) => ({
-    seq,
-    boundary: userTurnStarts.has(seq) ? 'user-turn' : undefined,
+  const events = await session.readEvents(SessionLogOffset(from), SessionLogOffset(cursor))
+  if (events.length !== cursor - from || events.some((event, index) => event.seq !== from + index)) return []
+  const { userTurns, toolEnds, closed } = historyBoundaries(events, step?.turn ?? -1, hard)
+  const locks = new Set(retained)
+  const nodes: CutNode[] = visible.map((node, index) => ({
+    seq: node.seq,
+    boundary: userTurns.has(node.seq) ? 'user-turn' : toolEnds.has(seqs[index - 1]) ? 'tool-group' : undefined,
     unsafeBefore: !toolPairingBalancedBefore(session, seqs[index]),
-    protected:
-      role === 'system' ||
-      role === 'developer' ||
-      seq < session.inheritedEventCount ||
-      !oldEnough(seq, boundary.openTurnStartSeq) ||
-      retained.includes(seq) ||
-      (role === 'tool' && !view.presented.get(seq)?.complete && !(replaced.length === 1 && sources.some((source) => view.presented.get(source)?.complete))),
+    protected: !mayExit(node, view, session, boundary.openTurnStartSeq, locks, closed),
   }))
   // An entering first step owns a new user turn even though its ordinary input is not in the log yet.
   const incoming =
-    step.step === 1 &&
+    step?.step === 1 &&
+    boundary.openTurnStartSeq !== null &&
     boundary.lastStepBoundary?.kind === 'end' &&
     boundary.lastStepBoundary.seq < boundary.openTurnStartSeq &&
     step.admitted.some((message) => message.source.kind === 'user') &&
     toolPairingBalancedAfter(session, seqs[seqs.length - 1])
   const sentinel = session.seq
   if (incoming) nodes.push({ seq: sentinel, boundary: 'user-turn', protected: true })
-  if (generation !== session.surface.contentGeneration) return []
+  if (generation !== session.surface.contentGeneration || cursor !== session.seq) return []
+  // A hard limit may release an already presented, closed tool group after the
+  // protected current user message. The ordinary path only exits old history.
   const cuts = enumerateSafeCuts(nodes, startIndex, hard)
-  if (!incoming) return cuts
+  if (hard && step !== undefined) {
+    const currentGroup = visible.findIndex((node) => closed.has(node.seq) && node.role === 'assistant')
+    if (currentGroup > startIndex) cuts.push(...enumerateSafeCuts(nodes, currentGroup, true).filter((cut) => cut.kind === 'tool-group'))
+  }
   return cuts.map((cut) => ({
     kind: cut.kind,
     startSeq: cut.startSeq,
     endSeq: cut.endSeq,
     removedCount: cut.removedCount,
+    closed,
     get removed() {
       return cut.removed
     },
     get retained() {
-      return cut.retained.slice(0, -1)
+      return incoming ? cut.retained.slice(0, -1) : cut.retained
     },
   }))
 }
@@ -159,28 +234,62 @@ export async function preservesRepresentatives(session: Session, cut: Pick<SafeC
 
 type PolicyEngine = Context['compaction'] & {
   bindPolicy(agent: Agent, policy: EnginePolicy): () => void
-  compactPlanned(agent: Agent, plan: CompactionPlan, signal: AbortSignal): Promise<unknown>
+  compactPlanned(agent: Agent, plan: CompactionPlan, signal: AbortSignal): Promise<CompactionResult>
 }
 
 type EngineClass = abstract new (...args: never[]) => PolicyEngine
+
+export interface FirstResultPageRequest extends RequestKey {
+  readonly agent: Agent
+  readonly signal: AbortSignal
+  readonly budget: CapacityBudget
+  readonly oldHistoryExhausted: true
+  readonly protectedSeqs: readonly number[]
+  readonly required: readonly SourceSpan[]
+  canCommit(): boolean
+}
 
 type CapacityOptions = {
   readonly engine: EngineClass
   protects(agent: Agent, input?: readonly UserMessage[]): boolean
   retainedReadSeqs(agent: Agent): readonly number[]
+  pageFirstResults?(request: FirstResultPageRequest): unknown | Promise<unknown>
 }
 
 interface PendingPlan {
   readonly plan: CompactionPlan
   readonly handoff: CompiledHandoff
   readonly step: CapacityStep
+  readonly closed?: ReadonlySet<number>
+}
+
+type CapacityWork = {
+  readonly kind: 'adopted' | 'kept' | 'no-safe-cut' | 'unverified'
+  readonly budget: CapacityBudget
+}
+
+function sameSelection(target: ModelSelection, agent: Agent): boolean {
+  const current = agent.model.current()
+  return sameRoute(target, current) && target.reasoningEffort === current?.reasoningEffort
+}
+
+function switchNoticeTokens(agent: Agent, previous: EpochHeader['config'] | undefined, step: CapacityStep): number | undefined {
+  if (!previous || sameRoute(previous, step.target) || step.admitted.some(({ source }) => source.kind === 'model-selection')) return undefined
+  const meter = agent.ctx.get('tokenMeter')
+  if (!meter) return undefined
+  // DSH can append the model-selection notice after the preset pre-step returns.
+  const from = previous.provider + '/' + previous.model
+  const to = step.target.provider + '/' + step.target.model
+  const text = '[model changed: assistant turns above this point were generated by ' + from + '; the session continues with ' + to + ']'
+  return meter.estimateMessage(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
 }
 
 export function createCapacityManagement(ctx: Context, options: CapacityOptions) {
   const bindings = new Map<Agent, { engine: PolicyEngine; dispose: () => void }>()
   const pending = new WeakMap<Agent, PendingPlan>()
   const adoptions = new WeakMap<Agent, EngineAdoption>()
-  const growth = createGrowthTracker(ctx)
+  const blocked = new WeakMap<Agent, string>()
+  const growth = createGrowthTracker(ctx, { excludeToolNames: ['contaxis_recall', 'contaxis_request_compaction'] })
 
   function currentEngine(agent: Agent): PolicyEngine | undefined {
     const engine = localManagementAccess(ctx, agent, true).engine
@@ -192,6 +301,8 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     const binding = bindings.get(agent)
     if (!binding) return
     bindings.delete(agent)
+    blocked.delete(agent)
+    pending.delete(agent)
     binding.dispose()
   }
 
@@ -213,12 +324,11 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
           proposal.plan.trigger !== input.trigger ||
           proposal.plan.contentGeneration !== input.contentGeneration ||
           !isDeepStrictEqual(proposal.plan.shadowedSeqs, input.shadowedSeqs) ||
-          !sameRoute(proposal.step.target, agent.model.current()) ||
-          proposal.step.target.reasoningEffort !== agent.model.current()?.reasoningEffort)
+          !sameSelection(proposal.step.target, agent))
       )
         return false
       if (options.protects(agent, input.trigger === 'manual' ? [] : proposal?.step.admitted)) return false
-      return canExitCapacityRange(ctx, agent, ctx.contaxisHost.read(agent.session), input.shadowedSeqs, options.retainedReadSeqs(agent))
+      return canExitCapacityRange(ctx, agent, ctx.contaxisHost.read(agent.session), input.shadowedSeqs, options.retainedReadSeqs(agent), proposal?.closed)
     }
 
     const dispose = engine.bindPolicy(agent, {
@@ -239,6 +349,10 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       onAdopt(receipt) {
         adoptions.set(agent, receipt)
       },
+      onFailure(failure) {
+        if (failure.kind === 'unknown') blocked.set(agent, 'The last compaction outcome is unverified.')
+        if (failure.kind === 'adopted-pending') blocked.set(agent, 'The last checkpoint is visible and still needs a durability check.')
+      },
     })
     bindings.set(agent, { engine, dispose })
     return engine
@@ -257,58 +371,149 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     if (event.type === 'agent-preset/selected') bind(agent)
   })
 
+  async function manageHistory(
+    agent: Agent,
+    step: CapacityStep,
+    signal: AbortSignal,
+    engine: PolicyEngine,
+    budget: CapacityBudget,
+    pressure: PressureDecision,
+    trigger: CapacityTrigger,
+    measure: () => Promise<CapacityBudget | undefined>
+  ): Promise<CapacityWork> {
+    const { session } = agent
+    const generation = session.surface.contentGeneration
+    const owns = () => !signal.aborted && agent.session === session && currentEngine(agent) === engine && sameSelection(step.target, agent)
+    const current = () =>
+      owns() && session.seq === budget.measurement.logRevision && generation === session.surface.contentGeneration && !options.protects(agent, step.admitted)
+    if (pressure.kind === 'keep') return { kind: 'kept', budget }
+    if (pressure.kind !== 'evaluate' || !current()) return { kind: 'unverified', budget }
+    const view = ctx.contaxisHost.read(session)
+    const retained = options.retainedReadSeqs(agent)
+    const cuts = await capacityCuts(ctx, agent, view, step, retained, pressure.hard)
+    if (!current()) return { kind: 'unverified', budget }
+    const meter = agent.ctx.get('tokenMeter')
+    if (!meter) return { kind: 'unverified', budget }
+    const selected = await assembleCapacityCut({
+      budget,
+      pressure,
+      cuts,
+      prices: new Map(budget.measurement.nodes.map(({ seq, tokens }) => [seq, tokens])),
+      signal,
+      readSources: async (cut) => {
+        if (!canExitCapacityRange(ctx, agent, view, cut.removed, retained, (cut as CapacityCut).closed) || !(await preservesRepresentatives(session, cut)))
+          return undefined
+        return extractEvidence(session, cut.removed, signal)
+      },
+      priceHandoff: (text) => estimateCapacityHandoff(meter, text),
+      isCurrent: current,
+    })
+    if (!current()) return { kind: 'unverified', budget }
+    if (selected.kind !== 'selected') return { kind: 'no-safe-cut', budget }
+    const plan: CompactionPlan = {
+      trigger,
+      shadowedSeqs: selected.cut.removed,
+      contentGeneration: generation,
+      basis: JSON.stringify([step.turn, step.step, budget.pricingKey, ...pressure.limits]),
+    }
+    const proposal = { plan, handoff: selected.candidate.value, step, closed: (selected.cut as CapacityCut).closed }
+    pending.set(agent, proposal)
+    try {
+      const result = await engine.compactPlanned(agent, plan, signal)
+      const adopted = adoptions.get(agent)
+      if (!adopted || adopted.compactionId !== result.compactionId || adopted.durability !== 'confirmed' || !owns()) return { kind: 'unverified', budget }
+      const after = await measure()
+      const nodes = session.surface.nodes
+      if (
+        !after ||
+        !owns() ||
+        after.pricingKey !== budget.pricingKey ||
+        session.seq !== after.measurement.logRevision ||
+        session.surface.contentGeneration !== generation + 1 ||
+        !nodes.includes(adopted.checkpointSeq) ||
+        adopted.shadowedSeqs.some((seq) => nodes.includes(seq)) ||
+        after.inputTokens >= budget.inputTokens
+      ) {
+        return { kind: 'unverified', budget: after ?? budget }
+      }
+      return { kind: 'adopted', budget: after }
+    } catch {
+      // A failed or partially applied operation never authorizes paging or retry.
+      return { kind: 'unverified', budget }
+    } finally {
+      if (pending.get(agent) === proposal) pending.delete(agent)
+    }
+  }
+
   async function onStep(agent: Agent, step: CapacityStep, signal: AbortSignal) {
     if (signal.aborted) return
+    let switchConflict: string | undefined
     try {
       const engine = bind(agent)
       if (!engine) return
-      const budget = await measureCapacityBudget({ agent, signal, admitted: step.admitted, target: step.target })
-      if (!budget || signal.aborted || currentEngine(agent) !== engine) return
-      const pressure = assessPressure(budget, await growth.preview(agent, signal, step, budget, step.admitted))
-      if (pressure.kind !== 'evaluate' || options.protects(agent, step.admitted)) return
-      const { session } = agent
-      const generation = session.surface.contentGeneration
-      const current = () =>
-        !signal.aborted &&
-        session.seq === budget.measurement.logRevision &&
-        generation === session.surface.contentGeneration &&
-        currentEngine(agent) === engine &&
-        sameRoute(step.target, agent.model.current()) &&
-        step.target.reasoningEffort === agent.model.current()?.reasoningEffort &&
-        !options.protects(agent, step.admitted)
-      const view = ctx.contaxisHost.read(session)
-      const cuts = await capacityCuts(ctx, agent, view, step, options.retainedReadSeqs(agent), pressure.hard)
-      if (!cuts.length || !current()) return
-      const meter = agent.ctx.get('tokenMeter')
-      if (!meter) return
-      const selected = await assembleCapacityCut({
-        budget,
-        pressure,
-        cuts,
-        prices: new Map(budget.measurement.nodes.map(({ seq, tokens }) => [seq, tokens])),
-        signal,
-        readSources: async (cut) => {
-          const seqs = cut.removed
-          if (!canExitCapacityRange(ctx, agent, view, seqs, options.retainedReadSeqs(agent)) || !(await preservesRepresentatives(session, cut)))
-            return undefined
-          return extractEvidence(session, seqs, signal)
-        },
-        priceHandoff: (text) => estimateCapacityHandoff(meter, text),
-        isCurrent: current,
-      })
-      if (selected.kind !== 'selected' || !current()) return
-      const plan: CompactionPlan = { trigger: 'pressure', shadowedSeqs: selected.cut.removed, contentGeneration: generation }
-      const proposal = { plan, handoff: selected.candidate.value, step }
-      pending.set(agent, proposal)
-      try {
-        await engine.compactPlanned(agent, plan, signal)
-      } finally {
-        if (pending.get(agent) === proposal) pending.delete(agent)
+      const previous = agent.session.requestHeader()?.config
+      const switching = previous !== undefined && !sameRoute(previous, step.target)
+      const measure = () =>
+        measureCapacityBudget({ agent, signal, admitted: step.admitted, target: step.target, systemRebuildTokens: switchNoticeTokens(agent, previous, step) })
+      const before = await measure()
+      if (!before || signal.aborted || currentEngine(agent) !== engine || !sameSelection(step.target, agent)) return
+      const hard = before.U > before.B
+      if (switching && hard) {
+        switchConflict = 'The selected context cannot fit the input and required history. Select a model with a larger context window or shorten the input.'
+      }
+      const pressure = assessPressure(before, await growth.preview(agent, signal, step, before, step.admitted))
+      const result = await manageHistory(agent, step, signal, engine, before, pressure, switching ? 'model-switch' : 'pressure', measure)
+      const budget = result.budget
+      if (result.kind === 'adopted' && budget.U <= budget.B) switchConflict = undefined
+      if (hard && (result.kind === 'no-safe-cut' || (result.kind === 'adopted' && budget.U > budget.B)) && step.step > 1 && options.pageFirstResults) {
+        const generation = agent.session.surface.contentGeneration
+        const canCommit = () =>
+          !signal.aborted &&
+          currentEngine(agent) === engine &&
+          sameSelection(step.target, agent) &&
+          !options.protects(agent, step.admitted) &&
+          agent.session.seq === budget.measurement.logRevision &&
+          agent.session.surface.contentGeneration === generation
+        if (canCommit())
+          await options.pageFirstResults({
+            agent,
+            signal,
+            budget,
+            turn: step.turn,
+            step: step.step,
+            oldHistoryExhausted: true,
+            canCommit,
+            protectedSeqs: options.retainedReadSeqs(agent),
+            required: [],
+          })
+        const after = await measure()
+        if (after && after.pricingKey === budget.pricingKey && after.U <= after.B) switchConflict = undefined
       }
     } catch {
-      // A capacity plan cannot block admission of the original input.
+      // Ordinary admission stays with the host. A measured hard switch conflict is reported below.
+    }
+    signal.throwIfAborted()
+    if (switchConflict) {
+      const reason = 'Cannot switch to ' + step.target.provider + '/' + step.target.model + ': ' + switchConflict
+      blocked.set(agent, reason)
+      // DSH returns the claimed messages when pre-step throws before step/start.
+      throw new LlmError(reason, 'MODEL_SWITCH_COMPACTION_FAILED')
     }
   }
+
+  async function recoverOverflow({ agent, session, signal, turn, step, header, attemptSeq }: OverflowAttempt): Promise<boolean> {
+    const engine = bindings.get(agent)?.engine
+    if (!engine || session.seq !== attemptSeq + 1) return false
+    const position = { turn, step, admitted: [], target: header.config }
+    const measure = () => measureCapacityBudget({ agent, signal, admitted: [], target: header.config, tools: header.tools ?? [], phase: 'request-error' })
+    const before = await measure()
+    if (!before || session.seq !== attemptSeq + 1 || currentEngine(agent) !== engine) return false
+    const pressure = assessPressure(before, [], 'overflow')
+    const result = await manageHistory(agent, position, signal, engine, before, pressure, 'context-overflow', measure)
+    return result.kind === 'adopted' && result.budget.U <= result.budget.B
+  }
+
+  installOverflowRecovery(ctx, (agent) => bindings.get(agent)?.engine === currentEngine(agent) && bindings.has(agent), recoverOverflow)
 
   async function compact({ agent, signal, commandId }: CommandInvocation): Promise<CommandResult> {
     try {
@@ -335,6 +540,8 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     status(agent: Agent) {
       if (!currentEngine(agent)) return 'Capacity management blocked: controlled engine unavailable.'
       const adopted = adoptions.get(agent)
+      const issue = blocked.get(agent)
+      if (issue) return issue
       return adopted
         ? 'Capacity management ready. Latest checkpoint #' + adopted.checkpointSeq + ' (' + adopted.durability + ').'
         : 'Capacity management ready.'
