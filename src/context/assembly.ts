@@ -1,4 +1,4 @@
-import { compileHandoff, handoffRevisions, handoffSourceKey, sameHandoffRevisions, type CompiledHandoff, type HandoffSource } from '../compaction/handoff'
+import { compileHandoff, type CompiledHandoff, type HandoffSource } from '../compaction/handoff'
 import { canSeparateHandoffSources, consolidateHandoffs, verifyHandoffHistory, type HistoricalHandoff } from '../compaction/consolidation'
 import type { PressureDecision } from '../compaction/pressure'
 import { selectSafeCut, type CompiledCut, type SafeCut } from '../compaction/selection'
@@ -102,12 +102,7 @@ export async function assembleCapacityCut({
         if (!(await allowed(cut))) return []
         const sources = await readSources(cut)
         const handoff = sources && isCurrent() && compileCapacityHandoff(sources)
-        if (handoff && sources && retainedSources?.length) {
-          if (!canSeparateHandoffSources(sources, retainedSources)) return []
-          const keys = new Set(sources.map(handoffSourceKey))
-          const revisions = handoffRevisions([...sources, ...retainedSources]).revisions.filter(({ previous }) => keys.has(handoffSourceKey(previous)))
-          if (!sameHandoffRevisions(revisions, handoff.manifest.revisions)) return []
-        }
+        if (handoff && sources && retainedSources && !canSeparateHandoffSources(sources, retainedSources)) return []
         const candidate = handoff && price(cut, handoff)
         return candidate ? [candidate] : []
       }

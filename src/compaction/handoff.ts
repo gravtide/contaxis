@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { TextBlock } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
-import type { DecisionSource } from '../session/decisions'
+import { decisionRevisions, projectDecisionEffects, type DecisionEffect, type DecisionSource, type QuestionConfirmation } from '../session/decisions'
 import type { SourceSpan } from '../session/sources'
 import { countCodePoints, isQuestionTool, projectToolEvidence, questionReference, questionTimeline, renderQuestion, reportedJob } from './handoff-tool'
 
@@ -45,6 +45,11 @@ const questionSource = sourceSchema.extend({
 })
 const decisionEntry = entrySchema.extend({ kind: z.enum(['quote', 'tool-status', 'question']) })
 const revisionSchema = z.strictObject({ previous: spanSchema, current: spanSchema })
+const effectShape = { scope: spanSchema, value: spanSchema, basis: spanSchema }
+const effectSchema = z.discriminatedUnion('status', [
+  z.strictObject({ status: z.enum(['current', 'uncertain']), ...effectShape }),
+  z.strictObject({ status: z.enum(['superseded', 'revoked']), ...effectShape, endedBy: spanSchema }),
+])
 const manifestFields = {
   sources: z.array(sourceSchema).min(1),
   entries: z.array(entrySchema).min(1),
@@ -74,6 +79,7 @@ const decisionsSchema = z.strictObject({
   ...manifestFields,
   sources: z.array(questionSource).min(1),
   entries: z.array(decisionEntry).min(1),
+  effects: z.array(effectSchema),
   recipe: decisionRecipe,
 })
 const manifestSchema = z.discriminatedUnion('schema', [legacySchema, consolidatedSchema, decisionsSchema])
@@ -139,7 +145,9 @@ const explicitCorrection =
   /^(?:Correction: replace my earlier instruction "([^"\r\n]+)" with "[^"\r\n]+"\.?|更正[：:]把我之前的要求“([^”\r\n]+)”改为“[^”\r\n]+”。?)$/iu
 const correctionPrefix = /^(?:correction|更正|修订)[:：]/iu
 
-export function handoffRevisions(sources: readonly HandoffSource[], requireUnique = true) {
+export const handoffRevisions = decisionRevisions
+
+function legacyRevisions(sources: readonly HandoffSource[], requireUnique = true) {
   const seen = new Map<string, SourceSpan | undefined>()
   const corrections = new Map<string, { previous: SourceSpan; current: SourceSpan }[]>()
   const revisions: HandoffRevision[] = []
@@ -173,6 +181,44 @@ export function handoffRevisions(sources: readonly HandoffSource[], requireUniqu
 
 const bareProgress = /^(?:(?:still )?(?:working|checking|processing|running)|(?:正在|仍在)(?:处理|检查|运行))? *(?:\.{3,}|…+)$/iu
 
+function spanLabel({ start, end }: SourceSpan): string {
+  return `[${start},${end})`
+}
+
+function decisionAnnotation(
+  source: HandoffSource,
+  links: readonly HandoffRevision[],
+  effects: readonly DecisionEffect[],
+  withdrawn: readonly SourceSpan[],
+  uncertain: boolean
+): string {
+  if (!links.length && !effects.length && !withdrawn.length && !uncertain) return ''
+  const points = Array.from(source.text)
+  const value = (span: SourceSpan) => `${spanLabel(span)} ${quote(points.slice(span.start, span.end).join(''), false)}`
+  const notes: string[] = []
+  for (const { previous, current } of links) {
+    const whole = previous.start === 0 && previous.end === points.length
+    const replacement = `#${sourceKey(current)}`
+    const verified = effects.some((effect) => effect.status === 'superseded' && effect.value.start === previous.start && effect.value.end === previous.end)
+    const action = verified ? 'superseded by' : 'historically superseded by'
+    notes.push(whole ? `${action} ${replacement}` : `value ${value(previous)} ${action} ${replacement}${spanLabel(current)}`)
+  }
+  for (const effect of effects) {
+    if (effect.status === 'revoked') notes.push(`value ${value(effect.value)} revoked by #${sourceKey(effect.endedBy)}`)
+    if (effect.status === 'current') {
+      const isOriginal = sourceKey(effect.scope) === sourceKey(effect.value)
+      const piece = points.slice(effect.value.start, effect.value.end).join('')
+      if (!isOriginal) notes.push(`confirmed value ${value(effect.value)}`)
+      else if ((effect.value.start > 0 || effect.value.end < points.length) && /[\p{L}\p{N}]/u.test(piece)) notes.push(`still applies ${value(effect.value)}`)
+    }
+  }
+  for (const span of withdrawn) notes.push(`withdraws #${sourceKey(span)}${spanLabel(span)}`)
+  if (effects.some(({ status }) => status === 'uncertain') || (uncertain && !withdrawn.length && !effects.some(({ status }) => status === 'revoked')))
+    notes.push('revision target unverified')
+  if (!notes.length) return ''
+  return ` (${notes.join('; ')})`
+}
+
 /** Compile original material only. Returns undefined if a required range cannot be represented. */
 export function compileHandoff(input: CompileHandoffInput): CompiledHandoff | undefined {
   return rebuildHandoff(input, 'rebuild')
@@ -192,7 +238,8 @@ function compileVersion(
   const protectedKeys = new Set(required.map(sourceKey))
   const questions = decisions ? questionTimeline(sources) : undefined
   if (decisions && !questions) return undefined
-  const { revisions, uncertain } = handoffRevisions(initial ? [] : decisions ? sources.filter((source) => !source.question) : sources, recipe !== undefined)
+  const projection = decisions ? projectDecisionEffects(sources, true) : undefined
+  const { revisions, uncertain } = projection ?? legacyRevisions(initial ? [] : sources, recipe !== undefined)
   const omitted = recipe?.layout === 'compact' ? closedProgress(sources) : new Set<string>()
   const userBlocks = new Map<number, number>()
   for (const { role, seq } of sources) if (role === 'user') userBlocks.set(seq, (userBlocks.get(seq) ?? 0) + 1)
@@ -202,13 +249,28 @@ function compileVersion(
       if (source.role === 'assistant' && source.text.trim() && !bareProgress.test(source.text.trim())) lastReport.set(source.turn, index)
     }
   }
-  const superseded = new Map<string, string[]>()
-  for (const { previous, current } of revisions) {
+  const superseded = new Map<string, HandoffRevision[]>()
+  const effectsBySource = new Map<string, DecisionEffect[]>()
+  const withdrawals = new Map<string, SourceSpan[]>()
+  for (const effect of projection?.effects ?? []) {
+    const key = sourceKey(effect.value)
+    const own = effectsBySource.get(key) ?? []
+    own.push(effect)
+    effectsBySource.set(key, own)
+    if (effect.status === 'revoked') {
+      const ending = sourceKey(effect.endedBy)
+      const withdrawn = withdrawals.get(ending) ?? []
+      withdrawn.push(effect.value)
+      withdrawals.set(ending, withdrawn)
+    }
+  }
+  for (const revision of revisions) {
+    const { previous, current } = revision
     const key = sourceKey(previous)
     const later = superseded.get(key) ?? []
-    later.push(`#${sourceKey(current)}`)
+    later.push(revision)
     superseded.set(key, later)
-    if (recipe?.layout === 'compact' && userBlocks.get(previous.seq) === 1 && userBlocks.get(current.seq) === 1) omitted.add(key)
+    if (!decisions && recipe?.layout === 'compact' && userBlocks.get(previous.seq) === 1 && userBlocks.get(current.seq) === 1) omitted.add(key)
   }
   const lines = [
     initial
@@ -224,7 +286,10 @@ function compileVersion(
     references.push({ ...reference(source), ...(question && { question: questionReference(question) }) })
     if (question) {
       const settled = question.form === 'pending' ? questions?.settled.get(question.callSeq) : undefined
-      lines.push(renderQuestion(source, question, (text) => quote(text, false), settled))
+      const ambiguous = new Set(
+        projection?.questions.filter((item) => sourceKey(item.source) === key && item.applicability === 'uncertain').map(({ question }) => question.id)
+      )
+      lines.push(renderQuestion(source, question, (text) => quote(text, false), settled, ambiguous))
       entries.push({ kind: 'question', spans: [spanOf(source, 0, countCodePoints(source.text))] })
       prior = undefined
       continue
@@ -247,7 +312,27 @@ function compileVersion(
       const span = spanOf(source, 0, countCodePoints(source.text))
       const speaker = source.role === 'user' ? 'User' : 'Assistant report'
       const later = superseded.get(key)
-      const revision = later ? ` (superseded by ${later.join(', ')})` : uncertain.has(key) ? ' (revision target unverified)' : ''
+      const effects = effectsBySource.get(key) ?? []
+      if (
+        decisions &&
+        recipe?.layout === 'compact' &&
+        !protectedKeys.has(key) &&
+        userBlocks.get(source.seq) === 1 &&
+        effects.some(
+          (effect) =>
+            effect.status === 'superseded' && effect.value.start === span.start && effect.value.end === span.end && userBlocks.get(effect.endedBy.seq) === 1
+        )
+      ) {
+        prior = undefined
+        continue
+      }
+      const revision = decisions
+        ? decisionAnnotation(source, later ?? [], effects, withdrawals.get(key) ?? [], uncertain.has(key))
+        : later
+          ? ` (superseded by ${later.map(({ current }) => `#${sourceKey(current)}`).join(', ')})`
+          : uncertain.has(key)
+            ? ' (revision target unverified)'
+            : ''
       const last = entries.at(-1)
       if (
         !initial &&
@@ -281,6 +366,7 @@ function compileVersion(
     entries,
     required: required.map(({ seq, block, start, end }) => ({ seq, block, start, end })),
     revisions,
+    ...(projection && { effects: projection.effects }),
     ...(recipe && { recipe }),
   })
 }
@@ -328,10 +414,32 @@ export function handoffSegments(manifest: HandoffManifest): readonly HandoffSegm
 
 /** Compare revision endpoints irrespective of segment or discovery order. */
 export function sameHandoffRevisions(a: readonly HandoffRevision[], b: readonly HandoffRevision[]): boolean {
-  const keys = (links: readonly HandoffRevision[]) => links.map(({ previous, current }) => `${sourceKey(previous)}:${sourceKey(current)}`).sort()
+  const keys = (links: readonly HandoffRevision[]) =>
+    links.map(({ previous, current }) => `${sourceKey(previous)}${spanLabel(previous)}:${sourceKey(current)}${spanLabel(current)}`).sort()
   const left = keys(a)
   const right = keys(b)
   return left.length === right.length && left.every((key, index) => key === right[index])
+}
+
+export function sameHandoffEffects(left: readonly DecisionEffect[], right: readonly DecisionEffect[]): boolean {
+  const keys = (effects: readonly DecisionEffect[]) =>
+    effects
+      .map((effect) =>
+        JSON.stringify([
+          effect.status,
+          ...[effect.scope, effect.value, effect.basis, ...('endedBy' in effect ? [effect.endedBy] : [])].map((span) => `${sourceKey(span)}${spanLabel(span)}`),
+        ])
+      )
+      .sort()
+  const target = keys(right)
+  return left.length === right.length && keys(left).every((key, index) => key === target[index])
+}
+
+export function sameHandoffQuestionStates(left: readonly QuestionConfirmation[], right: readonly QuestionConfirmation[]): boolean {
+  const keys = (rows: readonly QuestionConfirmation[]) =>
+    rows.map((row) => JSON.stringify([row.callSeq, sourceKey(row.source), row.question.id, row.status, row.applicability])).sort()
+  const target = keys(right)
+  return left.length === right.length && keys(left).every((key, index) => key === target[index])
 }
 
 export function packHandoff(sources: readonly HandoffSource[], segments: readonly HandoffSegment[], layout: 'pack' | 'combine'): CompiledHandoff | undefined {
@@ -348,6 +456,7 @@ function packVersion(
   const headings = new Set<string>()
   const output: string[] = []
   const renderedSegments: HandoffSegment[] = []
+  const localQuestions: QuestionConfirmation[] = []
   const sectionBySource = new Map<HandoffSource, number>()
   let start = 0
   for (const segment of segments) {
@@ -361,6 +470,8 @@ function packVersion(
           ? rebuildHandoff(input, template === 'decision-compact' ? 'compact' : 'rebuild')
           : compileVersion(input, template)
     if (!compiled) return undefined
+    if (!legacy && (template === 'decision-compact' || template === 'decision-rebuild'))
+      localQuestions.push(...projectDecisionEffects(input.sources, true).questions)
     for (const source of input.sources) sectionBySource.set(source, plans.length)
     const newline = compiled.text.indexOf('\n')
     const head = compiled.text.slice(0, newline)
@@ -384,13 +495,17 @@ function packVersion(
     if (renderedQuestions.length !== timeline.evidenceBySource.size) return undefined
   }
   const revisions = plans.flatMap(({ manifest }) => manifest.revisions)
-  if (!sameHandoffRevisions(revisions, handoffRevisions(sources).revisions)) return undefined
+  const projection = legacy ? undefined : projectDecisionEffects(sources, true)
+  if (!sameHandoffRevisions(revisions, (projection ?? legacyRevisions(sources)).revisions)) return undefined
+  const effects = plans.flatMap(({ manifest }) => ('effects' in manifest ? manifest.effects : []))
+  if (projection && (!sameHandoffEffects(effects, projection.effects) || !sameHandoffQuestionStates(localQuestions, projection.questions))) return undefined
   return finishHandoff(output.join('\n'), {
     schema: legacy ? consolidatedFormat : handoffFormat,
     sources: plans.flatMap(({ manifest }) => manifest.sources),
     entries: plans.flatMap(({ manifest }) => manifest.entries),
     required: plans.flatMap(({ manifest }) => manifest.required),
     revisions,
+    ...(projection && { effects }),
     recipe: { layout, segments: renderedSegments },
   })
 }

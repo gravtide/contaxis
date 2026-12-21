@@ -216,7 +216,8 @@ it.each(['pack', 'combine'] as const)('preserves the old /3 rendering alongside 
   const end = start + Array.from(row).length
   const locator = 'needs review [' + start + ',' + end + ')'
   const legacyText = original.text.replace(locator, 'needs review')
-  const legacyJson = JSON.stringify({ ...original.manifest, schema: 'contaxis-handoff/3', recipe: { layout: 'compact' } })
+  const { sources, entries, required, revisions } = original.manifest
+  const legacyJson = JSON.stringify({ schema: 'contaxis-handoff/3', sources, entries, required, revisions, recipe: { layout: 'compact' } })
   const legacy = verifyHandoff(legacyText, legacyJson, [first])
   if (!legacy) throw new Error('Original /3 compact recipe did not verify')
   const fresh = compileHandoff({ sources: [second], required: [] })!

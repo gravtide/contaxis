@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest'
 import { consolidateHandoffs, verifyHandoffHistory, type HistoricalHandoff } from '../../src/compaction/consolidation'
 import { compileHandoff, parseHandoffManifest, verifyHandoff, type CompiledHandoff, type HandoffSource } from '../../src/compaction/handoff'
 import type { SafeCut } from '../../src/compaction/selection'
-import { assembleCapacityCut } from '../../src/context/assembly'
+import { assembleCapacityCut, canSeparateHandoffSources } from '../../src/context/assembly'
 import type { SourceSpan } from '../../src/session/sources'
 
 function user(seq: number, text: string): HandoffSource {
@@ -92,8 +92,8 @@ it('keeps reassertions and conflicting corrections unresolved', () => {
   const second = checkpoint(34, [repeated])
   const later = correction(45, 'Allow the gate on one test deployment.')
   const possibilities = [...consolidateHandoffs(verified([first, second]), [later], 2)]
-  expect(possibilities[0].kind).toBe('append')
-  const merged = possibilities.find(({ kind }) => kind === 'combine')!.value
+  expect(possibilities.map(({ kind }) => kind)).toEqual(['rebuild'])
+  const merged = possibilities[0].value
   expect(merged.text).toContain('User #3/0')
   expect(merged.text).toContain('User #25/0')
   expect(merged.text).toContain('revision target unverified')
@@ -107,8 +107,9 @@ it('keeps reassertions and conflicting corrections unresolved', () => {
   expect(value.text).toContain('User #3/0')
   expect(value.text).toContain(later.text.replace(/"/gu, '\\"'))
   expect(value.text).toContain(conflicting.text.replace(/"/gu, '\\"'))
-  expect(value.text.match(/revision target unverified/gu)).toHaveLength(2)
-  expect(value.manifest.revisions).toEqual([])
+  expect(value.text.match(/revision target unverified/gu)).toHaveLength(3)
+  expect(value.text).not.toContain('confirmed value')
+  expect('effects' in value.manifest && value.manifest.effects.every(({ status }) => status === 'uncertain')).toBe(true)
   checkReplay(value, [old, later, conflicting])
 })
 
@@ -142,6 +143,30 @@ it('compacts only pending records with one later terminal report for the same jo
   checkReplay(compacted, [open, unresolved, large, ...newest])
   const conflict = report(36, 'job=verification-52 status=FAIL target=linux build=v3.8.4')
   expect([...consolidateHandoffs(history, [...newest, conflict], 2)].some(({ kind }) => kind === 'compact')).toBe(false)
+})
+
+it('applies a partial replacement and withdrawal while retaining the original neighboring requirement', () => {
+  const original = user(6, '🧪 Archive the test draft; keep the checksum ledger.')
+  const edit = user(16, `Correction: in my earlier instruction "${original.text}", replace "Archive the test draft" with "Publish the reviewed test report".`)
+  const withdraw = user(21, '撤销我之前的要求“Publish the reviewed test report”。')
+  expect(canSeparateHandoffSources([original], [edit, withdraw])).toBe(false)
+  expect(canSeparateHandoffSources([original, edit], [withdraw])).toBe(false)
+  const history = verified([checkpoint(9, [original]), checkpoint(19, [edit])])
+  const alternatives = [...consolidateHandoffs(history, [withdraw], 2)]
+  expect(alternatives.map(({ kind }) => kind)).toEqual(['rebuild'])
+  const { value } = alternatives[0]
+  expect(value.text).toContain('value [2,24) "Archive the test draft" superseded by #16/0')
+  expect(value.text).toContain('"; keep the checksum ledger."')
+  expect(value.text).toContain('"Publish the reviewed test report" revoked by #21/0')
+  expect(value.text).toContain('withdraws #16/0')
+  expect(value.text).not.toContain('revision target unverified')
+  const { manifest } = value
+  assert.ok('effects' in manifest)
+  expect(manifest.effects).toContainEqual(expect.objectContaining({ status: 'revoked', value: manifest.revisions[0].current }))
+  expect(manifest.effects.some(({ status, value }) => status === 'current' && value.seq === original.seq && value.start === 24)).toBe(true)
+  const tampered = { ...manifest, effects: manifest.effects.filter(({ status }) => status !== 'revoked') }
+  expect(verifyHandoff(value.text, JSON.stringify(tampered), [original, edit, withdraw])).toBeUndefined()
+  checkReplay(value, [original, edit, withdraw])
 })
 
 it('rejects an altered history or conflicting sources before laying out alternatives', () => {
