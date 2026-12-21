@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 import { expect, it } from 'vitest'
 import ContaxisEngine from '../../src/dsh/engine'
 import * as preset from '../../src/dsh/preset'
@@ -19,6 +20,29 @@ const commandHints = {
   [capacityPresets.managed]: 'status | inspect | recall #event block [start,end) | compact',
 } as const
 const signal = () => new AbortController().signal
+
+function managedPresetRevision(id: string, capacity: boolean): PresetDefinition {
+  return {
+    id,
+    plugins: [
+      {
+        id: 'compaction',
+        name: 'cordis:capacity-group',
+        group: true,
+        isolate: { compaction: true, toolResultPruner: true },
+        config: [
+          { id: 'engine', name: capacity ? 'cordis:capacity-engine' : 'cordis:capacity-basic', config: { auto: false } },
+          { id: 'compact', name: 'cordis:capacity-compact' },
+        ],
+      },
+      {
+        id: 'contaxis',
+        name: 'cordis:capacity-preset',
+        config: capacity ? { localManagement: true, capacityManagement: true } : { localManagement: true },
+      },
+    ],
+  }
+}
 
 it('keeps native, local-only and fully managed live sessions isolated in one host', async () => {
   await withCapacityFixture(
@@ -113,6 +137,65 @@ it('keeps native, local-only and fully managed live sessions isolated in one hos
         expect(agent.session.deriveMessages()).toEqual(messages)
         expect(await agent.session.readEvents(boundary)).toEqual([])
       }
+    },
+    { engine: ContaxisEngine, preset }
+  )
+})
+
+it('keeps old and replacement sessions on the managed preset revision each joined', async () => {
+  await withCapacityFixture(
+    async ({ ctx, create, model, workspace }) => {
+      const presetId = 'fixture-m5-revisable-managed'
+      const retire = await ctx.agentPresets.register(managedPresetRevision(presetId, true))
+      const old = (await create('revision-old', presetId)).agent
+
+      const file = 'revision-record.txt'
+      await writeFile(join(workspace, file), readFixtureLines.join('\n') + '\n')
+      await readFileThroughAgent(model, old, { file_path: file }, 'Read the revision record')
+      const original = (await old.session.readEvents()).find(({ type }) => type === 'tool/result')
+      assert.ok(original?.type === 'tool/result')
+      await expect.poll(() => read(ctx, old.session).presented.get(original.seq)?.complete).toBe(true)
+
+      await retire()
+      await ctx.agentPresets.register(managedPresetRevision(presetId, false))
+      const fresh = (await create('revision-new', presetId)).agent
+
+      const hint = (agent: Agent) => ctx.commands.list(agent).find(({ name }) => name === 'contaxis')?.input?.hint
+      expect(hint(old)).toBe(commandHints[capacityPresets.managed])
+      expect(hint(fresh)).toBe(commandHints[capacityPresets.local])
+      for (const name of managedTools) {
+        expect(ctx.tools.get(name, old)).toBeDefined()
+        expect(ctx.tools.get(name, fresh)).toBeUndefined()
+      }
+
+      for (const [agent, managed] of [
+        [old, true],
+        [fresh, false],
+      ] as const) {
+        const start = model.requests.length
+        await send(agent, 'Report the active preset without calling a tool.')
+        const requests = model.requests.slice(start)
+        expect(requests).toHaveLength(1)
+        const [request] = requests
+        assert.ok(request)
+        expect(request.sessionId).toBe(agent.session.id)
+        expect(request.toolNames.every((name) => ctx.tools.get(name, agent) !== undefined)).toBe(true)
+        for (const name of managedTools) {
+          expect(request.toolNames.includes(name)).toBe(managed)
+        }
+      }
+
+      const modelCalls = model.requests.length
+      const compact = await ctx.commands.execute(old, '/contaxis compact', [], signal())
+      expect(compact?.result.kind, compact?.result.text).toBe('success')
+      expect(compact?.result.text).toContain('Compacted')
+      expect(await old.session.readEvents()).toContainEqual(expect.objectContaining({ type: 'compaction/summary' }))
+      const denied = await ctx.commands.execute(fresh, '/contaxis compact', [], signal())
+      expect(denied?.result).toMatchObject({
+        kind: 'error',
+        text: 'Use /contaxis status, /contaxis inspect, or /contaxis recall #18 0 [6,15).',
+      })
+      expect(model.requests).toHaveLength(modelCalls)
     },
     { engine: ContaxisEngine, preset }
   )
