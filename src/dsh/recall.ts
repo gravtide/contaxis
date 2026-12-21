@@ -1,7 +1,7 @@
 import type { Context, Events } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
-import { createUserMessage, type LlmCallConfig, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type LlmCallConfig, type Message, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { isDeepStrictEqual } from 'node:util'
 import { historyTransfer } from '../recovery/evidence'
@@ -102,6 +102,17 @@ interface AutomaticIssue {
   readonly retired?: true
 }
 
+function evidencePositions(session: Session): readonly Message[] {
+  return session
+    .deriveMessages()
+    .filter(
+      (message) =>
+        message.role === 'tool' ||
+        (message.role === 'assistant' && message.content.some(({ type }) => type === 'tool-call')) ||
+        (message.role === 'user' && message.source.kind === 'compact-checkpoint')
+    )
+}
+
 function sameSelection(before: ModelSelection, current: Readonly<ModelSelection> | undefined) {
   return sameRoute(before, current) && before.reasoningEffort === current?.reasoningEffort
 }
@@ -124,7 +135,7 @@ export function createRecallHandler(
   const admittedRecalls = new WeakMap<Agent, { position?: { turn: number; step: number; input: readonly UserMessage[] }; references: ScopedSourceSpan[] }>()
   const budgetIssues = new WeakMap<Agent, string>()
   const automatic = new WeakMap<Agent, StagedAutomaticRecall>()
-  const automaticIssues = new WeakMap<Agent, { batch: StagedAutomaticRecall; generation: number; issues: AutomaticIssue[]; refresh: boolean }>()
+  const automaticIssues = new WeakMap<Agent, { batch: StagedAutomaticRecall; evidence: readonly Message[]; issues: AutomaticIssue[]; refresh: boolean }>()
   const blockedPrices = new WeakMap<Session, Map<string, number>>()
   const protectedView = new WeakMap<
     Agent,
@@ -416,10 +427,11 @@ export function createRecallHandler(
         issue.batch.session === agent.session &&
         sameSelection(issue.batch.selection, agent.model.current()) &&
         !issue.batch.signal.aborted &&
-        issue.generation === agent.session.surface.contentGeneration &&
         agent.ctx.get('tools')?.get('read', agent) === issue.batch.read
-      )
-        return issue
+      ) {
+        const visible = new Set(evidencePositions(agent.session))
+        if (issue.evidence.every((message) => visible.has(message))) return issue
+      }
     } catch {
       // Revoked or ambiguous tool access invalidates the displayed locator.
     }
@@ -609,13 +621,13 @@ export function createRecallHandler(
       if (allowAutomatic && writes.size) {
         automaticIssues.set(agent, {
           batch: staged,
-          generation: session.surface.contentGeneration,
+          evidence: evidencePositions(session),
           issues: [{ span: staged.references[0].span, text: 'Automatic recall could not verify the current tool positions for a combined replacement.' }],
           refresh: false,
         })
       }
     } else if (issues.length) {
-      automaticIssues.set(agent, { batch: staged, generation: session.surface.contentGeneration, issues, refresh: false })
+      automaticIssues.set(agent, { batch: staged, evidence: evidencePositions(session), issues, refresh: false })
     }
   }
 

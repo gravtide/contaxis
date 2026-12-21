@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
@@ -94,7 +95,7 @@ function guardedPreset() {
         ...preset,
         async apply(ctx: Context, config: NonNullable<Parameters<typeof preset.apply>[1]>) {
           await preset.apply(ctx, config)
-          const guard = installRequestInputGuard(
+          const guard = await installRequestInputGuard(
             ctx,
             (agent) => localManagementAccess(ctx, agent, config.localManagement === true).status === 'ready',
             async ({ agent, turn, step, signal }, _decision, input) => {
@@ -103,6 +104,7 @@ function guardedPreset() {
               pending.set(agent, { agent, input, turn, step, signal })
             }
           )
+          assert.ok(guard)
           guard.registerRequest(async ({ agent, turn, step, signal }, next) => {
             const config = await next()
             const batch = pending.get(agent)

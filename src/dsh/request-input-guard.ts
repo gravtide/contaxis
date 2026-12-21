@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Context, Events } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { LlmCallConfig, UserMessage } from '@deepseek-ai/dsh-llm'
-import { carrierKeyOf, scopeChainOf, scopeOf, scopeParentOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
+import type { ScopeKey } from '@deepseek-ai/dsh-scope'
 
 type PreStep = Events['agent/pre-step']
 type Step = Parameters<PreStep>[0]
@@ -17,7 +17,12 @@ export interface GuardedInput {
   readonly valid: () => boolean
 }
 
-function outermost<K extends Waterfall>(ctx: Context, event: K, owns: (agent: Agent) => boolean) {
+function outermost<K extends Waterfall>(
+  ctx: Context,
+  event: K,
+  owns: (agent: Agent) => boolean,
+  { carrierKeyOf, scopeChainOf, scopeOf }: typeof import('@deepseek-ai/dsh-scope')
+) {
   const scopedPrepend = new WeakMap<ScopeKey, number>()
   let revision = 0
   let globalPrepend = 0
@@ -71,11 +76,15 @@ function outermost<K extends Waterfall>(ctx: Context, event: K, owns: (agent: Ag
 }
 
 /** Observe the inbox claim and the outermost pre-step result of this preset revision. */
-export function installRequestInputGuard(
+export async function installRequestInputGuard(
   ctx: Context,
   canManage: (agent: Agent) => boolean,
   afterEnter: (step: Step, decision: Enter, input: GuardedInput | undefined) => Promise<void>
 ) {
+  // The observation-only Bundle can load without DSH scope services.
+  const scopes = await import('@deepseek-ai/dsh-scope').catch(() => undefined)
+  if (!scopes) return undefined
+  const { scopeOf, scopeParentOf } = scopes
   const preset = scopeOf(ctx)
   const claims = new WeakMap<Agent, { turn: number; messages: UserMessage[] }>()
   const proposals = new WeakMap<Agent, Pick<Step, 'turn' | 'step' | 'signal' | 'modelSelection'>>()
@@ -83,8 +92,8 @@ export function installRequestInputGuard(
   let active = true
   const owns = (agent: Agent) =>
     active && preset !== undefined && scopeParentOf(agent) === preset && ctx.get('agents')?.get(agent.id) === agent && canManage(agent)
-  const preSteps = outermost(ctx, 'agent/pre-step', owns)
-  const requestOrder = outermost(ctx, 'agent/request', owns)
+  const preSteps = outermost(ctx, 'agent/pre-step', owns, scopes)
+  const requestOrder = outermost(ctx, 'agent/request', owns, scopes)
 
   ctx.effect(() => () => {
     active = false
