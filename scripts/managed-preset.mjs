@@ -145,6 +145,7 @@ export function buildManagedPreset(input) {
     version: PACKAGE_VERSION,
     private: true,
     type: 'module',
+    engines: { dsh: DSH_VERSION },
     dsh: { bundle: { patch: './cordis.patch.yml' } },
   }
   return {

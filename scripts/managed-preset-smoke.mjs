@@ -87,14 +87,17 @@ try {
   const patchText = patchBytes.toString('utf8')
   const manifestText = manifestBytes.toString('utf8')
 
-  assert.deepEqual(JSON.parse(manifestText), {
+  const manifest = JSON.parse(manifestText)
+  assert.deepEqual(manifest, {
     name: PACKAGE_NAME,
     version: PACKAGE_VERSION,
     private: true,
     type: 'module',
+    engines: { dsh: '0.3.0-rc.3' },
     dsh: { bundle: { patch: './cordis.patch.yml' } },
   })
-  assert.equal(manifestText, JSON.stringify(JSON.parse(manifestText), null, 2) + '\n')
+  assert.equal(manifest.engines.dsh, '0.3.0-rc.3', 'The manifest must pin the exact DSH version')
+  assert.equal(manifestText, JSON.stringify(manifest, null, 2) + '\n')
 
   const originalPatches = loadOverlayPatches('managed-preset-smoke', source)
   const generatedPatches = loadOverlayPatches('managed-preset-smoke', join(output, 'cordis.patch.yml'))
