@@ -1,5 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type ToolSchema, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { SessionSeq } from '@deepseek-ai/dsh-session'
 import assert from 'node:assert/strict'
 import { writeFile } from 'node:fs/promises'
@@ -32,12 +34,18 @@ vi.mock(import('../../src/dsh/recall'), async (importOriginal) => {
     ...original,
     createRecallHandler(ctx, manage, options) {
       const recall = original.createRecallHandler(ctx, manage, options)
+      const declarations = new WeakMap<AbortSignal, readonly ToolSchema[]>()
+      ctx.on('system-prompt/assemble', (_input, { signal, toolStep }, next) => {
+        if (signal && toolStep) declarations.set(signal, toolStep.declarations)
+        return next()
+      })
       ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
         const decision = await next()
         const probe = probes.get(agent)
         if (probe && decision.kind === 'enter' && probe.accepts(decision.messages)) {
           const input = decision.messages.filter(({ source }) => source.kind !== recallSourceKind)
-          await recall.stageAutomatic(agent, { turn, step, input, spans: probe.spans, valid: probe.valid }, signal)
+          const stage = { turn, step, input, spans: probe.spans, valid: probe.valid, tools: declarations.get(signal) }
+          await recall.stageAutomatic(agent, stage, signal)
           probe.locks.push(...(recall.lockedSeqs(agent) ?? []))
         }
         return decision
@@ -195,6 +203,60 @@ it('rechecks the adapter window when it shrinks during an automatic slice read',
     expect(await results(agent)).toHaveLength(count)
     expect((await agent.session.readEvents()).some(({ type }) => type === 'compaction/summary')).toBe(false)
     expect((await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.text).toContain('Automatic recall needs')
+  }, composition)
+})
+
+it.each(['before-slice', 'after-slice', 'manual-over-window'] as const)('uses captured declarations after tool unload with pressure %s', async (pressure) => {
+  await withCapacityFixture(async (fixture) => {
+    const { ctx, model } = fixture
+    const { agent, original, span, text } = await readSource(fixture, 'assembly-captured-' + pressure)
+    await duplicate(model, agent, original.seq)
+    const target = { ...span, end: span.start + 1450 }
+    const manualEnd = pressure === 'manual-over-window' ? span.start + 750 : span.start + 16
+    const manual = '/contaxis recall #' + span.seq + ' 0 [' + span.start + ',' + manualEnd + ')'
+    expect((await ctx.commands.execute(agent, manual, [], signal()))?.result.text).toContain('Queued recall')
+
+    const tool = defineTool({
+      name: 'assembly_large_declaration',
+      description: 'This tool checks unrelated operational conditions at the receiving site. '.repeat(45),
+      parameters: {},
+      output: { schema: { type: 'string' }, render: (_args, result) => [{ type: 'text', text: result }] },
+      execute: async () => 'unused',
+    })
+    const { name, description, parameters } = tool
+    const unload = ctx.tools.register(tool)
+    const off = ctx.on('agent/pre-step', async ({ agent: subject }, next) => {
+      const decision = await next()
+      if (subject === agent) unload()
+      return decision
+    })
+    const prior = model.requests.at(-1)!
+    const toolCost =
+      estimateToolsTokens({ config: prior, tools: [...(prior.tools ?? []), { name, description, parameters }] }) -
+      estimateToolsTokens({ config: prior, tools: prior.tools })
+    const inputCost = estimateMessage(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
+    const window = prior.estimatedInputTokens + toolCost + inputCost + 120
+    const route = { contextWindow: window, maxInputTokens: window }
+    if (pressure === 'after-slice') slices.mockImplementationOnce(() => model.setRoute('fixture', route))
+    else model.setRoute('fixture', route)
+
+    activate(agent, [target])
+    const before = (await results(agent)).length
+    const requests = model.requests.length
+    await send(agent, prompt).finally(off)
+    expect(ctx.tools.get(name, agent)).toBeUndefined()
+    expect(model.requests).toHaveLength(requests + 1)
+    const actual = model.requests.at(-1)!
+    expect(actual.toolNames).toContain(name)
+    expect(actual.estimatedInputTokens).toBeLessThanOrEqual(window)
+    expect(actual.outcome).toBe('answer')
+    const result = actual.messages.find(({ id }) => id === original.data.message.id)
+    assert.ok(result?.role === 'tool')
+    const content = evidence(result.content)
+    expect(content.filter((block) => block.startsWith('\nHistorical tool evidence'))).toHaveLength(pressure === 'manual-over-window' ? 0 : 1)
+    if (pressure !== 'manual-over-window') expect(content).toContain(Array.from(text).slice(span.start, manualEnd).join(''))
+    expect(await results(agent)).toHaveLength(before + (pressure === 'manual-over-window' ? 0 : 1))
+    expect((await agent.session.readEvents()).some(({ type }) => type === 'compaction/summary')).toBe(false)
   }, composition)
 })
 

@@ -1,5 +1,5 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { LlmCallConfig, ToolResultMessage, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { LlmCallConfig, ToolResultMessage, ToolSchema, UserMessage } from '@deepseek-ai/dsh-llm'
 import { isTokenCount } from '../context/budget'
 import { capacityHeader, measureCapacityBudget, resolveCapacityRoute, sameRoute, type CapacityBudget, type CapacityRoute } from './capacity-budget'
 
@@ -45,7 +45,9 @@ export function assessRecallBudget(
   agent: Agent,
   budget: RecallBudget | undefined,
   changes: readonly RecallPrice[],
-  admitted: readonly UserMessage[] = []
+  admitted: readonly UserMessage[] = [],
+  tools?: readonly ToolSchema[],
+  systemRebuildTokens = 0
 ): RecallBudgetAssessment {
   const { session } = agent
   const meter = agent.ctx.get('tokenMeter')
@@ -53,9 +55,9 @@ export function assessRecallBudget(
   try {
     // A recall can only target an existing result on a logged request route.
     if (!session.requestHeader()) return unknownRecallBudget
-    const header = capacityHeader(agent, budget)
+    const header = capacityHeader(agent, budget, tools)
     if (!header) return unknownRecallBudget
-    let total = meter.measure(session, header).totalTokens
+    let total = meter.measure(session, header).totalTokens + systemRebuildTokens
     if (!isTokenCount(total)) return unknownRecallBudget
     for (const message of admitted) {
       // The standalone estimate is verified for text that has yet to enter the surface.
@@ -94,8 +96,15 @@ export function assessRecallBudget(
 }
 
 /** Share M3's committed surface, prospective input, declarations and output reserve at the request boundary. */
-export async function measureAutomaticRecallBudget(agent: Agent, signal: AbortSignal, route: RecallBudget, admitted: readonly UserMessage[]) {
-  return measureCapacityBudget({ agent, signal, admitted, target: route.config }, route)
+export async function measureAutomaticRecallBudget(
+  agent: Agent,
+  signal: AbortSignal,
+  route: RecallBudget,
+  admitted: readonly UserMessage[],
+  tools?: readonly ToolSchema[],
+  systemRebuildTokens?: number
+) {
+  return measureCapacityBudget({ agent, signal, admitted, tools, systemRebuildTokens, target: route.config }, route)
 }
 
 export function assessAutomaticRecallBudget(budget: CapacityBudget | undefined, recallTokens: number | undefined): RecallBudgetAssessment {
