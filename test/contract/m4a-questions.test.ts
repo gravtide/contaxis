@@ -4,6 +4,7 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { isTimedAskUserQuestionSchema } from '@deepseek-ai/dsh-user-questions'
 import { expect, it } from 'vitest'
 import { z } from 'zod'
+import { questionServiceFor } from '../../src/dsh/question-service'
 import { capacityPresets } from '../support/capacity-fixture'
 import { send } from '../support/dsh-fixture'
 import { mountQuestionStorage, questionTool, withQuestionFixture } from '../support/question-fixture'
@@ -29,6 +30,8 @@ it.each([
     async ({ ctx, model, create, questions }) => {
       const { agent } = await create('question-scope', capacityPresets.managed)
       const { agent: local } = await create('question-control', capacityPresets.local)
+      expect(questionServiceFor(agent.session)?.owner(agent.session)?.agent).toBe(agent)
+      expect(questionServiceFor(local.session)?.owner(local.session)).toBeUndefined()
       const official = ctx.tools.get(questionTool, agent)
       expect(official).toBeDefined()
       expect(ctx.tools.get(questionTool, local)).toBe(placement === 'root' ? official : undefined)

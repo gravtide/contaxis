@@ -207,7 +207,10 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
         pageFirstResults,
         previewFirstResults: pageFirstResults.preview,
       })
-      capacityTools = await installCapacityTools(ctx, (agent) => accessFor(agent).engine instanceof engine)
+      const ownsCapacity = (agent: Agent) => accessFor(agent).engine instanceof engine
+      const questions = ctx.get('contaxisQuestions')
+      if (questions) ctx.effect(() => questions.attachPreset(ctx, ownsCapacity))
+      capacityTools = await installCapacityTools(ctx, ownsCapacity)
     }
   }
   ctx.commands.register({
