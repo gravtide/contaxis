@@ -43,10 +43,15 @@ interface PresetLifetime {
   active: boolean
 }
 
+interface MainRequest {
+  readonly matched?: MatchedRequest
+}
+
 interface Attempt {
   readonly id: AssistantStreamFrame['attemptId']
   readonly key: AttemptKey
-  readonly matched?: MatchedRequest
+  request?: MainRequest
+  ambiguous: boolean
   finish?: FinishReason['kind']
   settlement?: SessionEvent<'assistant/message' | 'assistant/attempt'>
 }
@@ -56,10 +61,12 @@ interface Step extends RequestKey {
   readonly preset: PresetLifetime
   readonly signal: AbortSignal
   readonly requests: WeakSet<GenerateOptions>
+  readonly seenStarts: Set<AssistantStreamFrame['attemptId']>
   open: boolean
-  attempts: number
+  countedRequest: boolean
   streamRevision: number
-  pending?: { readonly matched?: MatchedRequest }
+  pending?: MainRequest | null
+  waitForStart: boolean
   attempt?: Attempt
 }
 
@@ -69,15 +76,15 @@ function sameStep(left: RequestKey, right: RequestKey): boolean {
 
 function attemptOutcome(step: Step, attempt: Attempt, frame: Extract<AssistantStreamFrame, { type: 'end' }>): Outcome {
   const event = attempt.settlement
-  const aborted = step.signal.aborted || attempt.finish === 'aborted'
+  if (step.signal.aborted || attempt.finish === 'aborted' || (event?.type === 'assistant/message' && event.data.interrupted)) return 'cancelled'
+  if (attempt.ambiguous) return 'unknown'
   if (event && frame.outcome.kind === 'committed' && frame.outcome.seq === event.seq && frame.outcome.eventType === event.type) {
-    if (event.type === 'assistant/attempt') return aborted ? 'cancelled' : 'failed'
-    if (event.data.interrupted) return 'cancelled'
+    if (event.type === 'assistant/attempt') return 'failed'
     if (event.data.message.content.length > 0 && (attempt.finish === 'stop' || attempt.finish === 'tool-calls' || attempt.finish === 'max-tokens')) {
       return 'returned'
     }
   }
-  return aborted ? 'cancelled' : 'unknown'
+  return 'unknown'
 }
 
 export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
@@ -117,6 +124,23 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
       observations.set(session, activity)
     }
     return activity
+  }
+
+  function pair(session: Session, step: Step, attempt: Attempt, request: MainRequest): void {
+    attempt.request = request
+    const activity = activityOf(session)
+    if (!step.countedRequest) {
+      step.countedRequest = true
+      activity.requests++
+    }
+    activity.attempts++
+    activity.latest = { ...attempt.key, outcome: 'running' }
+  }
+
+  function discardPending(step: Step): void {
+    step.pending = undefined
+    // After an unmatched terminal, another envelope alone could still belong to the closed attempt.
+    step.waitForStart = true
   }
 
   function settlePresentation(session: Session, step: Step, activity: Observations, receipt: Receipt, matched: MatchedRequest): void {
@@ -175,9 +199,11 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
             preset,
             signal,
             requests: new WeakSet(),
+            seenStarts: new Set(),
             open: false,
-            attempts: 0,
+            countedRequest: false,
             streamRevision: 0,
+            waitForStart: false,
           })
         },
         dispose() {
@@ -195,7 +221,12 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
           break
         case 'assistant/message':
         case 'assistant/attempt':
-          if (step.attempt && sameStep(step, event.data)) step.attempt.settlement = event
+          if (sameStep(step, event.data)) {
+            const attempt = step.attempt
+            if (!attempt) discardPending(step)
+            else if (!attempt.settlement) attempt.settlement = event
+            else if (attempt.settlement.seq !== event.seq) attempt.ambiguous = true
+          }
           break
         case 'step/end':
           if (sameStep(step, event.data)) steps.delete(session)
@@ -209,10 +240,25 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
     onRequest(agent: Agent, request: GenerateOptions) {
       const session = agent.session
       const step = currentStep(session)
-      if (!step?.open || step.agent !== agent || step.signal !== request.signal || step.signal.aborted || step.attempt || step.requests.has(request)) return
+      if (
+        !step?.open ||
+        step.agent !== agent ||
+        request.sessionId !== session.id ||
+        step.signal !== request.signal ||
+        step.signal.aborted ||
+        step.requests.has(request)
+      )
+        return
       step.requests.add(request)
-      if (step.pending) {
-        step.pending = {}
+      const attempt = step.attempt
+      if (attempt) {
+        if (attempt.finish || attempt.settlement || attempt.ambiguous) return
+        if (attempt.request) {
+          attempt.ambiguous = true
+          return
+        }
+      } else if (step.waitForStart || step.pending !== undefined) {
+        if (!step.waitForStart) step.pending = null
         return
       }
       let matched: MatchedRequest | undefined
@@ -223,7 +269,8 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
       } catch {
         // A failed projection or surface read leaves the range unknown for this attempt.
       }
-      step.pending = { matched }
+      if (attempt) pair(session, step, attempt, { matched })
+      else step.pending = { matched }
     },
 
     onFrame(agent: Agent, frame: AssistantStreamFrame) {
@@ -231,32 +278,52 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
       const step = currentStep(session)
       if (!step?.open || step.agent !== agent || frame.revision <= step.streamRevision) return
       if (frame.type === 'start') {
-        if (!step.pending || step.attempt || !sameStep(step, frame)) return
+        if (!sameStep(step, frame) || step.seenStarts.has(frame.attemptId)) return
         step.streamRevision = frame.revision
-        const key = { turn: step.turn, step: step.step, attempt: ++step.attempts }
-        step.attempt = { id: frame.attemptId, key, matched: step.pending.matched }
+        step.seenStarts.add(frame.attemptId)
+        if (step.attempt) {
+          step.attempt.ambiguous = true
+          return
+        }
+        if (step.signal.aborted) {
+          discardPending(step)
+          return
+        }
+        const key = { turn: step.turn, step: step.step, attempt: step.seenStarts.size }
+        const pending = step.pending
         step.pending = undefined
-        const activity = activityOf(session)
-        if (key.attempt === 1) activity.requests++
-        activity.attempts++
-        activity.latest = { ...key, outcome: 'running' }
+        step.waitForStart = false
+        const attempt = { id: frame.attemptId, key, ambiguous: pending === null }
+        step.attempt = attempt
+        if (pending) pair(session, step, attempt, pending)
         return
       }
 
       const attempt = step.attempt
-      if (!attempt || attempt.id !== frame.attemptId) return
+      if (attempt?.id !== frame.attemptId) {
+        if (!attempt && !step.seenStarts.has(frame.attemptId) && (frame.type === 'end' || frame.chunk.type === 'finish')) {
+          step.streamRevision = frame.revision
+          discardPending(step)
+        }
+        return
+      }
       step.streamRevision = frame.revision
       if (frame.type === 'chunk') {
-        if (frame.chunk.type === 'finish') attempt.finish = frame.chunk.reason.kind
+        if (frame.chunk.type === 'finish') {
+          if (attempt.finish && attempt.finish !== frame.chunk.reason.kind) attempt.ambiguous = true
+          attempt.finish = frame.chunk.reason.kind
+        }
         return
       }
       step.attempt = undefined
+      if (!attempt.request || attempt.ambiguous) discardPending(step)
+      if (!attempt.request) return
       const activity = activityOf(session)
       const outcome = attemptOutcome(step, attempt, frame)
       activity[outcome]++
       activity.latest = { ...attempt.key, outcome }
       if (outcome === 'returned' && frame.outcome.kind === 'committed') {
-        if (attempt.matched) settlePresentation(session, step, activity, { key: attempt.key, replySeq: frame.outcome.seq }, attempt.matched)
+        if (attempt.request.matched) settlePresentation(session, step, activity, { key: attempt.key, replySeq: frame.outcome.seq }, attempt.request.matched)
         else activity.unmapped++
       }
     },
