@@ -24,6 +24,7 @@ import { readToolReplacement } from './tool-replacement'
 import { readCompactionAdoption } from './engine-receipt'
 import { installOverflowRecovery, type OverflowAttempt } from './overflow'
 import type { FirstResultPaging, PageFirstResultsInput } from './paging'
+import { hasPresentedPage, verifyPresentedPages } from './page-coverage'
 import type { SourceSpan } from '../session/sources'
 
 type View = ReturnType<ContaxisObserver['read']>
@@ -49,7 +50,7 @@ type CapacityNode = NonNullable<View['snapshot']>['visible'][number]
 function mayExit(
   node: CapacityNode,
   view: View,
-  session: Session,
+  agent: Agent,
   boundary: number | null | undefined,
   retained: ReadonlySet<number>,
   closed: ReadonlySet<number>
@@ -57,7 +58,7 @@ function mayExit(
   return (
     node.role !== 'system' &&
     node.role !== 'developer' &&
-    node.seq >= session.inheritedEventCount &&
+    node.seq >= agent.session.inheritedEventCount &&
     !retained.has(node.seq) &&
     !node.replaced.some((seq) => retained.has(seq)) &&
     !node.sources.some((seq) => retained.has(seq)) &&
@@ -66,6 +67,7 @@ function mayExit(
       (node.role === 'user' && node.replaced.length > 0 && node.replaced.every((seq) => oldEnough(seq, boundary)))) &&
     (node.role !== 'tool' ||
       view.presented.get(node.seq)?.complete === true ||
+      hasPresentedPage(agent, view, node.seq) ||
       (node.replaced.length === 1 && node.sources.some((source) => view.presented.get(source)?.complete === true)))
   )
 }
@@ -99,7 +101,7 @@ export function canExitCapacityRange(
   const locks = new Set(retained)
   return range.every((seq, index) => {
     const node = snapshot.visible[start + index]
-    return node?.seq === seq && mayExit(node, view, session, boundary, locks, closed)
+    return node?.seq === seq && mayExit(node, view, agent, boundary, locks, closed)
   })
 }
 
@@ -185,11 +187,13 @@ export async function capacityCuts(
   if (events.length !== cursor - from || events.some((event, index) => event.seq !== from + index)) return []
   const { userTurns, toolEnds, closed } = historyBoundaries(events, step?.turn ?? -1, hard)
   const locks = new Set(retained)
+  await verifyPresentedPages(ctx, agent, view, locks)
+  if (generation !== session.surface.contentGeneration || cursor !== session.seq) return []
   const nodes: CutNode[] = visible.map((node, index) => ({
     seq: node.seq,
     boundary: userTurns.has(node.seq) ? 'user-turn' : toolEnds.has(seqs[index - 1]) ? 'tool-group' : undefined,
     unsafeBefore: !toolPairingBalancedBefore(session, seqs[index]),
-    protected: !mayExit(node, view, session, boundary.openTurnStartSeq, locks, closed),
+    protected: !mayExit(node, view, agent, boundary.openTurnStartSeq, locks, closed),
   }))
   // An entering first step owns a new user turn even though its ordinary input is not in the log yet.
   const incoming =
