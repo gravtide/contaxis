@@ -186,7 +186,8 @@ async function extractSources(
   events: readonly Original[],
   read: EventReader,
   signal: AbortSignal | undefined,
-  verifyQuestions: boolean
+  verifyQuestions: boolean,
+  verifiedLegacy = new Set<number>()
 ): Promise<HandoffSource[] | undefined> {
   const sources: HandoffSource[] = []
   let group: SessionEvent<'assistant/message'> | undefined
@@ -276,8 +277,9 @@ async function extractSources(
           const blocks = extractTextBlocks(message, { seq: event.seq, turn, role: 'tool', toolName: call.data.name, isError: message.isError })
           if (verifyQuestions && call.data.name === questionToolName && !message.isError) {
             const question = await questionServiceFor(session)?.result(session, event, signal)
-            if (!question || blocks.length !== 1) return undefined
-            sources.push({ ...blocks[0], question })
+            if (question && blocks.length === 1) sources.push({ ...blocks[0], question })
+            else if (verifiedLegacy.has(event.seq)) sources.push(...blocks)
+            else return undefined
           } else sources.push(...blocks)
         }
         break
@@ -292,7 +294,8 @@ async function expandOriginals(
   seqs: readonly number[],
   read: EventReader,
   signal: AbortSignal | undefined,
-  depth = 0
+  depth = 0,
+  verifiedLegacy = new Set<number>()
 ): Promise<Original[] | undefined> {
   if (depth >= checkpointDepthLimit) return undefined
   const events: Original[] = []
@@ -306,6 +309,7 @@ async function expandOriginals(
       const expanded = await expandCheckpoint(session, event, read, signal, depth + 1)
       if (!expanded) return undefined
       for (const original of expanded.originals) events.push(original)
+      for (const original of expanded.verifiedLegacy) verifiedLegacy.add(original)
     } else if (
       event?.surfaceOp === 'append' &&
       (event.type === 'user/message' || event.type === 'assistant/message' || event.type === 'system/message' || event.type === 'developer/message')
@@ -328,10 +332,17 @@ async function expandCheckpoint(
   if (!checkpoint || (target && !checkpoint.manifest.sources.some(({ role, seq, block }) => role === 'tool' && seq === target.seq && block === target.block))) {
     return undefined
   }
-  const originals = await expandOriginals(session, checkpoint.shadowed, read, signal, depth)
+  const verifiedLegacy = new Set<number>()
+  const originals = await expandOriginals(session, checkpoint.shadowed, read, signal, depth, verifiedLegacy)
   if (!originals) return undefined
-  const sources = await extractSources(session, originals, read, signal, checkpoint.manifest.schema === 'contaxis-handoff/4')
-  if (sources && verifyHandoff(checkpoint.text, checkpoint.rawOutput, sources)) return { originals, sources }
+  const legacy = checkpoint.manifest.schema !== 'contaxis-handoff/4'
+  const sources = await extractSources(session, originals, read, signal, !legacy, verifiedLegacy)
+  if (!sources || !verifyHandoff(checkpoint.text, checkpoint.rawOutput, sources)) return undefined
+  // A previously published legacy recipe may be reused as history without elevating its question text.
+  if (legacy) {
+    for (const source of sources) if (source.toolName === questionToolName) verifiedLegacy.add(source.seq)
+  }
+  return { originals, sources, verifiedLegacy }
 }
 
 /** Rebuild one currently visible checkpoint. A target filters by original tool position. */
@@ -375,9 +386,10 @@ export async function extractEvidence(session: Session, seqs: readonly number[],
   const { contentGeneration } = session.surface
   const read = evidenceReader(session, signal)
   try {
-    const events = await expandOriginals(session, selection, read, signal)
+    const verifiedLegacy = new Set<number>()
+    const events = await expandOriginals(session, selection, read, signal, 0, verifiedLegacy)
     if (!events) return undefined
-    const sources = await extractSources(session, events, read, signal, true)
+    const sources = await extractSources(session, events, read, signal, true, verifiedLegacy)
     if (!signal?.aborted && session.surface.contentGeneration === contentGeneration && matchesSurface(session, selection)) return sources
   } catch {
     // A changing, cancelled, or unavailable source view cannot authorize a cut.
