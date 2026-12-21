@@ -1,4 +1,4 @@
-import { mkdtempDisposableSync } from 'node:fs'
+import { mkdirSync, mkdtempDisposableSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -31,6 +31,7 @@ type Outcome = 'answer' | 'answer-without-finish' | 'empty-max-tokens' | 'overfl
 interface ModelReply {
   readonly outcome: Outcome
   readonly beforeReply?: () => Promise<void>
+  readonly tool?: { readonly name: string; readonly arguments: Record<string, unknown>; readonly callId?: string }
 }
 
 class FixtureModel extends LlmAdapter {
@@ -75,7 +76,12 @@ class FixtureModel extends LlmAdapter {
       yield {
         type: 'block-end',
         index: 0,
-        block: { type: 'tool-call', id: ToolCallId(`fixture-${this.requests.length}`), name: toolName, arguments: '{}' },
+        block: {
+          type: 'tool-call',
+          id: ToolCallId(reply?.tool?.callId ?? `fixture-${this.requests.length}`),
+          name: reply?.tool?.name ?? toolName,
+          arguments: JSON.stringify(reply?.tool?.arguments ?? {}),
+        },
       }
       yield { type: 'finish', reason: { kind: 'tool-calls' } }
       return
@@ -121,6 +127,7 @@ export const emptyPreset = 'fixture-empty'
 interface Fixture {
   readonly ctx: Context
   readonly model: FixtureModel
+  readonly workspace: string
   create(id: string, preset?: string): ReturnType<AgentRegistry['create']>
   resume(id: SessionId, preset?: string): ReturnType<AgentRegistry['resume']>
 }
@@ -129,6 +136,8 @@ export async function withDshFixture(run: (fixture: Fixture) => Promise<void>) {
   const ctx = new Context()
   const temp = mkdtempDisposableSync(join(tmpdir(), 'contaxis-m1-'))
   try {
+    const workspace = join(temp.path, 'workspace')
+    mkdirSync(workspace)
     ctx.baseUrl = pathToFileURL(join(temp.path, 'package.json')).href
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
@@ -151,6 +160,7 @@ export async function withDshFixture(run: (fixture: Fixture) => Promise<void>) {
     await run({
       ctx,
       model,
+      workspace,
       create: (id, preset = managedPreset) => ctx.agents.create({ sessionId: SessionId(id), agentOptions, setup: presetSetup(ctx, preset) }),
       resume: (id, preset = managedPreset) => ctx.agents.resume({ resumeSessionId: id, agentOptions, setup: presetSetup(ctx, preset) }),
     })
