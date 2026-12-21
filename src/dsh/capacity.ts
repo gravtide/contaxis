@@ -61,6 +61,12 @@ function oldEnough(seq: number, openTurnStart: number | null | undefined) {
 
 type CapacityNode = NonNullable<View['snapshot']>['visible'][number]
 
+const hostContextKinds: ReadonlySet<string> = new Set(['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context'])
+
+function isHostContext(event: SessionEvent): boolean {
+  return event.type === 'user/message' && event.surfaceOp === 'append' && event.data.role === 'user' && hostContextKinds.has(event.data.source.kind)
+}
+
 function mayExit(
   node: CapacityNode,
   view: View,
@@ -125,6 +131,7 @@ function historyBoundaries(events: readonly SessionEvent[], openTurn: number, ha
   const userTurns = new Set<number>()
   const toolEnds = new Set<number>()
   const closed = new Set<number>()
+  const hostContexts = new Set<number>()
   let firstUser = false
   let group: { readonly request: RequestKey; assistant?: number; readonly results: number[] } | undefined
   for (const event of events) {
@@ -147,6 +154,8 @@ function historyBoundaries(events: readonly SessionEvent[], openTurn: number, ha
     } else if (firstUser && event.type === 'user/message' && event.data.source.kind === 'user' && event.surfaceOp === 'append') {
       userTurns.add(event.seq)
       firstUser = false
+    } else if (isHostContext(event)) {
+      hostContexts.add(event.seq)
     } else if (
       group &&
       event.type === 'assistant/message' &&
@@ -164,7 +173,7 @@ function historyBoundaries(events: readonly SessionEvent[], openTurn: number, ha
       group.results.push(event.seq)
     }
   }
-  return { userTurns, toolEnds, closed }
+  return { userTurns, toolEnds, closed, hostContexts }
 }
 
 /** Enumerate single turns and prefixes of disjoint runs after an old blocked turn. */
@@ -208,6 +217,7 @@ function isolatedHistoryCuts(session: Session, nodes: readonly CutNode[], events
       if (event.type === 'tool/call' && event.data.name === questionToolName) turn.barrier = true
       if (event.type === 'tool/result' && event.data.message.isError !== false && event.surfaceOp === 'append') turn.barrier = true
       if (event.type === 'user/message' && event.data.source.kind === lateQuestionKind) turn.barrier = true
+      if (isHostContext(event)) turn.barrier = true
       if (userTurns.has(event.seq) || (turn.seqs.length && event.surfaceOp === 'append')) turn.seqs.push(event.seq)
     }
   }
@@ -223,7 +233,8 @@ export async function capacityCuts(
   retained: readonly number[],
   hard: boolean,
   verification?: VerificationLocks,
-  manual = false
+  manual = false,
+  hostContexts?: Set<number>
 ): Promise<CapacityCut[] | undefined> {
   const { session } = agent
   const { snapshot } = view
@@ -248,7 +259,8 @@ export async function capacityCuts(
   const from = Math.max(session.inheritedEventCount, earliest - 256)
   const events = await session.readEvents(SessionLogOffset(from), SessionLogOffset(cursor))
   if (events.length !== cursor - from || events.some((event, index) => event.seq !== from + index)) return []
-  const { userTurns, toolEnds, closed } = historyBoundaries(events, step?.turn ?? -1, hard)
+  const { userTurns, toolEnds, closed, hostContexts: contexts } = historyBoundaries(events, step?.turn ?? -1, hard)
+  for (const seq of contexts) hostContexts?.add(seq)
   const locks = new Set(retained)
   await verifyPresentedPages(ctx, agent, view, locks)
   if (generation !== session.surface.contentGeneration || cursor !== session.seq) return []
@@ -256,7 +268,7 @@ export async function capacityCuts(
     seq: node.seq,
     boundary: userTurns.has(node.seq) ? 'user-turn' : toolEnds.has(seqs[index - 1]) ? 'tool-group' : undefined,
     unsafeBefore: !toolPairingBalancedBefore(session, seqs[index]),
-    protected: !mayExit(node, view, agent, boundary.openTurnStartSeq, locks, closed),
+    protected: contexts.has(node.seq) || !mayExit(node, view, agent, boundary.openTurnStartSeq, locks, closed),
   }))
   // An entering first step owns a new user turn even though its ordinary input is not in the log yet.
   const incoming =
@@ -573,14 +585,13 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     const head = snapshot.visible.findIndex(({ role }) => role !== 'system' && role !== 'developer')
     if (head < 0) return undefined
     const verified = await resolveVerificationLocks(agent, signal)
-    if (!verified?.length || !current()) return undefined
+    if (!verified || !current()) return undefined
     // DSH's native manual call keeps at least the last priced message, then
     // moves its boundary backwards to the beginning of a complete tool group.
     const surface = session.surface.nodes
     let boundary = surface.length - 1
     while (boundary > head && !toolPairingBalancedBefore(session, surface[boundary])) boundary--
     const nativePrefix = new Set<number>(surface.slice(head, boundary))
-    if (!verified.some((seq) => nativePrefix.has(seq))) return undefined
 
     const recall = await options.recallPlan?.(agent, signal)
     if ((options.recallPlan && !recall) || !current()) return undefined
@@ -597,8 +608,10 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       if (!(await host.waitForPresentation(session, signal)) || !current()) return undefined
       view = host.read(session)
     }
-    const cuts = await capacityCuts(ctx, agent, view, undefined, retained, true, undefined, true)
+    const hostContexts = new Set<number>()
+    const cuts = await capacityCuts(ctx, agent, view, undefined, retained, true, undefined, true, hostContexts)
     if (!cuts?.length || !current()) return undefined
+    if (!verified.some((seq) => nativePrefix.has(seq)) && ![...hostContexts].some((seq) => nativePrefix.has(seq))) return undefined
 
     const measured = meter.measure(session)
     const costs = new Map<number, number>(measured.nodes.map(({ seq, tokens }) => [seq, tokens]))
