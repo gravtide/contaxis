@@ -116,7 +116,6 @@ export function createReadLineMemory(session: Session) {
   }
 
   const facts: ReadRetentionFacts = {
-    watches: (message) => readLineIntents(message).length > 0,
     accepted(event, { turn }) {
       for (const directive of readLineIntents(event.data)) {
         if (directive.kind === 'uncertain') {

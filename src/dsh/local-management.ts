@@ -89,10 +89,6 @@ function retainPreviousBatch(member: ManagedSession, records: readonly ReadObser
   }
 }
 
-function pendingRetention(agent: Agent): boolean {
-  return agent.inbox.nextStep.some(requestsOriginalRetention) || agent.inbox.nextTurn.some(requestsOriginalRetention)
-}
-
 function presented(view: View, read: CompleteRead): boolean {
   const receipt = view.presented.get(read.seq)
   return receipt?.complete === true && receipt.original.some(({ span }) => isDeepStrictEqual(span, read.source.span))
@@ -329,7 +325,8 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
   ctx.on('session/event', (session, event) => {
     if (event.type === 'turn/start' || event.type === 'step/end') windows.set(session, event.seq)
     if (event.type === 'turn/end') windows.delete(session)
-    if (restored.get(session)?.observe(event) === false) invalidReplay.add(session)
+    const fold = restored.get(session)
+    if (fold?.observe(event) === false) invalidReplay.add(session)
     const member = members.get(session)
     if (!member) return
     reader.onEvent(member.agent, session, event)
@@ -339,6 +336,7 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
     if (
       event.type === 'user/message' &&
       event.surfaceOp === 'append' &&
+      fold?.admittedAt(event.data.id) === event.seq &&
       staged?.entered &&
       staged.ids.has(event.data.id) &&
       requestsOriginalRetention(event.data)
@@ -373,19 +371,17 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
     reader.release(session)
   })
 
-  const hasLineIntent = (message: UserMessage) => readLineIntents(message).length > 0
+  function newRetentionInput(session: Session, message: UserMessage): boolean {
+    return restored.get(session)?.admittedAt(message.id) === undefined && (readLineIntents(message).length > 0 || requestsOriginalRetention(message))
+  }
 
   function protects(agent: Agent, input: readonly UserMessage[] = []): boolean {
     const member = members.get(agent.session)
     return (
       ((!restored.has(agent.session) || !lineMemory.has(agent.session)) && ownership(agent)) ||
       invalidReplay.has(agent.session) ||
-      input.some(hasLineIntent) ||
-      agent.inbox.nextStep.some(hasLineIntent) ||
-      agent.inbox.nextTurn.some(hasLineIntent) ||
       (member?.agent === agent && member.retainingTurn !== undefined) ||
-      pendingRetention(agent) ||
-      input.some(requestsOriginalRetention)
+      [input, agent.inbox.nextStep, agent.inbox.nextTurn].some((messages) => messages.some((message) => newRetentionInput(agent.session, message)))
     )
   }
 
@@ -426,7 +422,11 @@ export function createLocalManagement(ctx: Context, canManage: (agent: Agent) =>
       const binding = bindingOf(agent)
       if (!binding) return
       if (step && member.retainingTurn !== step.turn) {
-        const ids = new Set(step.messages.filter(requestsOriginalRetention).map(({ id }) => id))
+        const ids = new Set(
+          step.messages
+            .filter((message) => restored.get(session)?.admittedAt(message.id) === undefined && requestsOriginalRetention(message))
+            .map(({ id }) => id)
+        )
         if (ids.size > 0) {
           member.pendingRetention = { turn: step.turn, step: step.step, ids, entered: false }
           return

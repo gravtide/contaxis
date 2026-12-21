@@ -5,6 +5,7 @@ import { expect, it } from 'vitest'
 import ContaxisEngine from '../../src/dsh/engine'
 import * as preset from '../../src/dsh/preset'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { readToolReplacement } from '../../src/dsh/tool-replacement'
 import { createReadLineMemory } from '../../src/dsh/memory-read-retention'
 import { restoreReadRetentionFold } from '../../src/dsh/read-retention'
@@ -176,5 +177,101 @@ it('rebuilds the exact lock before the first post-reopen command and honors a la
     await rebuilt.resolve()
     expect(rebuilt.required(reopened.session.seq)).toEqual([])
     expect(rebuilt.read()[0]?.reasons[0]?.ended).toBeDefined()
+  }, modules)
+})
+
+it('preserves a renewed line lock and last-use position when old messages replay after reopen', async () => {
+  await withCapacityFixture(async ({ ctx, create, resume, model, workspace }) => {
+    const release = 'Release retention for line 16 of the first read of record.txt.'
+    const use = 'I used line 16 of the first read of record.txt for the comparison.'
+    await writeFile(join(workspace, file), payload)
+    const handle = await create('local-memory-replay', capacityPresets.managed)
+    const { agent } = handle
+    await readFileThroughAgent(model, agent, { file_path: file }, keep)
+    await send(agent, 'Continue work.')
+    await send(agent, release)
+    await send(agent, keep)
+    await send(agent, 'Continue work.')
+    await send(agent, use)
+    const accepted = (await agent.session.readEvents()).filter((event) => event.type === 'user/message')
+    const oldRelease = accepted.find((event) => body(event.data) === release)
+    const oldUse = accepted.find((event) => body(event.data) === use)
+    const renewed = accepted.filter((event) => body(event.data) === keep).at(-1)
+    const originalPlain = accepted.find((event) => body(event.data) === 'Continue work.')
+    assert.ok(oldRelease && oldUse && renewed && originalPlain)
+    await handle.dispose()
+
+    const reopened = (await resume(agent.id, capacityPresets.managed)).agent
+    const inspect = async () => (await ctx.commands.execute(reopened, '/contaxis inspect', [], new AbortController().signal))?.result.text ?? ''
+    const before = await inspect()
+    expect(before).toContain('keep verbatim (retention #' + renewed.seq + ')')
+    expect(before).toContain('used at #' + oldUse.seq + '.')
+    reopened.followup(oldRelease.data)
+    await reopened.whenIdle()
+    expect(await inspect()).toContain('keep verbatim (retention #' + renewed.seq + ')')
+    reopened.followup(oldUse.data)
+    await reopened.whenIdle()
+    // Same ID with a different body cannot authorize releasing the current lock either.
+    reopened.followup({ ...originalPlain.data, content: [{ type: 'text', text: release }] })
+    await reopened.whenIdle()
+    await send(reopened, 'Continue work.')
+    const replayed = await inspect()
+    expect(replayed).toContain('keep verbatim (retention #' + renewed.seq + ')')
+    expect(replayed).toContain('used at #' + oldUse.seq + '.')
+    const continuing = (await reopened.session.readEvents()).filter((event) => event.type === 'user/message').filter((event) => event.seq > oldUse.seq)
+    expect(continuing.map((event) => [event.data.id, body(event.data)])).toEqual(
+      expect.arrayContaining([
+        [oldRelease.data.id, release],
+        [oldUse.data.id, use],
+        [originalPlain.data.id, release],
+      ])
+    )
+    await send(reopened, release)
+    expect(await inspect()).not.toContain('keep verbatim')
+    reopened.followup(renewed.data)
+    await reopened.whenIdle()
+    expect(await inspect()).not.toContain('keep verbatim')
+  }, modules)
+})
+
+it('does not extend an old full-read lock to a different batch on replay', async () => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    const full = 'Keep both full original read results verbatim.'
+    const other = 'independent.txt'
+    for (const path of [file, other]) await writeFile(join(workspace, path), 'Distinct stable result '.repeat(42))
+    const { agent } = await create('full-directive-replay', capacityPresets.local)
+    await readFileThroughAgent(model, agent, { file_path: file }, full)
+    const accepted = (await agent.session.readEvents()).find((event) => event.type === 'user/message' && body(event.data) === full)
+    assert.ok(accepted?.type === 'user/message')
+    await readFileThroughAgent(model, agent, { file_path: other })
+    const original = (await results(agent)).at(-1)
+    assert.ok(original)
+    await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
+    agent.followup(accepted.data)
+    await agent.whenIdle()
+    await readFileThroughAgent(model, agent, { file_path: other })
+    expect((await results(agent)).some((event) => event.surfaceOp !== 'append' && event.surfaceOp.startSeq === original.seq)).toBe(true)
+  }, modules)
+})
+
+it('honors a resubmitted directive with the same ID when the first claim was rejected', async () => {
+  await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
+    await writeFile(join(workspace, file), payload)
+    const { agent } = await create('local-retry-directive', capacityPresets.managed)
+    await readFileThroughAgent(model, agent, { file_path: file })
+    const directive = createUserMessage({ content: [{ type: 'text', text: keep }], source: { kind: 'user' } })
+    const off = ctx.on('agent/pre-step', async ({ agent: subject }, next) => (subject === agent ? { kind: 'reject' } : next()), { prepend: true })
+    agent.followup(directive)
+    await agent.whenIdle()
+    off()
+    agent.inbox.clear()
+    expect((await agent.session.readEvents()).some((event) => event.type === 'user/message' && event.data.id === directive.id)).toBe(false)
+    agent.followup(directive)
+    await agent.whenIdle()
+    const committed = (await agent.session.readEvents()).filter((event) => event.type === 'user/message').filter((event) => event.data.id === directive.id)
+    expect(committed).toHaveLength(1)
+    await send(agent, 'Continue work.')
+    const inspected = await ctx.commands.execute(agent, '/contaxis inspect', [], new AbortController().signal)
+    expect(inspected?.result.text).toContain('keep verbatim (retention #' + committed[0].seq + ')')
   }, modules)
 })
