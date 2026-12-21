@@ -69,7 +69,7 @@
     "test:unit": "vitest run --project unit",
     "test:contract": "vitest run --project contract",
     "test:integration": "vitest run --project integration",
-    "test:tarball": "pnpm pack --out .cache/dsh-contaxis.tgz && node scripts/tarball-smoke.mjs && node scripts/capacity-smoke.mjs && node scripts/memory-smoke.mjs",
+    "test:tarball": "pnpm pack --out .cache/dsh-contaxis.tgz && node scripts/tarball-smoke.mjs && node scripts/capacity-smoke.mjs && node scripts/memory-smoke.mjs && node scripts/recovery-smoke.mjs --b2",
     "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test && pnpm test:tarball",
     "release": "commit-and-tag-version --path . -t dsh-contaxis@",
     "prepare": "husky"

@@ -10,7 +10,7 @@ const sessionId = 'packed-recovery'
 const alternateFile = 'probe/relay.log'
 const diskVersion = 9000
 
-async function compose(ctx, root, workspace) {
+async function compose(ctx, root, workspace, questionDirectory) {
   const [host, engine, { default: Group }, { default: LocalFileSystem }, { default: WorkingDirectory }, toolFs] = await Promise.all([
     import('dsh-contaxis'),
     import('dsh-contaxis/engine'),
@@ -35,20 +35,39 @@ async function compose(ctx, root, workspace) {
   }
 
   ctx.loader.builtins['smoke-group'] = Group
+  const questionPlugins = []
+  const compactionPlugins = [{ id: 'engine', name: 'dsh-contaxis/engine', config: { auto: false } }]
+  if (questionDirectory) {
+    const [storage, json, domain, questions, compact] = await Promise.all([
+      import('@deepseek-ai/dsh-storage'),
+      import('@deepseek-ai/dsh-storage-json'),
+      import('@deepseek-ai/dsh-storage-domain'),
+      import('@deepseek-ai/dsh-user-questions'),
+      import('@deepseek-ai/dsh-command-compact'),
+    ])
+    await ctx.plugin(storage.default)
+    await ctx.plugin(json, { root: join(questionDirectory, 'question-storage') })
+    await ctx.plugin(domain, { backend: 'json' })
+    await ctx.plugin(questions.default)
+    ctx.loader.builtins['smoke-compact'] = compact
+    compactionPlugins.push({ id: 'compact', name: 'cordis:smoke-compact' })
+    questionPlugins.push({ id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user', config: { mode: 'timed', timeout: 1 } })
+  }
   const unregister = await ctx.agentPresets.register({
     id: presetId,
     plugins: [
+      ...questionPlugins,
       {
         id: 'compaction',
         name: 'cordis:smoke-group',
         group: true,
         isolate: { compaction: true, toolResultPruner: true },
-        config: [{ id: 'engine', name: 'dsh-contaxis/engine', config: { auto: false } }],
+        config: compactionPlugins,
       },
       { id: 'contaxis', name: 'dsh-contaxis/preset', config: { localManagement: true, capacityManagement: true } },
     ],
   })
-  return { engine, unregister, hostFiber }
+  return { engine, presetId, unregister, hostFiber }
 }
 
 async function worker(root, phase, baseline) {
@@ -164,9 +183,10 @@ async function worker(root, phase, baseline) {
 }
 
 function runSmoke(args) {
-  const baseline = args[0] === '--m4a-baseline'
-  const [tarball = new URL('../.cache/dsh-contaxis.tgz', import.meta.url), extra] = args.slice(baseline ? 1 : 0)
-  assert.equal(extra, undefined, 'Usage: node scripts/recovery-smoke.mjs [--m4a-baseline] [local-tarball]')
+  const flags = ['--m4a-baseline', '--b1-baseline', '--b2']
+  const mode = flags.includes(args[0]) ? args.shift() : '--b1'
+  const [tarball = new URL('../.cache/dsh-contaxis.tgz', import.meta.url), extra] = args
+  assert.equal(extra, undefined, 'Usage: node scripts/recovery-smoke.mjs [--m4a-baseline | --b1-baseline | --b2] [local-tarball]')
   using scratch = mkdtempDisposableSync(join(tmpdir(), 'contaxis-recovery-smoke-'))
   const root = scratch.path
   const env = { ...process.env, DSH_HOME: join(root, 'home'), TMP: root, TEMP: root, TMPDIR: root }
@@ -183,10 +203,14 @@ function runSmoke(args) {
   mkdirSync(installed, { recursive: true })
   for (const packageName of readdirSync(peerRoot)) symlinkSync(realpathSync(join(peerRoot, packageName)), join(installed, packageName), 'junction')
   for (const name of ['dsh-fixture.ts', 'recovery-fixture.ts']) copyFileSync(new URL('../test/support/' + name, import.meta.url), join(root, name))
+  if (mode === '--b2' || mode === '--b1-baseline') {
+    copyFileSync(new URL('continuity-smoke.mjs', import.meta.url), join(root, 'continuity-smoke.mjs'))
+    copyFileSync(new URL('../test/support/continuity-fixture.ts', import.meta.url), join(root, 'continuity-fixture.ts'))
+  }
   const script = join(root, 'recovery-smoke.mjs')
   copyFileSync(fileURLToPath(import.meta.url), script)
   for (const phase of ['write', 'reopen']) {
-    execFileSync(process.execPath, [script, '--worker', root, phase, String(baseline)], {
+    execFileSync(process.execPath, [script, '--worker', root, phase, mode], {
       cwd: root,
       env,
       stdio: 'inherit',
@@ -194,9 +218,21 @@ function runSmoke(args) {
       windowsHide: true,
     })
   }
-  process.stdout.write(baseline ? 'Packed M4-A recovery gaps confirmed across fresh processes.\n' : 'Packed recovery smoke passed across fresh processes.\n')
+  const checked = {
+    '--m4a-baseline': 'Packed M4-A recovery gaps confirmed',
+    '--b1-baseline': 'Packed B1 continuity gaps confirmed',
+    '--b1': 'Packed recovery smoke passed',
+    '--b2': 'Packed recovery and continuity smoke passed',
+  }
+  process.stdout.write(checked[mode] + ' across fresh processes.\n')
 }
 
 const args = process.argv.slice(2)
-if (args[0] === '--worker') await worker(args[1], args[2], args[3] === 'true')
-else runSmoke(args)
+if (args[0] === '--worker') {
+  const [, root, phase, mode] = args
+  await worker(root, phase, mode === '--m4a-baseline')
+  if (mode === '--b2' || mode === '--b1-baseline') {
+    const { runContinuitySmoke } = await import('./continuity-smoke.mjs')
+    await runContinuitySmoke(root, phase, mode === '--b1-baseline', compose)
+  }
+} else runSmoke(args)
