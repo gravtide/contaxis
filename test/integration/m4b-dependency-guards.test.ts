@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { expect, it } from 'vitest'
 import { capacityPresets } from '../support/capacity-fixture'
 import { read } from '../support/contaxis-fixture'
@@ -79,7 +80,9 @@ it.each(['an unbounded address', 'a failed first attempt'] as const)('holds exit
       const start = agent.session.seq
       model.enqueue(agent, { outcome: 'tool', tool: { name: 'read', arguments: { file_path: missing } } })
       await send(agent, 'Check the missing inventory file.')
-      const result = (await agent.session.readEvents(start)).find(({ type, surfaceOp }) => type === 'tool/result' && surfaceOp === 'append')
+      const result = (await agent.session.readEvents(start)).find(
+        (event): event is SessionEvent<'tool/result'> => event.type === 'tool/result' && event.surfaceOp === 'append'
+      )
       expect(result?.data.message.isError).toBe(true)
     }
     const address = scenario === 'an unbounded address' ? 'Use a line from the first read of the maintenance log' : readBasis(16, missing)
