@@ -19,6 +19,7 @@ export interface GrowthState {
   readonly request: RequestKey
   readonly latestInputSeq: number
   readonly samples: readonly number[]
+  readonly sampleTurns?: readonly number[]
 }
 
 /** Fold confirmed observations in committed request order, including during log rehydration. */
@@ -42,7 +43,8 @@ export function recordGrowth(state: GrowthState | undefined, sample: GrowthSampl
 
   const latestInputSeq = inputSeqs.reduce((max, seq) => Math.max(max, seq), prior?.latestInputSeq ?? -1)
   const samples = prior?.pricingKey === pricingKey ? prior.samples.slice(-2) : []
-  return { session, pricingKey, request, latestInputSeq, samples: [...samples, tokens] }
+  const sampleTurns = prior?.pricingKey === pricingKey ? (prior.sampleTurns ?? prior.samples.map(() => prior.request.turn)).slice(-2) : []
+  return { session, pricingKey, request, latestInputSeq, samples: [...samples, tokens], sampleTurns: [...sampleTurns, request.turn] }
 }
 
 export function growthAllowance(B: number, samples: readonly number[]): number {
