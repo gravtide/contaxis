@@ -25,7 +25,7 @@ type ToolResult = SessionEvent<'tool/result'>
 type Original = NonNullable<Awaited<ReturnType<typeof readRecallOriginal>>>
 
 type Inspection =
-  | { kind: 'visible'; seq: number; presented: boolean }
+  | { kind: 'visible'; seq: number; presented: boolean; representative?: number }
   | { kind: 'missing'; reason: string; gaps?: readonly SourceSpan[]; retired?: boolean }
   | {
       kind: 'replace'
@@ -153,7 +153,9 @@ async function inspect(ctx: Context, agent: Agent, reference: ScopedSourceSpan):
   }
   // M1 emits this receipt only after the exact visible replacement message
   // matches the request and the attempt returns normally.
-  if (remains?.length === 0) return { kind: 'visible', seq: current.seq, presented: view?.presented.has(current.seq) === true }
+  if (remains?.length === 0) {
+    return { kind: 'visible', seq: current.seq, presented: view?.presented.has(current.seq) === true, representative: provenance.representativeSeq }
+  }
   const original = await readRecallOriginal(session, reference)
   if (
     !original ||
@@ -210,6 +212,21 @@ export interface RecallCapacityDemand {
   readonly protectedSeqs: readonly number[]
 }
 
+export interface AutomaticRecallStep {
+  readonly turn: number
+  readonly step: number
+  readonly input: readonly UserMessage[]
+  readonly spans: readonly SourceSpan[]
+  readonly valid: () => boolean
+}
+
+interface StagedAutomaticRecall {
+  readonly position: AutomaticRecallStep
+  readonly references: readonly ScopedSourceSpan[]
+  readonly signal: AbortSignal
+  readonly locks: Set<number>
+}
+
 type RecallCapacityPreview = (agent: Agent, recallTokens: number, protectedSeqs: readonly number[], signal: AbortSignal) => Promise<boolean>
 
 /** Install a preset-local recall adapter and return the handler for its Contaxis command branch. */
@@ -226,6 +243,7 @@ export function createRecallHandler(
   const claimed = new WeakMap<Agent, UserMessage[]>()
   const admittedRecalls = new WeakMap<Agent, { position?: { turn: number; step: number; input: readonly UserMessage[] }; references: ScopedSourceSpan[] }>()
   const budgetIssues = new WeakMap<Agent, string>()
+  const automatic = new WeakMap<Agent, StagedAutomaticRecall>()
   const protectedView = new WeakMap<
     Agent,
     {
@@ -255,14 +273,53 @@ export function createRecallHandler(
     ...(admittedRecalls.get(agent)?.references ?? []),
   ]
 
+  function currentAutomatic(agent: Agent, batch = automatic.get(agent)): batch is StagedAutomaticRecall {
+    try {
+      return !!batch && automatic.get(agent) === batch && owns(agent) && !batch.signal.aborted && batch.position.valid()
+    } catch {
+      return false
+    }
+  }
+
+  async function stageAutomatic(agent: Agent, position: AutomaticRecallStep, signal: AbortSignal): Promise<void> {
+    if (!canFitRecall || !position.spans.length || signal.aborted || !owns(agent)) return
+    const { session } = agent
+    const key = sessionKeyFromHeader(session.header, session.inheritedEventCount)
+    const references = mergeSourceSpans(
+      key,
+      position.spans.filter((span) => inOwnSession(session, { session: key, span })).map((span) => ({ session: key, span: { ...span } }))
+    ).map((span) => ({ session: key, span }))
+    if (!references.length) return
+    const batch = { position: { ...position, input: [...position.input] }, references, signal, locks: new Set<number>() }
+    automatic.set(agent, batch)
+    const generation = session.surface.contentGeneration
+    for (const reference of references) {
+      if (!currentAutomatic(agent, batch) || generation !== session.surface.contentGeneration) break
+      try {
+        const prepared = await inspect(ctx, agent, reference)
+        if (!currentAutomatic(agent, batch) || generation !== session.surface.contentGeneration) break
+        if (prepared.kind === 'missing') continue
+        batch.locks.add(reference.span.seq)
+        batch.locks.add(prepared.kind === 'visible' ? prepared.seq : prepared.current.seq)
+        const representative = prepared.kind === 'visible' ? prepared.representative : prepared.provenance.representativeSeq
+        if (representative !== undefined) batch.locks.add(representative)
+      } catch (error) {
+        ctx.logger.debug('Contaxis could not stage automatic recall for %s', formatRecallSpan(reference.span), error)
+      }
+    }
+    if (generation !== session.surface.contentGeneration && automatic.get(agent) === batch) automatic.delete(agent)
+  }
+
   function lockedSeqs(agent: Agent, additional: readonly ScopedSourceSpan[] = []): readonly number[] | undefined {
     if (!owns(agent)) return undefined
     const held = protectedView.get(agent)?.nodes
     const references = [...pending(agent), ...additional]
-    if (!held?.size && !references.length) return []
+    const batch = automatic.get(agent)
+    const stagedLocks = currentAutomatic(agent, batch) ? batch.locks : []
+    if (!held?.size && !references.length) return [...stagedLocks]
     const snapshot = ctx.get('contaxisHost')?.read(agent.session).snapshot
     if (!snapshot || snapshot.uncertain) return undefined
-    const locked = new Set<number>()
+    const locked = new Set(stagedLocks)
     for (const [original, { current, representative }] of held ?? []) {
       if (!snapshot.visible.some(({ seq }) => seq === current)) return undefined
       locked.add(original)
@@ -321,6 +378,7 @@ export function createRecallHandler(
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle' || agent.status !== 'idle') return
     claimed.delete(agent)
+    automatic.delete(agent)
     const batch = admittedRecalls.get(agent)
     admittedRecalls.delete(agent)
     if (!batch || batch.position || !owns(agent)) return
@@ -354,9 +412,12 @@ export function createRecallHandler(
     })
   })
   ctx.on('session/event', (session, event) => {
-    if (event.type !== 'turn/end') return
+    if (event.type !== 'turn/end' && event.type !== 'step/end') return
     const agent = ctx.get('agents')?.get(session.id)
     if (agent?.session !== session) return
+    const staged = automatic.get(agent)
+    if (staged?.position.turn === event.data.turn && (event.type === 'turn/end' || staged.position.step === event.data.step)) automatic.delete(agent)
+    if (event.type !== 'turn/end') return
     const finished = event.data.reason.kind === 'completed' || event.data.reason.kind === 'max-tokens'
     const batch = admittedRecalls.get(agent)
     if (batch && (!batch.position || batch.position.turn === event.data.turn)) {
@@ -427,6 +488,26 @@ export function createRecallHandler(
       }
       admittedRecalls.delete(agent)
     }
+    const staged = automatic.get(agent)
+    if (staged?.position.turn === turn && staged.position.step === step && currentAutomatic(agent, staged)) {
+      for (const reference of staged.references) {
+        try {
+          if (!currentAutomatic(agent, staged) || signal.aborted) break
+          const prepared = await inspect(ctx, agent, reference)
+          if (!currentAutomatic(agent, staged) || signal.aborted) break
+          if (prepared.kind === 'visible') {
+            continue
+          }
+          if (prepared.kind === 'replace') {
+            const replacement = await applyRecall(ctx, agent, reference, prepared, config, staged.position.input, signal, () => currentAutomatic(agent, staged))
+            if (replacement && 'seq' in replacement) protect(agent, reference.span.seq, replacement.seq, prepared.provenance.representativeSeq)
+          }
+        } catch (error) {
+          ctx.logger.debug('Contaxis could not apply automatic recall for %s', formatRecallSpan(reference.span), error)
+        }
+      }
+    }
+    if (staged?.position.turn === turn && staged.position.step === step && automatic.get(agent) === staged) automatic.delete(agent)
     const guarded = protectedView.get(agent)
     if (guarded) guarded.attempt = { turn, step, unmapped: ctx.get('contaxisHost')?.read(agent.session).unmapped ?? 0 }
     return config
@@ -511,10 +592,14 @@ export function createRecallHandler(
     return command
   }
   return Object.assign(handler, {
+    stageAutomatic,
     lockedSeqs,
     recallPlan,
     lastIssue: (agent: Agent): string | undefined => (owns(agent) ? budgetIssues.get(agent) : undefined),
-    protects: (agent: Agent): boolean => owns(agent) && (protectedView.has(agent) || pending(agent).length > 0),
+    protects: (agent: Agent): boolean => {
+      const staged = automatic.get(agent)
+      return owns(agent) && (protectedView.has(agent) || pending(agent).length > 0 || (currentAutomatic(agent, staged) && staged.locks.size > 0))
+    },
   })
 }
 
