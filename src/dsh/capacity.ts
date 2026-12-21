@@ -2,7 +2,15 @@ import { assembleCapacityCut, compileCapacityHandoff } from '../context/assembly
 import { assessPressure, type PressureDecision } from '../compaction/pressure'
 import { handoffRevisions, handoffSourceKey, type CompiledHandoff, type HandoffSource } from '../compaction/handoff'
 import type { HistoricalHandoff } from '../compaction/consolidation'
-import { measureCapacityBudget, sameRoute, type CapacityBudget } from './capacity-budget'
+import {
+  measureAdmissionFloor,
+  measureCapacityBudget,
+  resolveCapacityRoute,
+  sameRoute,
+  type AdmissionPrompt,
+  type CapacityBudget,
+  type CapacityRoute,
+} from './capacity-budget'
 import { extractEvidence } from './evidence'
 import type { CapacityTrigger, EnginePolicy, EngineInput, EngineAdoption, CompactionPlan } from './engine-policy'
 import { localManagementAccess } from './ownership'
@@ -11,7 +19,7 @@ import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import { ManualCompactionError, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
-import { createUserMessage, LlmError, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage, LlmError, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset, SessionSeq, type EpochHeader, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { isDeepStrictEqual } from 'node:util'
@@ -297,7 +305,8 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
   const pending = new WeakMap<Agent, PendingPlan>()
   const adoptions = new WeakMap<Agent, EngineAdoption>()
   const blocked = new WeakMap<Agent, string>()
-  const switchErrors = new WeakMap<Agent, string>()
+  const admissionErrors = new WeakMap<Agent, string>()
+  const admissionPrompts = new WeakMap<Agent, AdmissionPrompt & { readonly session: Session; readonly signal: AbortSignal }>()
   const manualRecallLocks = new WeakMap<Agent, readonly number[]>()
   const growth = createGrowthTracker(ctx, { excludeToolNames: ['contaxis_recall', 'contaxis_request_compaction'] })
 
@@ -312,7 +321,8 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     if (!binding) return
     bindings.delete(agent)
     blocked.delete(agent)
-    switchErrors.delete(agent)
+    admissionErrors.delete(agent)
+    admissionPrompts.delete(agent)
     pending.delete(agent)
     manualRecallLocks.delete(agent)
     binding.dispose()
@@ -394,6 +404,29 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     bind(agent)
   })
   ctx.on('agent/disposed', ({ agent }) => release(agent))
+  ctx.on(
+    'system-prompt/assemble',
+    async (input, assembly, next) => {
+      const { agent, session, signal, toolStep } = assembly
+      const complete = input.sections.find((section) => section.complete === true)
+      const fixed = complete && { ...complete }
+      const result = await next()
+      if (agent && toolStep?.agent === agent && session === agent.session && signal && !signal.aborted && bindings.has(agent)) {
+        // The host restores a registered complete section after middleware. Use one known
+        // literal active section, without charging superseded journal system text.
+        const sections = fixed ? [fixed] : result.sections
+        let systemText = ''
+        for (const section of sections) {
+          if (section.retire || (section.interpolate !== false && section.text.includes('{{'))) continue
+          const text = section.text.trim()
+          if (text.length > systemText.length) systemText = text
+        }
+        admissionPrompts.set(agent, { session, signal, systemText, tools: toolStep.declarations })
+      }
+      return result
+    },
+    { prepend: true }
+  )
   ctx.on('session/event', (session, event) => {
     const agent = ctx.get('agents')?.get(session.id)
     if (!agent || agent.session !== session) return
@@ -559,34 +592,66 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
 
   async function onStep(agent: Agent, step: CapacityStep, signal: AbortSignal) {
     if (signal.aborted) return
-    let switchConflict: string | undefined
+    const { session } = agent
+    let conflict: LlmError | undefined
+    let owns: (() => boolean) | undefined
     try {
       const engine = bind(agent)
       if (!engine) return
-      const previous = agent.session.requestHeader()?.config
+      owns = () => agent.session === session && currentEngine(agent) === engine && sameSelection(step.target, agent)
+      const previous = session.requestHeader()?.config
       const switching = previous !== undefined && !sameRoute(previous, step.target)
-      const estimate = (recallTokens?: number) =>
-        measureCapacityBudget({
-          agent,
-          signal,
-          admitted: step.admitted,
-          target: step.target,
-          systemRebuildTokens: switchNoticeTokens(agent, previous, step),
-          recallTokens,
-        })
-      const base = await estimate()
-      if (!base || signal.aborted || currentEngine(agent) !== engine || !sameSelection(step.target, agent)) return
+      const refusal = (message: string) =>
+        new LlmError(
+          switching ? 'Cannot switch to ' + step.target.provider + '/' + step.target.model + ': ' + message : message,
+          switching ? 'MODEL_SWITCH_COMPACTION_FAILED' : CONTEXT_WINDOW_EXCEEDED_CODE
+        )
+      const prompt = admissionPrompts.get(agent)
+      admissionPrompts.delete(agent)
+      const route = await resolveCapacityRoute(agent, signal, step.target, true)
+      if (!route || signal.aborted || !owns()) return
+      const floor = await measureAdmissionFloor(agent, route, step.admitted, prompt?.session === session && prompt.signal === signal ? prompt : undefined)
+      if (signal.aborted || !owns()) return
+      if (floor.fixed > route.window) {
+        throw refusal(
+          'The fixed request costs do not fit the selected context window. Select a larger model, reduce the output token limit, or reduce prompt and tool requirements.'
+        )
+      }
+      if (floor.fixed + floor.largest > route.window) {
+        throw refusal(
+          'The user input does not fit the selected context window with required request costs. Shorten or split the input, or select a model with a larger context window.'
+        )
+      }
+      const estimate = (recallTokens?: number, resolved?: CapacityRoute) =>
+        measureCapacityBudget(
+          {
+            agent,
+            signal,
+            admitted: step.admitted,
+            target: step.target,
+            systemRebuildTokens: switchNoticeTokens(agent, previous, step),
+            recallTokens,
+          },
+          resolved
+        )
+      const base = await estimate(undefined, route)
+      if (!base || signal.aborted || !owns()) {
+        if (!signal.aborted && owns()) admissionErrors.delete(agent)
+        return
+      }
       const recall = await options.recallPlan?.(agent, signal)
       if (options.recallPlan && !recall) {
         blocked.set(agent, 'Capacity planning could not verify the recall budget and its protected sources.')
       }
       const measure = () => estimate(recall?.recallTokens)
       const before = recall?.recallTokens ? await measure() : base
-      if (!before || signal.aborted || currentEngine(agent) !== engine || !sameSelection(step.target, agent)) return
+      if (!before || signal.aborted || !owns()) return
       const hard = before.U > before.B
-      if (switching && hard) {
-        switchConflict = 'The selected context cannot fit the input and required history. Select a model with a larger context window or shorten the input.'
-      }
+      const noFit = () =>
+        refusal(
+          'The input and required history do not fit the selected context window, and no safe reduction is available. Shorten or split the input, or select a model with a larger context window.'
+        )
+      if (switching && hard) conflict = noFit()
       const samples = await growth.preview(agent, signal, step, base, step.admitted)
       // The admitted recall may create pressure. A cut still needs positive savings,
       // verified original evidence, and a safe retained view even if recall never sends.
@@ -607,19 +672,20 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         if (hard && (result.kind === 'no-safe-cut' || (result.kind === 'adopted' && budget.U > budget.B))) {
           budget = (await pageFirstResults(agent, step, signal, engine, budget, measure, recall)) ?? budget
         }
-        if (budget.U <= budget.B) switchConflict = undefined
+        if (budget.U <= budget.B) conflict = undefined
       }
-    } catch {
-      // Ordinary admission stays with the host. A measured hard switch conflict is reported below.
+      if (hard && !conflict && owns() && floor.retained() > route.window) conflict = noFit()
+    } catch (error) {
+      if (error instanceof LlmError && (error.code === CONTEXT_WINDOW_EXCEEDED_CODE || error.code === 'MODEL_SWITCH_COMPACTION_FAILED')) conflict = error
+      // An uncertain estimate does not become an admission veto.
     }
     signal.throwIfAborted()
-    if (switchConflict) {
-      const reason = 'Cannot switch to ' + step.target.provider + '/' + step.target.model + ': ' + switchConflict
-      switchErrors.set(agent, reason)
+    if (conflict && owns?.()) {
+      admissionErrors.set(agent, conflict.message)
       // DSH returns the claimed messages when pre-step throws before step/start.
-      throw new LlmError(reason, 'MODEL_SWITCH_COMPACTION_FAILED')
+      throw conflict
     }
-    switchErrors.delete(agent)
+    admissionErrors.delete(agent)
   }
 
   async function pageFirstResults(
@@ -733,7 +799,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     status(agent: Agent) {
       if (!currentEngine(agent)) return 'Capacity management blocked: controlled engine unavailable.'
       const adopted = adoptions.get(agent)
-      const issue = switchErrors.get(agent) ?? blocked.get(agent)
+      const issue = admissionErrors.get(agent) ?? blocked.get(agent)
       if (issue) return issue
       return adopted
         ? 'Capacity management ready. Latest checkpoint #' + adopted.checkpointSeq + ' (' + adopted.durability + ').'
