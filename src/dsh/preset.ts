@@ -205,6 +205,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
         recallPlan: recall.recallPlan,
         retainedReadSeqs: (agent) => [...local.retainedReadSeqs(agent), ...(recall.lockedSeqs(agent) ?? [])],
         pageFirstResults,
+        previewFirstResults: pageFirstResults.preview,
       })
       capacityTools = await installCapacityTools(ctx, (agent) => accessFor(agent).engine instanceof engine)
     }

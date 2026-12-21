@@ -4,7 +4,7 @@ import type { FileSystem } from '@deepseek-ai/dsh-fs'
 import { SessionLogOffset, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { isDeepStrictEqual } from 'node:util'
 import { isTokenCount } from '../context/budget'
-import { planResultPages, type ResultPage } from '../context/paging'
+import { estimatePageSavings, planResultPages, type ResultPage } from '../context/paging'
 import { readRecallEvent } from '../recovery/recall'
 import type { RequestKey } from '../session/requests'
 import { sessionKeyFromHeader } from '../session/session-log'
@@ -32,6 +32,19 @@ export interface PageFirstResultsInput extends RequestKey {
 export type FirstResultPaging =
   | { readonly kind: 'paged'; readonly savedTokens: number; readonly durable: boolean; readonly results: readonly PageReceipt[] }
   | { readonly kind: 'keep' | 'blocked'; readonly reason: PagingReason }
+
+export interface FirstPageFloor {
+  readonly kind: 'floor'
+  readonly savedTokens: number
+  /** The first-use tool group that must survive the proposed history cut. */
+  readonly protectedSeqs: readonly number[]
+  /** Recheck the originals in durable storage before adopting a joint cut. */
+  confirm(): Promise<boolean>
+}
+
+type FirstResultPager = ((input: PageFirstResultsInput) => Promise<FirstResultPaging>) & {
+  preview(input: PageFirstResultsInput): Promise<FirstPageFloor | undefined>
+}
 
 interface PageReceipt {
   readonly originalSeq: number
@@ -106,7 +119,7 @@ function orderedResults(events: readonly SessionEvent[], request: RequestKey): T
 }
 
 /** Install before the first tool execution, in the managed preset owning the capacity plan. */
-export async function createFirstResultPager(ctx: Context): Promise<(input: PageFirstResultsInput) => Promise<FirstResultPaging>> {
+export async function createFirstResultPager(ctx: Context): Promise<FirstResultPager> {
   const resolveRead = await loadReadIdentity()
   let active = true
   const files = serviceIdentity(ctx.get('fs') as FileSystem | undefined)
@@ -150,7 +163,9 @@ export async function createFirstResultPager(ctx: Context): Promise<(input: Page
   })
   ctx.on('session/disposed', reader.release)
 
-  return async function pageFirstResults(input): Promise<FirstResultPaging> {
+  async function evaluate(input: PageFirstResultsInput, mode: 'apply'): Promise<FirstResultPaging>
+  async function evaluate(input: PageFirstResultsInput, mode: 'preview'): Promise<FirstResultPaging | FirstPageFloor>
+  async function evaluate(input: PageFirstResultsInput, mode: 'apply' | 'preview'): Promise<FirstResultPaging | FirstPageFloor> {
     const { agent, signal, budget, turn, step, canCommit, protectedSeqs = [], required = [] } = input
     if (signal.aborted) return { kind: 'blocked', reason: 'cancelled' }
     if (!input.oldHistoryExhausted) return { kind: 'keep', reason: 'history-available' }
@@ -274,34 +289,59 @@ export async function createFirstResultPager(ctx: Context): Promise<(input: Page
       })
       if (!candidates.length) return blocked(results.some(({ seq }) => protectedNodes.has(seq)) ? 'protected' : 'unverified-group')
       if (!isTokenCount(fixedTokens)) return blocked('invalid')
+      const stableRoute = async (originals: readonly ToolResult[]) => {
+        const route = await resolveCapacityRoute(agent, signal, budget.route.config)
+        if (
+          !route ||
+          route.window !== budget.route.window ||
+          route.outputTokens !== budget.route.outputTokens ||
+          !isDeepStrictEqual(route.config, budget.route.config) ||
+          !isDeepStrictEqual(capacityHeader(agent, route), header) ||
+          !valid()
+        )
+          return false
+        const observations = new Set(reader.read(agent))
+        return originals.every(({ seq }) => observations.has(attested.get(seq)!))
+      }
+      const verifyStoredOriginals = async (originals: readonly ToolResult[]) => {
+        if (!valid() || !(await services.flush(session)) || !valid()) return false
+        const handle = await persistence.open(session.id, 'read', { signal })
+        try {
+          if (!sameSessionKey(snapshot.key, sessionKeyFromHeader(handle.header, handle.inheritedEventCount))) return false
+          for (const event of originals) {
+            const stored = await handle.read(event.seq, 1, { signal })
+            if (!valid() || stored.events.length !== 1 || !isDeepStrictEqual(stored.events[0], event)) return false
+          }
+        } finally {
+          await handle.close()
+        }
+        return valid()
+      }
+      if (mode === 'preview') {
+        const savedTokens = estimatePageSavings(candidates, signal)
+        if (!savedTokens || !valid()) return blocked('no-saving')
+        const originals = candidates.map(({ event }) => event)
+        return {
+          kind: 'floor',
+          savedTokens,
+          protectedSeqs: [reply.seq, ...results.map(({ seq }) => seq)],
+          confirm: async () => {
+            try {
+              return (await verifyStoredOriginals(originals)) && (await stableRoute(originals))
+            } catch {
+              return false
+            }
+          },
+        }
+      }
+
       const plan = planResultPages(budget.B, fixedTokens, candidates, signal)
       if (plan.kind !== 'paged') return plan
       const bySeq = new Map<number, ToolResult>(candidates.map(({ seq, event }) => [seq, event]))
       const changed = plan.pages.filter(({ omitted }) => omitted.length > 0).map((page) => ({ page, event: bySeq.get(page.seq)! }))
-      if (!valid() || !(await services.flush(session)) || !valid()) return blocked('unverified-originals')
-      const handle = await persistence.open(session.id, 'read', { signal })
-      try {
-        if (!sameSessionKey(snapshot.key, sessionKeyFromHeader(handle.header, handle.inheritedEventCount))) return blocked('unverified-originals')
-        for (const { event } of changed) {
-          const stored = await handle.read(event.seq, 1, { signal })
-          if (!valid() || stored.events.length !== 1 || !isDeepStrictEqual(stored.events[0], event)) return blocked('unverified-originals')
-        }
-      } finally {
-        await handle.close()
-      }
-
-      if (!valid()) return blocked('stale')
-      const route = await resolveCapacityRoute(agent, signal, budget.route.config)
-      if (
-        !route ||
-        route.window !== budget.route.window ||
-        route.outputTokens !== budget.route.outputTokens ||
-        !isDeepStrictEqual(route.config, budget.route.config) ||
-        !isDeepStrictEqual(capacityHeader(agent, route), header) ||
-        !valid() ||
-        !changed.every(({ event }) => reader.read(agent).some((observation) => observation === attested.get(event.seq)))
-      )
-        return blocked('stale')
+      const originals = changed.map(({ event }) => event)
+      if (!(await verifyStoredOriginals(originals))) return blocked('unverified-originals')
+      if (!(await stableRoute(originals))) return blocked('stale')
       const adopted = replaceToolResults(
         session,
         meter,
@@ -325,6 +365,13 @@ export async function createFirstResultPager(ctx: Context): Promise<(input: Page
       return blocked('unverified-originals')
     }
   }
+
+  return Object.assign((input: PageFirstResultsInput) => evaluate(input, 'apply'), {
+    async preview(input: PageFirstResultsInput) {
+      const result = await evaluate(input, 'preview')
+      if (result.kind === 'floor') return result
+    },
+  })
 }
 
 function receipt(page: ResultPage, result: ToolResult): PageReceipt {

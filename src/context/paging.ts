@@ -198,6 +198,18 @@ function fill(prepared: Prepared, ceiling: number, signal?: AbortSignal): Result
   return page
 }
 
+/** Savings at the smallest verified rendering, including all protected lines and page markers. */
+export function estimatePageSavings(results: readonly PagingResult[], signal?: AbortSignal): number | undefined {
+  let savings = 0
+  for (const result of results) {
+    if (signal?.aborted) return undefined
+    const prepared = prepare(result)
+    if (!prepared) return undefined
+    savings += prepared.fullTokens - prepared.minimum.tokens
+  }
+  if (isTokenCount(savings) && savings > 0) return savings
+}
+
 /** Solve one closed group in model call order, including all immovable conversation costs. */
 export function planResultPages(budget: number, fixedTokens: number, results: readonly PagingResult[], signal?: AbortSignal): PagingPlan {
   if (signal?.aborted) return { kind: 'blocked', reason: 'cancelled' }

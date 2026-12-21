@@ -31,7 +31,7 @@ import { readRecallEvent } from '../recovery/recall'
 import { readToolReplacement } from './tool-replacement'
 import { readCompactionAdoption } from './engine-receipt'
 import { installOverflowRecovery, type OverflowAttempt } from './overflow'
-import type { FirstResultPaging, PageFirstResultsInput } from './paging'
+import type { FirstPageFloor, FirstResultPaging, PageFirstResultsInput } from './paging'
 import { hasPresentedPage, verifyPresentedPages } from './page-coverage'
 import type { SourceSpan } from '../session/sources'
 
@@ -267,6 +267,7 @@ export interface CapacityOptions {
   protects(agent: Agent, input?: readonly UserMessage[]): boolean
   retainedReadSeqs(agent: Agent): readonly number[]
   pageFirstResults?(request: PageFirstResultsInput): Promise<FirstResultPaging>
+  previewFirstResults?(request: PageFirstResultsInput): Promise<FirstPageFloor | undefined>
   /** A zero reservation represents no missing recall. Undefined means the obligations could not be verified. */
   recallPlan?(agent: Agent, signal: AbortSignal): Promise<RecallPlan | undefined>
 }
@@ -300,12 +301,16 @@ function switchNoticeTokens(agent: Agent, previous: EpochHeader['config'] | unde
   return meter.estimateMessage(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
 }
 
+const protectedWindowConflict =
+  'Capacity management blocked: the request cannot fit the current model window while required originals must remain visible. Select a larger context window, or split the work into requests that need fewer protected results.'
+
 export function createCapacityManagement(ctx: Context, options: CapacityOptions) {
   const bindings = new Map<Agent, { engine: PolicyEngine; dispose: () => void }>()
   const pending = new WeakMap<Agent, PendingPlan>()
   const adoptions = new WeakMap<Agent, EngineAdoption>()
   const blocked = new WeakMap<Agent, string>()
   const admissionErrors = new WeakMap<Agent, string>()
+  const protectionErrors = new WeakMap<Agent, string>()
   const admissionPrompts = new WeakMap<Agent, AdmissionPrompt & { readonly session: Session; readonly signal: AbortSignal }>()
   const manualRecallLocks = new WeakMap<Agent, readonly number[]>()
   const growth = createGrowthTracker(ctx, { excludeToolNames: ['contaxis_recall', 'contaxis_request_compaction'] })
@@ -322,6 +327,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     bindings.delete(agent)
     blocked.delete(agent)
     admissionErrors.delete(agent)
+    protectionErrors.delete(agent)
     admissionPrompts.delete(agent)
     pending.delete(agent)
     manualRecallLocks.delete(agent)
@@ -538,7 +544,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     pressure: PressureDecision,
     trigger: CapacityTrigger,
     measure: () => Promise<CapacityBudget | undefined>,
-    protectedSeqs: readonly number[] = []
+    recall?: RecallPlan
   ): Promise<CapacityWork> {
     const { session } = agent
     const generation = session.surface.contentGeneration
@@ -551,17 +557,56 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     const current = () => owns() && session.seq === budget.measurement.logRevision && generation === session.surface.contentGeneration
     if (pressure.kind === 'keep') return { kind: 'kept', budget }
     if (pressure.kind !== 'evaluate' || !current()) return { kind: 'unverified', budget }
+    const protectedSeqs = recall?.protectedSeqs ?? []
     const retained = [...options.retainedReadSeqs(agent), ...protectedSeqs]
-    const selected = await selectHistory(agent, step, signal, retained, budget, pressure, current)
+    let selected = await selectHistory(agent, step, signal, retained, budget, pressure, current)
     if (!selected || !current()) return { kind: 'unverified', budget }
+
+    let floor: FirstPageFloor | undefined
+    if (
+      selected.kind === 'fallback' &&
+      pressure.hard &&
+      step.step > 1 &&
+      trigger !== 'context-overflow' &&
+      options.pageFirstResults &&
+      options.previewFirstResults
+    ) {
+      floor = await options.previewFirstResults({
+        agent,
+        signal,
+        budget,
+        turn: step.turn,
+        step: step.step,
+        oldHistoryExhausted: true,
+        canCommit: current,
+        protectedSeqs: retained,
+        required: recall?.required,
+      })
+      if (!current()) return { kind: 'unverified', budget }
+      // Paging alone takes precedence over a joint plan that would discard additional history.
+      if (floor && budget.U - floor.savedTokens > budget.B) {
+        const { savedTokens } = floor
+        const limits = pressure.limits.map((limit) => limit + savedTokens)
+        const jointPressure = { ...pressure, limits }
+        selected = await selectHistory(agent, step, signal, [...retained, ...floor.protectedSeqs], budget, jointPressure, current)
+        if (!selected || !current()) return { kind: 'unverified', budget }
+        if (selected.kind === 'selected' && (!(await floor.confirm()) || !current())) return { kind: 'unverified', budget }
+      }
+    }
     if (selected.kind !== 'selected') return { kind: 'no-safe-cut', budget }
     const plan: CompactionPlan = {
       trigger,
       shadowedSeqs: selected.cut.removed,
       contentGeneration: generation,
-      basis: JSON.stringify([step.turn, step.step, budget.pricingKey, ...pressure.limits]),
+      basis: JSON.stringify([step.turn, step.step, budget.pricingKey, pressure.limits, floor?.savedTokens]),
     }
-    const proposal = { plan, handoff: selected.candidate.value, step, closed: selected.closed, protectedSeqs }
+    const proposal = {
+      plan,
+      handoff: selected.candidate.value,
+      step,
+      closed: selected.closed,
+      protectedSeqs: [...protectedSeqs, ...(floor?.protectedSeqs ?? [])],
+    }
     pending.set(agent, proposal)
     try {
       const result = await engine.compactPlanned(agent, plan, signal)
@@ -647,9 +692,12 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       const before = recall?.recallTokens ? await measure() : base
       if (!before || signal.aborted || !owns()) return
       const hard = before.U > before.B
+      if (hard && step.step > 1 && options.protects(agent, step.admitted)) protectionErrors.set(agent, protectedWindowConflict)
+      else protectionErrors.delete(agent)
       const noFit = () =>
         refusal(
-          'The input and required history do not fit the selected context window, and no safe reduction is available. Shorten or split the input, or select a model with a larger context window.'
+          protectionErrors.get(agent) ??
+            'The input and required history do not fit the selected context window, and no safe reduction is available. Shorten or split the input, or select a model with a larger context window.'
         )
       if (switching && hard) conflict = noFit()
       const samples = await growth.preview(agent, signal, step, base, step.admitted)
@@ -657,22 +705,15 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       // verified original evidence, and a safe retained view even if recall never sends.
       if (!options.recallPlan || recall) {
         const pressure = assessPressure(before, samples)
-        const result = await manageHistory(
-          agent,
-          step,
-          signal,
-          engine,
-          before,
-          pressure,
-          switching ? 'model-switch' : 'pressure',
-          measure,
-          recall?.protectedSeqs
-        )
+        const result = await manageHistory(agent, step, signal, engine, before, pressure, switching ? 'model-switch' : 'pressure', measure, recall)
         let budget = result.budget
         if (hard && (result.kind === 'no-safe-cut' || (result.kind === 'adopted' && budget.U > budget.B))) {
           budget = (await pageFirstResults(agent, step, signal, engine, budget, measure, recall)) ?? budget
         }
-        if (budget.U <= budget.B) conflict = undefined
+        if (budget.U <= budget.B) {
+          conflict = undefined
+          protectionErrors.delete(agent)
+        }
       }
       if (hard && !conflict && owns() && floor.retained() > route.window) conflict = noFit()
     } catch (error) {
@@ -720,7 +761,10 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       protectedSeqs: [...options.retainedReadSeqs(agent), ...(recall?.protectedSeqs ?? [])],
       required: recall?.required,
     })
-    if (result.kind === 'blocked') blocked.set(agent, 'First-result paging could not proceed (' + result.reason + ').')
+    if (result.kind === 'blocked') {
+      if (result.reason === 'protected') protectionErrors.set(agent, protectedWindowConflict)
+      else blocked.set(agent, 'First-result paging could not proceed (' + result.reason + ').')
+    }
     if (result.kind !== 'paged') return undefined
     if (!result.durable) {
       blocked.set(agent, 'First-result pages are visible but their durability is unverified.')
@@ -759,7 +803,11 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
 
   async function recoverOverflow({ agent, session, signal, turn, step, header, attemptSeq }: OverflowAttempt): Promise<boolean> {
     const engine = bindings.get(agent)?.engine
-    if (!engine || session.seq !== attemptSeq + 1) return false
+    if (!engine || session.seq !== attemptSeq + 1 || currentEngine(agent) !== engine) return false
+    if (step > 1 && options.protects(agent, [])) {
+      protectionErrors.set(agent, protectedWindowConflict)
+      return false
+    }
     const position = { turn, step, admitted: [], target: header.config }
     const recall = await options.recallPlan?.(agent, signal)
     if (options.recallPlan && !recall) return false
@@ -767,7 +815,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     const before = await measure()
     if (!before || session.seq !== attemptSeq + 1 || currentEngine(agent) !== engine) return false
     const pressure = assessPressure(before, [], 'overflow')
-    const result = await manageHistory(agent, position, signal, engine, before, pressure, 'context-overflow', measure, recall?.protectedSeqs)
+    const result = await manageHistory(agent, position, signal, engine, before, pressure, 'context-overflow', measure, recall)
     return result.kind === 'adopted' && result.budget.U <= result.budget.B
   }
 
@@ -799,7 +847,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     status(agent: Agent) {
       if (!currentEngine(agent)) return 'Capacity management blocked: controlled engine unavailable.'
       const adopted = adoptions.get(agent)
-      const issue = admissionErrors.get(agent) ?? blocked.get(agent)
+      const issue = admissionErrors.get(agent) ?? protectionErrors.get(agent) ?? blocked.get(agent)
       if (issue) return issue
       return adopted
         ? 'Capacity management ready. Latest checkpoint #' + adopted.checkpointSeq + ' (' + adopted.durability + ').'
