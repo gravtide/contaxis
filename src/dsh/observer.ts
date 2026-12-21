@@ -35,6 +35,7 @@ interface Observations {
   unmapped: number
   latest?: AttemptKey & { readonly outcome: Outcome | 'running' }
   readonly presented: Map<number, Presentation>
+  readonly release: AbortController
   readonly verified: WeakMap<Message, { seq: number; coverage: TextCoverage }>
   verification: Promise<void>
 }
@@ -95,6 +96,7 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
   const steps = new WeakMap<Session, Step>()
   const observations = new WeakMap<Session, Observations>()
   const disposed = new WeakSet<Session>()
+  const lifetime = new AbortController()
   let active = true
 
   function currentStep(session: Session): Step | undefined {
@@ -122,6 +124,7 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
         unknown: 0,
         unmapped: 0,
         presented: new Map(),
+        release: new AbortController(),
         verified: new WeakMap(),
         verification: Promise.resolve(),
       }
@@ -345,6 +348,33 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
       }
     },
 
+    /** Wait only for the proof already queued by a matched model return. */
+    async waitForPresentation(session: Session, signal: AbortSignal): Promise<boolean> {
+      const activity = observations.get(session)
+      if (!activity || !active) return false
+      const generation = session.surface.contentGeneration
+      const pending = activity.verification
+      const cancelled = AbortSignal.any([signal, lifetime.signal, activity.release.signal])
+      if (cancelled.aborted) return false
+      let stop!: () => void
+      const aborted = new Promise<boolean>((resolve) => {
+        stop = () => resolve(false)
+        cancelled.addEventListener('abort', stop, { once: true })
+      })
+      try {
+        const verified = await Promise.race([
+          pending.then(
+            () => true,
+            () => false
+          ),
+          aborted,
+        ])
+        return verified && !cancelled.aborted && observations.get(session) === activity && session.surface.contentGeneration === generation
+      } finally {
+        cancelled.removeEventListener('abort', stop)
+      }
+    },
+
     read(session: Session) {
       const activity = observations.get(session)
       return {
@@ -363,12 +393,14 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
 
     release(session: Session) {
       disposed.add(session)
+      observations.get(session)?.release.abort()
       steps.delete(session)
       observations.delete(session)
     },
 
     dispose() {
       active = false
+      lifetime.abort()
     },
   }
 }

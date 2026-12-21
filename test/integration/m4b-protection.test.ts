@@ -2,6 +2,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { CompactionId } from '@deepseek-ai/dsh-compaction'
+import { SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -208,6 +209,87 @@ it('allows status and rejects an overlapping manual command while a selected cut
     expect(adopted).toHaveLength(1)
     expect(adopted[0].data.shadowedSeqs).toContain(archive.seq)
     expect(adopted[0].data.shadowedSeqs).not.toContain(chosen.seq)
+  }, composition)
+})
+
+it.each(['wait', 'cancel'] as const)('can %s for pending presentation during a cold manual selection', async (mode) => {
+  await withCapacityFixture(async (fixture) => {
+    const { ctx, create, model, resume } = fixture
+    const handle = await create('b2-manual-cold-tail', capacityPresets.managed)
+    const chosen = await record(fixture, handle.agent, 'chosen.txt', 20)
+    const archive = await record(fixture, handle.agent, 'inventory.txt')
+    await send(handle.agent, 'Keep the independent inventory available.')
+    const sessionId = handle.agent.id
+    await handle.dispose()
+
+    const { agent } = await resume(sessionId, capacityPresets.managed)
+    const { session } = agent
+    const readEvents = session.readEvents.bind(session)
+    const entered = gate()
+    const release = gate()
+    let waitForVerification = false
+    const delayedRead = vi.spyOn(session, 'readEvents').mockImplementation(async (from, to) => {
+      if (waitForVerification && from === SessionLogOffset(archive.seq) && to === SessionLogOffset(archive.seq + 1)) {
+        waitForVerification = false
+        entered.resolve()
+        await release.promise
+      }
+      return readEvents(from, to)
+    })
+    model.enqueue(agent, {
+      outcome: 'answer',
+      async beforeReply() {
+        waitForVerification = true
+      },
+    })
+    try {
+      await send(agent, 'Continue the previous verification.')
+      await entered.promise
+      expect(read(ctx, session).presented.get(archive.seq)?.complete).toBe(false)
+      obligations.set(agent, async () => [chosen.seq])
+      const host = ctx.contaxisHost
+      const waitForPresentation = host.waitForPresentation.bind(host)
+      const waiting = gate()
+      const wait = vi.spyOn(host, 'waitForPresentation').mockImplementation((...args) => {
+        waiting.resolve()
+        return waitForPresentation(...args)
+      })
+      const requests = model.requests.length
+      const from = session.seq
+      const compacting = ctx.commands.execute(agent, '/compact', [], signal())
+      try {
+        await Promise.race([waiting.promise, compacting])
+        expect(wait).toHaveBeenCalledExactlyOnceWith(session, expect.any(AbortSignal))
+        expect(read(ctx, session).presented.get(archive.seq)?.complete).toBe(false)
+        expect((await session.readEvents(from)).some(({ type }) => type === 'compaction/start')).toBe(false)
+        if (mode === 'cancel') {
+          agent.cancel({ kind: 'user' })
+          expect((await compacting)?.result.kind).toBe('error')
+          expect((await session.readEvents(from)).some(({ type }) => type.startsWith('compaction/'))).toBe(false)
+          expect(session.surface.nodes).toEqual(expect.arrayContaining([chosen.seq, archive.seq]))
+          return
+        }
+      } finally {
+        release.resolve()
+        wait.mockRestore()
+      }
+      const execution = await compacting
+      expect(execution?.result.kind).toBe('success')
+      expect(model.requests).toHaveLength(requests)
+      const [start, summary, checkpoint, end] = (await session.readEvents(from)).filter((event) => !event.type.startsWith('command/'))
+      expect([start.type, summary.type, checkpoint.type, end.type]).toEqual(['compaction/start', 'compaction/summary', 'user/message', 'compaction/end'])
+      assert.ok(start.type === 'compaction/start' && summary.type === 'compaction/summary' && end.type === 'compaction/end')
+      expect(start.data).toMatchObject({ turn: null, sourceCommandId: execution?.commandId })
+      expect(summary.data.shadowedSeqs).toContain(archive.seq)
+      expect(summary.data.shadowedSeqs).not.toContain(chosen.seq)
+      expect(checkpoint.sourceEventSeqs).toEqual([start.seq, summary.seq, ...summary.data.shadowedSeqs])
+      expect(end.data).toEqual(start.data)
+      expect(session.surface.nodes).toContain(chosen.seq)
+      expect((await extractEvidence(session, [checkpoint.seq]))?.some(({ seq }) => seq === archive.seq)).toBe(true)
+    } finally {
+      release.resolve()
+      delayedRead.mockRestore()
+    }
   }, composition)
 })
 

@@ -568,9 +568,10 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       session.surface.contentGeneration === generation &&
       currentEngine(agent) === engine &&
       !options.protects(agent, [])
-    const view = ctx.contaxisHost.read(session)
-    const head = view.snapshot?.visible.findIndex(({ role }) => role !== 'system' && role !== 'developer')
-    if (!view.snapshot || view.snapshot.uncertain || head === undefined || head < 0 || !current()) return undefined
+    const snapshot = ctx.contaxisHost.read(session).snapshot
+    if (!snapshot || snapshot.uncertain || !current()) return undefined
+    const head = snapshot.visible.findIndex(({ role }) => role !== 'system' && role !== 'developer')
+    if (head < 0) return undefined
     const verified = await resolveVerificationLocks(agent, signal)
     if (!verified?.length || !current()) return undefined
     // DSH's native manual call keeps at least the last priced message, then
@@ -584,17 +585,29 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     const recall = await options.recallPlan?.(agent, signal)
     if ((options.recallPlan && !recall) || !current()) return undefined
     const retained = [...options.retainedReadSeqs(agent), ...(recall?.protectedSeqs ?? []), ...verified]
+    const host = ctx.contaxisHost
+    let view = host.read(session)
+    const locks = new Set(retained)
+    if (
+      snapshot.visible.some(({ role, seq }) => {
+        const receipt = view.presented.get(seq)
+        return role === 'tool' && !locks.has(seq) && receipt && !receipt.complete
+      })
+    ) {
+      if (!(await host.waitForPresentation(session, signal)) || !current()) return undefined
+      view = host.read(session)
+    }
     const cuts = await capacityCuts(ctx, agent, view, undefined, retained, true, undefined, true)
     if (!cuts?.length || !current()) return undefined
 
     const measured = meter.measure(session)
     const costs = new Map<number, number>(measured.nodes.map(({ seq, tokens }) => [seq, tokens]))
-    const prefixSeq = view.snapshot.visible[head].seq
-    const userSeqs = view.snapshot.visible.filter(({ role }) => role === 'user').map(({ seq }) => seq)
+    const prefixSeq = snapshot.visible[head].seq
+    const userSeqs = snapshot.visible.filter(({ role }) => role === 'user').map(({ seq }) => seq)
     const readSources = (seqs: readonly number[]) => extractEvidence(session, seqs, signal)
     const users = await retainedUserEvidence(session, userSeqs, readSources, current, true)
     if (!users) return undefined
-    const order = new Map<number, number>(view.snapshot.visible.map(({ seq }, index) => [seq, index]))
+    const order = new Map<number, number>(snapshot.visible.map(({ seq }, index) => [seq, index]))
     const ranked = cuts
       .map((cut) => ({
         cut,
