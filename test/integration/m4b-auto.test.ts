@@ -160,6 +160,29 @@ it('reads the original version even when a newer read already includes its line 
   }, composition)
 })
 
+it('applies overlapping targets and a second source in the same request', async () => {
+  await withCapacityFixture(async (fixture) => {
+    const { model, workspace } = fixture
+    const firstFile = 'main/record.txt'
+    const { agent, source, turn } = await excerpted(fixture, 'b1-multiple-targets', managed, firstFile)
+    const secondFile = 'annex/record.txt'
+    await writeRecord(workspace, secondFile, 9000)
+    const second = await originalRead(model, agent, secondFile)
+    const reduced = await turn('继续核对两份日志。')
+    assertExcerpt(reduced.messages, source, firstFile)
+    assertExcerpt(reduced.messages, second, secondFile, 9000)
+    const writes = (await toolResults(agent)).length
+    const prompt = [query(16, './' + firstFile), query('15 至 17', './' + firstFile), query(16, secondFile)].join('\n')
+
+    const request = await turn(prompt)
+    assertRows(request.messages, pairedRead(request.messages, source, firstFile), [15, 16, 17, 32])
+    assertRows(request.messages, pairedRead(request.messages, second, secondFile), [16, 32], 9000)
+    expect(occurrences(request.messages, row(18))).toBe(0)
+    expect(occurrences(request.messages, row(15, 9000))).toBe(0)
+    expect(await toolResults(agent)).toHaveLength(writes + 2)
+  }, composition)
+})
+
 it('unions manual recall and automatic coverage on their original tool pair', async () => {
   await withCapacityFixture(async (fixture) => {
     const { ctx, model } = fixture
