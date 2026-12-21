@@ -74,7 +74,7 @@ export function apply(ctx: Context, config: PresetConfig = {}): void {
   const canManage = (agent: Agent) => statusFor(agent) === 'ready'
   let manage: ReturnType<typeof createLocalManagement> | undefined
   ctx.effect(() => preset.dispose)
-  ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, turn, step, signal, messages }, next) => {
     const decision = await next()
     if (decision.kind !== 'enter') return decision
     try {
@@ -83,7 +83,7 @@ export function apply(ctx: Context, config: PresetConfig = {}): void {
       // A missed registration leaves this step unobserved.
       return decision
     }
-    await manage?.(agent, signal)
+    await manage?.(agent, signal, { turn, step, messages: decision.messages.filter((message) => messages.includes(message)) })
     return decision
   })
   const recall = enabled ? createRecallHandler(ctx, canManage) : undefined

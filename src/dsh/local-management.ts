@@ -1,13 +1,16 @@
 import { symbols, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { FileSystem } from '@deepseek-ai/dsh-fs'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { planDuplicate, planLogExcerpt, type ReadCandidate } from '../context/pruning'
+import { requestsOriginalRetention } from '../context/retention'
 import type { SessionSnapshot } from '../session/projection'
+import type { RequestKey } from '../session/requests'
 import { sessionKeyFromHeader } from '../session/session-log'
 import { readSourceSpan, sameSessionKey, type SourceSpan } from '../session/sources'
 import type { ContaxisObserver } from './observer'
@@ -22,8 +25,15 @@ interface ManagedSession {
   readonly fs: FileSystem
   readonly binding: ReadBinding
   readonly representativeBySeq: Map<number, number | null>
+  readonly retainedReads: Set<number>
+  retainingTurn?: number
+  pendingRetention?: RequestKey & { readonly ids: ReadonlySet<UserMessage['id']>; entered: boolean }
   processed?: number
   evaluated?: { readonly readSeq: number; readonly generation: number; readonly writeEpoch: number }
+}
+
+interface AdmittedStep extends RequestKey {
+  readonly messages: readonly UserMessage[]
 }
 
 interface ProposedReplacement {
@@ -61,6 +71,20 @@ function sameRead(left: CompleteRead, right: CompleteRead): boolean {
     left.scope.fileSystem === right.scope.fileSystem &&
     isDeepStrictEqual(left.arguments, right.arguments)
   )
+}
+
+function retainPreviousBatch(member: ManagedSession, records: readonly ReadObservation[]): void {
+  const latest = records.at(-1)
+  if (latest?.kind !== 'complete') return
+  for (let i = records.length - 1; i >= 0; i--) {
+    const read = records[i]
+    if (read.kind !== 'complete' || read.targetKey !== latest.targetKey || !isDeepStrictEqual(read.scope, latest.scope)) break
+    member.retainedReads.add(read.seq)
+  }
+}
+
+function pendingRetention(agent: Agent): boolean {
+  return agent.inbox.nextStep.some(requestsOriginalRetention) || agent.inbox.nextTurn.some(requestsOriginalRetention)
 }
 
 function presented(view: View, read: CompleteRead): boolean {
@@ -182,7 +206,7 @@ export function createLocalManagement(
   ctx: Context,
   canManage: (agent: Agent) => boolean,
   canObserve: (agent: Agent) => boolean = canManage
-): (agent: Agent, signal: AbortSignal) => Promise<void> {
+): (agent: Agent, signal: AbortSignal, step?: AdmittedStep) => Promise<void> {
   const presetRevision = randomUUID()
   const fileSystem = randomUUID()
   const members = new WeakMap<Session, ManagedSession>()
@@ -233,7 +257,35 @@ export function createLocalManagement(
     if (event.type === 'turn/start' || event.type === 'step/end') windows.set(session, event.seq)
     if (event.type === 'turn/end') windows.delete(session)
     const member = members.get(session)
-    if (member) reader.onEvent(member.agent, session, event)
+    if (!member) return
+    reader.onEvent(member.agent, session, event)
+
+    const staged = member.pendingRetention
+    if (event.type === 'step/start' && staged && staged.turn === event.data.turn && staged.step === event.data.step) staged.entered = true
+    if (
+      event.type === 'user/message' &&
+      event.surfaceOp === 'append' &&
+      staged?.entered &&
+      staged.ids.has(event.data.id) &&
+      requestsOriginalRetention(event.data)
+    ) {
+      retainPreviousBatch(member, reader.read(member.agent))
+      member.retainingTurn = staged.turn
+      member.pendingRetention = undefined
+    }
+    if (event.type === 'step/end' && member.retainingTurn === event.data.turn) {
+      // The read observer has already closed this group. Pin only its exact result events.
+      const records = reader.read(member.agent)
+      for (let i = records.length - 1; i >= 0; i--) {
+        const read = records[i]
+        if (read.turn !== event.data.turn || read.step !== event.data.step) break
+        if (read.kind === 'complete') member.retainedReads.add(read.seq)
+      }
+    }
+    if (event.type === 'turn/end') {
+      member.retainingTurn = undefined
+      member.pendingRetention = undefined
+    }
   })
   ctx.on('session/disposed', (session) => {
     members.delete(session)
@@ -241,7 +293,7 @@ export function createLocalManagement(
     reader.release(session)
   })
 
-  return async (agent, signal) => {
+  return async (agent, signal, step) => {
     const { session } = agent
     if (signal.aborted || writing.has(session) || suspended.has(session)) return
     const window = windows.get(session)
@@ -266,11 +318,19 @@ export function createLocalManagement(
       if (fs !== files || definition !== readDefinition) return
       let member = members.get(session)
       if (!member) {
-        member = { agent, fs, binding: { presetRevision, fileSystem, readDefinition }, representativeBySeq: new Map() }
+        member = { agent, fs, binding: { presetRevision, fileSystem, readDefinition }, representativeBySeq: new Map(), retainedReads: new Set() }
         members.set(session, member)
       }
       const binding = bindingOf(agent)
-      if (!binding || !canManage(agent) || member.processed === window) return
+      if (!binding) return
+      if (step && member.retainingTurn !== step.turn) {
+        const ids = new Set(step.messages.filter(requestsOriginalRetention).map(({ id }) => id))
+        if (ids.size > 0) {
+          member.pendingRetention = { turn: step.turn, step: step.step, ids, entered: false }
+          return
+        }
+      }
+      if (member.retainingTurn !== undefined || pendingRetention(agent) || !canManage(agent) || member.processed === window) return
       member.processed = window
       writing.add(session)
 
@@ -304,6 +364,7 @@ export function createLocalManagement(
         windows.get(session) === window &&
         bindingOf(agent) === binding &&
         canManage(agent) &&
+        !pendingRetention(agent) &&
         session.seq === seq &&
         session.surface.contentGeneration === generation &&
         reader.currentWriteEpoch(agent) === writeEpoch &&
@@ -311,7 +372,8 @@ export function createLocalManagement(
 
       const representatives = await visibleRepresentatives(session, snapshot, member.representativeBySeq)
       if (!representatives || !valid()) return
-      const proposal = await propose(session, view, snapshot, reader.read(agent), latest, representatives, meter)
+      const protectedReads = new Set([...representatives, ...member.retainedReads])
+      const proposal = await propose(session, view, snapshot, reader.read(agent), latest, protectedReads, meter)
       if (proposal === 'settled') {
         if (valid()) member.evaluated = evaluation
         return
