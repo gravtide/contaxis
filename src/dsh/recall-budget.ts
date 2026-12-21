@@ -1,7 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { LlmCallConfig, ToolResultMessage, UserMessage } from '@deepseek-ai/dsh-llm'
 import { isTokenCount } from '../context/budget'
-import { capacityHeader, resolveCapacityRoute, sameRoute, type CapacityRoute } from './capacity-budget'
+import { capacityHeader, measureCapacityBudget, resolveCapacityRoute, sameRoute, type CapacityBudget, type CapacityRoute } from './capacity-budget'
 
 export interface RecallPrice {
   readonly before: ToolResultMessage
@@ -15,7 +15,7 @@ type RecallBudgetAssessment =
   | { readonly kind: 'over-budget'; readonly reason: string; readonly recallTokens: number }
   | { readonly kind: 'unavailable'; readonly reason: string }
 
-const unknownBudget = {
+export const unknownRecallBudget = {
   kind: 'unavailable',
   reason: 'The model input budget could not be verified. Retry with a model that declares its context window.',
 } as const
@@ -49,14 +49,14 @@ export function assessRecallBudget(
 ): RecallBudgetAssessment {
   const { session } = agent
   const meter = agent.ctx.get('tokenMeter')
-  if (!budget || !meter || !sameRoute(budget.config, agent.model.current())) return unknownBudget
+  if (!budget || !meter || !sameRoute(budget.config, agent.model.current())) return unknownRecallBudget
   try {
     // A recall can only target an existing result on a logged request route.
-    if (!session.requestHeader()) return unknownBudget
+    if (!session.requestHeader()) return unknownRecallBudget
     const header = capacityHeader(agent, budget)
-    if (!header) return unknownBudget
+    if (!header) return unknownRecallBudget
     let total = meter.measure(session, header).totalTokens
-    if (!isTokenCount(total)) return unknownBudget
+    if (!isTokenCount(total)) return unknownRecallBudget
     for (const message of admitted) {
       // The standalone estimate is verified for text that has yet to enter the surface.
       if (message.content.some(({ type }) => type !== 'text')) {
@@ -66,13 +66,13 @@ export function assessRecallBudget(
         }
       }
       const tokens = meter.estimateMessage(message)
-      if (!isTokenCount(tokens)) return unknownBudget
+      if (!isTokenCount(tokens)) return unknownRecallBudget
       total += tokens
     }
     const recallTokens = recallTokenDelta(agent, changes)
-    if (recallTokens === undefined) return unknownBudget
+    if (recallTokens === undefined) return unknownRecallBudget
     total += recallTokens
-    if (!isTokenCount(total)) return unknownBudget
+    if (!isTokenCount(total)) return unknownRecallBudget
     if (total > budget.limit) {
       return {
         kind: 'over-budget',
@@ -89,6 +89,19 @@ export function assessRecallBudget(
     }
     return { kind: 'fits' }
   } catch {
-    return unknownBudget
+    return unknownRecallBudget
   }
+}
+
+/** Share M3's committed surface, prospective input, declarations and output reserve at the request boundary. */
+export async function measureAutomaticRecallBudget(agent: Agent, signal: AbortSignal, route: RecallBudget, admitted: readonly UserMessage[]) {
+  return measureCapacityBudget({ agent, signal, admitted, target: route.config }, route)
+}
+
+export function assessAutomaticRecallBudget(budget: CapacityBudget | undefined, recallTokens: number): RecallBudgetAssessment {
+  if (!budget || !isTokenCount(recallTokens)) return unknownRecallBudget
+  const deficit = budget.U + recallTokens - budget.B
+  return deficit <= 0
+    ? { kind: 'fits' }
+    : { kind: 'over-budget', recallTokens, reason: 'Automatic recall needs ' + deficit + ' more estimated tokens in this request.' }
 }
