@@ -8,6 +8,17 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const sessionId = 'packed-capacity'
 const presetId = 'packed-capacity-preset'
 const sourceLine = 'Smoke fixture original evidence 🧭'
+const filename = 'observations.txt'
+const latestRequirement = '移交前核对原始异常行，保留引用。'
+const diskUpdate = 'Replacement physical file after durable compaction.'
+const route = { contextWindow: 4_450 }
+const outputReservation = 256
+
+function observationRows(batch) {
+  const lines = Array.from({ length: 64 }, (_, index) => 'Fixture observation ' + (index + 1) + ' from batch ' + batch + ' with supporting diagnostic details.')
+  lines[30] = batch === 0 ? sourceLine : 'Batch ' + batch + ' observation remains pending.'
+  return lines.join('\r\n') + '\r\n'
+}
 
 async function compose(ctx, root, workspace) {
   const [host, preset, engine, compact, { default: Group }, { default: LocalFileSystem }, { default: WorkingDirectory }, toolFs] = await Promise.all([
@@ -57,7 +68,10 @@ async function compose(ctx, root, workspace) {
 
 async function worker(phase, root, fixtureUrl) {
   const { withDshFixture, send } = await import(fixtureUrl)
-  await withDshFixture(async ({ ctx, workspace, create, resume, model }) => {
+  await withDshFixture(async ({ ctx, workspace: fixtureWorkspace, create, resume, model }) => {
+    const workspace = join(root, 'workspace')
+    mkdirSync(workspace, { recursive: true })
+    const dataRoot = dirname(fixtureWorkspace)
     const persistedRoot = join(root, 'persisted')
     const metadataPath = join(persistedRoot, 'handoff.json')
     const { engine, preset, unregister, hostFiber } = await compose(ctx, root, workspace)
@@ -65,12 +79,13 @@ async function worker(phase, root, fixtureUrl) {
     const seed = phase === 'reopen' ? JSON.parse(readFileSync(metadataPath, 'utf8')) : undefined
     if (seed) {
       assert.notEqual(seed.pid, process.pid, 'JSONL must reopen in a fresh process')
-      const restored = join(dirname(workspace), seed.artifact)
+      const restored = join(dataRoot, seed.artifact)
       mkdirSync(dirname(restored), { recursive: true })
       copyFileSync(join(persistedRoot, seed.artifact), restored)
     }
 
-    const { agent, dispose } = await (seed ? resume(sessionId, presetId) : create(sessionId, presetId))
+    const options = { maxTokens: outputReservation }
+    const { agent, dispose } = await (seed ? resume(sessionId, presetId, options) : create(sessionId, presetId, options))
     const { session } = agent
     const run = (line) => ctx.commands.execute(agent, line, [], new AbortController().signal)
     try {
@@ -84,29 +99,50 @@ async function worker(phase, root, fixtureUrl) {
       assert.equal((await run('/contaxis status'))?.result.kind, 'success')
 
       if (seed) {
+        model.setRoute('fixture', route)
+        assert.equal(readFileSync(join(workspace, filename), 'utf8'), diskUpdate)
         const adoption = await engine.readCompactionAdoption(session, seed.checkpointSeq)
         assert.ok(adoption, 'The packed engine must recover the durable adoption')
-        assert.equal(adoption.start.data.sourceCommandId, seed.commandId)
+        assert.equal(adoption.start.data.sourceCommandId, undefined)
+        const manual = await engine.readCompactionAdoption(session, seed.manualSeq)
+        assert.equal(manual?.start.data.sourceCommandId, seed.commandId)
+        assert.ok(manual?.checkpoint.sourceEventSeqs.includes(seed.originalSeq))
+        const sources = [...adoption.summary.data.shadowedSeqs]
+        while (sources.length && !sources.includes(seed.manualSeq)) {
+          const seq = sources.pop()
+          assert.ok(seq < seed.checkpointSeq, 'Compaction provenance must point back in the log')
+          const earlier = await engine.readCompactionAdoption(session, seq)
+          if (earlier) {
+            assert.ok(earlier.summary.data.shadowedSeqs.every((source) => source < seq))
+            sources.push(...earlier.summary.data.shadowedSeqs)
+          }
+        }
+        assert.ok(sources.includes(seed.manualSeq), 'Current checkpoint must lead back to the original adoption')
         assert.ok(session.surface.nodes.includes(seed.checkpointSeq))
         assert.ok(!session.surface.nodes.includes(seed.originalSeq))
         const [source] = await session.readEvents(seed.originalSeq, seed.originalSeq + 1)
         assert.equal(source?.type, 'tool/result')
         assert.equal(source.data.message.id, seed.originalId)
         assert.equal(source.data.message.content[0]?.type, 'text')
-        assert.ok(source.data.message.content[0].text.includes(sourceLine))
+        const text = Array.from(source.data.message.content[0].text)
+        assert.equal(text.slice(seed.span.start, seed.span.end).join(''), sourceLine)
+        assert.ok(!session.deriveMessages().some(({ id }) => id === seed.originalId))
 
         await send(agent, 'Continue from the restored checkpoint.')
         assert.equal(model.requests.length, 1)
         assert.equal(model.requests[0].purpose, undefined)
-        assert.ok(model.requests[0].messages.some(({ id }) => id === adoption.checkpoint.data.id))
+        assert.ok(JSON.stringify(model.requests[0].messages).includes(latestRequirement))
+        const reopenedAdoptions = (await session.readEvents()).filter(({ type }) => type === 'compaction/summary')
+        assert.ok(reopenedAdoptions.length >= seed.compactions)
         return
       }
 
-      const rows = Array.from({ length: 64 }, (_, index) => 'Fixture observation ' + (index + 1) + ' with supporting diagnostic details.')
-      rows[30] = sourceLine
-      writeFileSync(join(workspace, 'observations.txt'), rows.join('\r\n') + '\r\n')
-      model.enqueue(agent, { outcome: 'tool', tool: { name: 'read', arguments: { file_path: 'observations.txt' } } })
-      await send(agent, 'Read the historical observations.')
+      const read = async (prompt) => {
+        model.enqueue(agent, { outcome: 'tool', tool: { name: 'read', arguments: { file_path: filename } } })
+        await send(agent, prompt)
+      }
+      writeFileSync(join(workspace, filename), observationRows(0))
+      await read('Read the historical observations.')
       assert.equal(model.requests.length, 2)
       const original = (await session.readEvents()).find(({ type }) => type === 'tool/result')
       assert.ok(original && original.data.message.isError === false)
@@ -134,10 +170,45 @@ async function worker(phase, root, fixtureUrl) {
       assert.ok(model.requests.every(({ purpose, outcome }) => purpose === undefined && outcome !== 'overflow'))
       assert.ok(model.requests[2].messages.some(({ id }) => id === checkpoint.data.id))
 
+      model.setRoute('fixture', route)
+      for (let batch = 1; batch <= 6; batch++) {
+        writeFileSync(join(workspace, filename), observationRows(batch))
+        await read(batch === 3 ? latestRequirement : 'Review the observations from batch ' + batch + '.')
+      }
+      await send(agent, 'Continue preparing the final calibration record.')
+      const history = await session.readEvents()
+      const summaries = history.filter(({ type }) => type === 'compaction/summary')
+      assert.ok(summaries.length >= 3, 'Expected multiple automatic compactions after the manual checkpoint')
+      assert.ok(summaries.every(({ data }) => data.model === 'contaxis-handoff' && !Object.hasOwn(data, 'llmStreamCall')))
+      const current = history
+        .filter(({ type, data, seq }) => type === 'user/message' && data.source.kind === 'compact-checkpoint' && session.surface.nodes.includes(seq))
+        .at(-1)
+      assert.ok(current && current.seq > checkpoint.seq)
+      assert.ok(!session.surface.nodes.includes(checkpoint.seq))
+      assert.ok(JSON.stringify(model.requests.at(-1).messages).includes(latestRequirement))
+      assert.equal(model.requests.length, 16)
+      assert.ok(model.requests.every(({ purpose, outcome }) => purpose === undefined && outcome !== 'overflow'))
+      const measured = model.requests.slice(3)
+      const first = originalText.indexOf(sourceLine)
+      assert.ok(first >= 0)
+      const start = Array.from(originalText.slice(0, first)).length
+      const span = { start, end: start + Array.from(sourceLine).length }
+      process.stdout.write(
+        'Packed capacity replay: ' +
+          JSON.stringify({
+            compactions: summaries.length,
+            modelCalls: model.requests.length,
+            summaryCalls: 0,
+            peakInput: Math.max(...measured.map(({ estimatedInputTokens }) => estimatedInputTokens)),
+            finalInput: measured.at(-1).estimatedInputTokens,
+          }) +
+          '\n'
+      )
+
       await ctx.sessions.flush(session)
       const location = (await ctx.sessionPersistence.stat(session.id))?.location
       assert.equal(location?.kind, 'jsonl')
-      const artifact = relative(dirname(workspace), location.path)
+      const artifact = relative(dataRoot, location.path)
       assert.ok(!isAbsolute(artifact) && artifact !== '..' && !artifact.startsWith('..' + sep))
       const destination = join(persistedRoot, artifact)
       mkdirSync(dirname(destination), { recursive: true })
@@ -148,7 +219,10 @@ async function worker(phase, root, fixtureUrl) {
           pid: process.pid,
           artifact,
           commandId: command.commandId,
-          checkpointSeq: checkpoint.seq,
+          checkpointSeq: current.seq,
+          manualSeq: checkpoint.seq,
+          compactions: summaries.length,
+          span,
           originalSeq: original.seq,
           originalId: original.data.message.id,
         })
@@ -165,8 +239,7 @@ async function worker(phase, root, fixtureUrl) {
   })
 }
 
-function runSmoke() {
-  const tarball = new URL('../.cache/dsh-contaxis.tgz', import.meta.url)
+function runSmoke(tarball = new URL('../.cache/dsh-contaxis.tgz', import.meta.url)) {
   const fixture = new URL('../test/support/dsh-fixture.ts', import.meta.url)
   const hostModules = fileURLToPath(new URL('../node_modules/', import.meta.url))
   const temp = mkdtempDisposableSync(join(tmpdir(), 'contaxis-capacity-smoke-'))
@@ -195,6 +268,7 @@ function runSmoke() {
     const script = join(root, 'capacity-smoke.mjs')
     copyFileSync(fileURLToPath(import.meta.url), script)
     for (const phase of ['write', 'reopen']) {
+      if (phase === 'reopen') writeFileSync(join(root, 'workspace', filename), diskUpdate)
       execFileSync(process.execPath, [script, phase, root, fixture.href], { cwd: root, env, stdio: 'inherit', timeout: 30_000 })
     }
     process.stdout.write('Packed capacity smoke passed in two processes.\n')
@@ -204,5 +278,8 @@ function runSmoke() {
 }
 
 const [phase, root, fixtureUrl] = process.argv.slice(2)
-if (phase === 'write' || phase === 'reopen') await worker(phase, root, fixtureUrl)
-else runSmoke()
+if (root && fixtureUrl && (phase === 'write' || phase === 'reopen')) await worker(phase, root, fixtureUrl)
+else {
+  assert.equal(root, undefined, 'Usage: node scripts/capacity-smoke.mjs [local-tarball]')
+  runSmoke(phase)
+}
