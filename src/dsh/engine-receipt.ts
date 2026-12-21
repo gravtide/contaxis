@@ -2,7 +2,9 @@ import type { CommandId } from '@deepseek-ai/dsh-commands'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import { SessionLogOffset, type Session, type SessionEvent, type SessionSeq } from '@deepseek-ai/dsh-session'
 import { isDeepStrictEqual } from 'node:util'
-import { readCompactionEvent, sameSeqs } from './engine-selection'
+import { handoffModel, handoffProvider } from '../compaction/handoff'
+import type { LocalSummary } from './engine-policy'
+import { containsRange, readCompactionEvent, sameSeqs } from './engine-selection'
 
 type Checkpoint = SessionEvent<'user/message'>
 type SummaryEvent = SessionEvent<'compaction/summary'>
@@ -69,33 +71,52 @@ export type AdoptionCheck =
 interface TransactionWindow {
   readonly from: number
   readonly to: number
-  readonly manual: boolean
+  readonly turn: number | null
   readonly sourceCommandId?: CommandId
   readonly selected?: readonly SessionSeq[]
-  readonly generation: number
+  readonly before: readonly SessionSeq[]
+  readonly compiled?: LocalSummary
   readonly result?: CompactionResult
 }
 
+const transactionWindowLimit = 128
+
 /** Re-read only the interval written while this operation owned the session. */
 export async function checkCompactionAdoption(session: Session, window: TransactionWindow): Promise<AdoptionCheck> {
+  if (window.to < window.from || window.to > session.seq || window.to - window.from > transactionWindowLimit) return { kind: 'unknown' }
   const events = await session.readEvents(SessionLogOffset(window.from), SessionLogOffset(window.to))
   if (events.length !== window.to - window.from || events.some((event, index) => event.seq !== window.from + index)) return { kind: 'unknown' }
   const starts = events.filter((event) => event.type === 'compaction/start')
-  if (!starts.length && !window.result && session.surface.contentGeneration === window.generation) return { kind: 'not-adopted' }
-  if (starts.length !== 1) return { kind: 'unknown' }
-  const [start] = starts
-  if ((start.data.turn === null) !== window.manual || start.data.sourceCommandId !== window.sourceCommandId) return { kind: 'unknown' }
+  const mutations = events.filter((event) => event.surfaceOp !== undefined)
   const closures = events.filter((event) => event.type === 'compaction/end')
   const summaries = events.filter((event) => event.type === 'compaction/summary')
   const checkpoints = events.filter(isCheckpoint)
+  const empty = !window.result && !mutations.length && !summaries.length
+  if (!starts.length && empty && !closures.length) return { kind: 'not-adopted' }
+  if (starts.length !== 1) return { kind: 'unknown' }
+  const [start] = starts
+  if (start.data.turn !== window.turn || start.data.sourceCommandId !== window.sourceCommandId) return { kind: 'unknown' }
   const [end] = closures
-  if (closures.length > 1 || (end && !matchesEnd(start, end))) return { kind: 'unknown' }
-  if (end?.data.error && !summaries.length && !checkpoints.length && session.surface.contentGeneration === window.generation) return { kind: 'not-adopted' }
-  if (summaries.length !== 1 || checkpoints.length !== 1 || !window.selected) return { kind: 'unknown' }
+  if (closures.length > 1 || (end && (end.seq <= start.seq || !matchesEnd(start, end)))) return { kind: 'unknown' }
+  if (end?.data.error && empty) return { kind: 'not-adopted' }
+  if (summaries.length !== 1 || checkpoints.length !== 1 || !window.selected || !window.compiled) return { kind: 'unknown' }
   const [summary] = summaries
   const [checkpoint] = checkpoints
-  if (end && end.seq <= checkpoint.seq) return { kind: 'unknown' }
-  if (!matchesCheckpoint(start, summary, checkpoint) || !sameSeqs(window.selected, summary.data.shadowedSeqs)) return { kind: 'unknown' }
+  if (
+    (end && end.seq !== checkpoint.seq + 1) ||
+    mutations.some(({ seq }) => seq < checkpoint.seq) ||
+    !matchesCheckpoint(start, summary, checkpoint) ||
+    !containsRange(window.before, window.selected) ||
+    !sameSeqs(window.selected, summary.data.shadowedSeqs) ||
+    summary.data.provider !== handoffProvider ||
+    summary.data.model !== handoffModel ||
+    summary.data.llmStreamCall !== undefined ||
+    !isDeepStrictEqual(window.compiled.summary, summary.data.summary) ||
+    !isDeepStrictEqual(window.compiled.rawOutput, summary.data.rawOutput) ||
+    checkpoint.data.content.length !== summary.data.summary.length + 2 ||
+    !isDeepStrictEqual(checkpoint.data.content.slice(1, -1), summary.data.summary)
+  )
+    return { kind: 'unknown' }
   const { result } = window
   if (
     result &&
