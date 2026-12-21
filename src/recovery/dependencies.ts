@@ -4,14 +4,18 @@ import { projectDecisionEffects, type DecisionSource, type QuestionConfirmation 
 import type { SourceSpan } from '../session/sources'
 import { parseReadTargetList, type ReadTarget } from './need'
 
-const chinesePlan = String.raw`(?:刚才|之前|先前|此前)?(?:已经|已)?(?:确认|选定|确定)的(?:同一(?:个|套)?|那(?:个|套|项)?)?(?:验收)?(?:方案|计划|依据)`
+const chinesePlan = String.raw`(?:刚才|先前|此前|之前|上次)?(?:已经|已)?(?:确认|选定|确定)的?(?:同一(?:个|套)?|那(?:个|套|项)?)?(?:验收)?(?:方案|计划|依据)`
+const chineseAccordingTo = String.raw`(?:按(?:照)?|依照|沿用|根据|用)`
+const chineseContinue = String.raw`(?:继续|接着)(?:完成|进行|做)?验收`
 const chineseResume = new RegExp(
-  String.raw`^(?:请\s*)?(?:(?:按(?:照)?|依照|沿用|根据)\s*${chinesePlan}\s*(?:[，,]\s*)?(?:继续|接着)(?:完成|进行)?验收|(?:继续|接着)(?:用|按(?:照)?|沿用|根据)\s*${chinesePlan}\s*验收)(?:吧)?[。！!？?]?$`,
+  String.raw`^(?:(?:回到|回归)验收[，,：:]\s*)?(?:请\s*)?(?:我们\s*)?(?:${chineseAccordingTo}\s*${chinesePlan}\s*(?:[，,]\s*)?${chineseContinue}|(?:继续|接着)${chineseAccordingTo}\s*${chinesePlan}\s*(?:完成|进行|做)?验收)(?:吧)?[。！!？?]?$`,
   'u'
 )
-const englishPlan = String.raw`(?:(?:the\s+)?same\s+(?:(?:previously\s+)?(?:confirmed|agreed|approved|selected)\s+)?|the\s+(?:(?:just|previously|already)\s+)?(?:confirmed|agreed(?:-upon)?|approved|selected)\s+)(?:(?:verification|acceptance)\s+)?(?:plan|basis|approach)`
+const englishActivity = String.raw`(?:verification|acceptance(?:\s+(?:testing|review))?|verifying)`
+const englishPlanNoun = String.raw`(?:(?:verification|acceptance)\s+)?(?:plan|basis|approach)`
+const englishPlan = String.raw`(?:the\s+same\s+${englishPlanNoun}|the\s+(?:(?:just|previously|already)\s+)?(?:confirmed|agreed(?:-upon)?|approved|selected)\s+${englishPlanNoun}|the\s+${englishPlanNoun}\s+we\s+(?:(?:just|previously|already)\s+)?(?:confirmed|agreed\s+(?:on|to)|approved|selected)(?:\s+earlier)?)`
 const englishResume = new RegExp(
-  String.raw`^(?:(?:please|let['’]s)\s+)?(?:continue|resume|return\s+to|pick\s+up)\s+(?:(?:the\s+)?(?:verification|acceptance(?:\s+(?:testing|review))?|verifying)\s+(?:using|with|under|according\s+to|following)\s+${englishPlan}|(?:with|using|following)\s+${englishPlan}\s+for\s+(?:the\s+)?(?:verification|acceptance(?:\s+testing)?))[.!?]?$`,
+  String.raw`^(?:back\s+to\s+(?:the\s+)?${englishActivity}[:,]\s*)?(?:(?:please|let['’]s|can\s+we|could\s+we)\s+)?(?:continue|resume|return\s+to|pick\s+up)\s+(?:(?:the\s+)?${englishActivity}\s+(?:using|with|under|according\s+to|following)\s+${englishPlan}|(?:with|using|following)\s+${englishPlan}\s+for\s+(?:the\s+)?${englishActivity})[.!?]?$`,
   'iu'
 )
 
@@ -23,16 +27,16 @@ export function resumesVerification(text: string): boolean {
 }
 
 const chineseChoice =
-  /^(?:请\s*)?(?:(?:让|请)我(?:来)?(?:选|选择|选定|确认)(?:本次|这次)?验收依据|问我(?:要|该)?(?:选|选择|用)(?:哪(?:一)?(?:项|份|种)|什么)(?:来|做|作为)验收依据)[。！!？?]?$/u
+  /^(?:请\s*)?(?:通过问答\s*)?(?:(?:让|请)我(?:来)?(?:选|选择|选定|确认)(?:本次|这次)?验收依据|问我(?:要|该)?(?:选|选择|用)(?:哪(?:一)?(?:项|份|种)|什么)(?:来|做|作为)验收依据|(?:提供|给我)(?:几个|一些)?验收依据(?:选项)?(?:让我|供我)(?:选|选择|选定))[。！!？?]?$/u
 const englishBasis = String.raw`(?:(?:verification|acceptance(?:\s+testing)?)\s+(?:basis|evidence|source(?:s)?)|(?:basis|evidence|source(?:s)?)\s+for\s+(?:verification|acceptance(?:\s+testing)?))`
 const englishChoice = new RegExp(
   String.raw`^(?:please\s+)?(?:(?:let\s+me\s+(?:choose|select|pick|confirm)|ask\s+me\s+to\s+(?:choose|select|pick|confirm))\s+(?:the\s+)?${englishBasis}|ask\s+me\s+(?:which|what)\s+(?:option|evidence|sources?)\s+(?:to\s+use|we\s+should\s+use)\s+(?:as\s+the\s+basis\s+)?for\s+(?:verification|acceptance(?:\s+testing)?))[.!?]?$`,
   'iu'
 )
 const chineseQuestion =
-  /^(?:请\s*)?(?:(?:选择|选定|确认)(?:本次|这次)?验收依据|(?:应该|应|要)?(?:选|选择|用|采用)?哪(?:一)?(?:项|份|种|个)(?:证据|材料|记录)?(?:作|作为|用作|做|用于)(?:本次|这次)?验收依据|(?:本次|这次)?验收依据(?:应该|应|要)?(?:选|选择|用|采用)哪(?:一)?(?:项|份|种|个))[。！!？?]?$/u
+  /^(?:请\s*)?(?:(?:选择|选定|确认)(?:本次|这次)?验收依据|(?:应该|应|要)?(?:选|选择|用|采用)?哪(?:一)?(?:项|份|种|个)(?:证据|材料|记录)?(?:适合|可以)?(?:作|作为|用作|做|用于)(?:本次|这次)?验收依据|(?:本次|这次)?验收依据(?:应该|应|要)?(?:选|选择|用|采用)哪(?:一)?(?:项|份|种|个))[。！!？?]?$/u
 const englishQuestion = new RegExp(
-  String.raw`^(?:please\s+)?(?:(?:choose|select|confirm)\s+(?:the\s+)?${englishBasis}|(?:which|what)\s+(?:options?|evidence|sources?|records?)\s+(?:(?:should|will)\s+we\s+use|should\s+(?:we\s+)?(?:use|serve)|(?:do\s+you\s+want\s+to|to)\s+use)\s+(?:(?:as\s+(?:the\s+)?basis\s+)?for\s+(?:verification|acceptance(?:\s+testing)?)|as\s+(?:the\s+)?${englishBasis})|what\s+should\s+(?:be\s+the\s+basis\s+for\s+(?:verification|acceptance(?:\s+testing)?)|we\s+use\s+(?:as\s+the\s+basis\s+)?for\s+(?:verification|acceptance(?:\s+testing)?)))[.!?]?$`,
+  String.raw`^(?:please\s+)?(?:(?:choose|select|confirm)\s+(?:the\s+)?${englishBasis}|(?:which|what)\s+${englishBasis}\s+should\s+we\s+use|(?:which|what)\s+(?:options?|evidence|sources?|records?)\s+(?:(?:should|will)\s+we\s+use|should\s+(?:be\s+used|serve)|(?:do\s+you\s+want\s+to|to)\s+use)\s+(?:(?:as\s+(?:the\s+)?basis\s+)?for\s+(?:verification|acceptance(?:\s+testing)?)|as\s+(?:the\s+)?${englishBasis})|what\s+should\s+(?:be\s+the\s+basis\s+for\s+(?:verification|acceptance(?:\s+testing)?)|we\s+use\s+(?:as\s+the\s+basis\s+)?for\s+(?:verification|acceptance(?:\s+testing)?)))[.!?]?$`,
   'iu'
 )
 
@@ -44,13 +48,34 @@ const englishInstruction = new RegExp(
 const verificationMention =
   /验收(?:依据|方案|要求|条件)|\b(?:acceptance|verification)\s+(?:basis|plan|criteria|evidence|sources?|requirements?)\b|\b(?:basis|evidence|sources?)\s+for\s+(?:acceptance|verification)\b/iu
 const changeCue =
-  /改为|改成|改用|改选|修改|变更|调整|更新|修订|更正|换|撤|取消|作废|重定|重新(?:选|定|确认)|搁置|暂停|失效|过期|不要|未定|待定|只(?:测|验)|\b(?:change|correction|correct|replace|amend|update|switch|reconsider|withdraw|withdrawal|revoke|cancel|drop|discard|expire|invalid|obsolete|postpone|pause|suspend|reselect|revisit)\b/iu
+  /改为|改成|改用|改选|修改|变更|调整|更新|修订|更正|换|撤|取消|作废|重定|重新(?:选|定|确认)|搁置|暂停|失效|过期|不要|未定|待定|只(?:测|验)|\b(?:chang\w*|correction|correct|replac\w*|amend\w*|updat\w*|switch\w*|reconsider\w*|withdraw\w*|revok\w*|cancel\w*|drop\w*|discard\w*|expir\w*|invalid|obsolete|postpon\w*|paus\w*|suspend\w*|reselect\w*|revisit\w*)\b/iu
+const newVersionOnly =
+  /(?:仅|只)(?:需要|需)?(?:测(?:试)?|验(?:证|收)?)(?:新|最新)(?:版|版本)|\bonly\s+(?:test|verify|review)\s+(?:the\s+)?(?:new|latest|current)\s+(?:version|release)\b/iu
 const phaseCue =
   /^(?:(?:请\s*)?(?:切换|转入|进入|开始)(?:到)?(?:另(?:一个|一)|下一个|下一|新)(?:任务|项目|验收|阶段)|(?:(?:please|let['’]s)\s+)?(?:switch\s+to|start|begin|move\s+on\s+to)\s+(?:(?:a|the)\s+)?(?:new|another|next|different)\s+(?:task|project|verification|acceptance|stage|phase))/iu
 const locatorCue = /首次|第一次|首轮|最初|原文|\b(?:first|initial)\s+read|\blines?\s+\d/iu
+const qualifier = /仅限|只在|仅在|仅供|只限|仅用于|除非|如果|直到|\b(?:unless|except|until|only\s+(?:for|if|when|during))\b/iu
+const quotedPassage = /\x60[^\x60]*\x60|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"|(?<![a-z0-9])'[^']*'/giu
+const earlierPlan = /(?:原来|之前|先前|刚才|已确认)的(?:方案|计划|依据)|\b(?:earlier|previous|prior|existing|agreed)\s+(?:plan|basis|approach)\b/iu
+const chineseReselection =
+  /^(?:请\s*)?(?:(?:改选|重新选择|重选)(?:本次|这次)?验收依据(?:\s*[，,]\s*(?:请\s*)?(?:再)?让我(?:重新|再)?(?:选|选择)(?:一次)?)?|(?:再|重新)让我(?:选|选择)(?:一次)?(?:本次|这次)?验收依据)[。！!]?$/u
+const englishReselection = new RegExp(
+  String.raw`^(?:please\s+)?(?:(?:let\s+me\s+(?:choose|select)|ask\s+me\s+to\s+(?:choose|select))\s+(?:the\s+)?${englishBasis}\s+again|(?:reselect|choose\s+again)\s+(?:the\s+)?${englishBasis})(?:[.!])?$`,
+  'iu'
+)
+const chineseCancellation =
+  /^(?:请\s*)?(?:(?:取消|撤销|废止)(?:原来|原先|之前|先前|此前|已确认)的验收依据|(?:原来|原先|之前|先前|此前|已确认)的验收依据(?:已经|已)?(?:取消|撤销|作废|废止)了?)(?:[，,]\s*(?:稍后|之后|以后)再(?:定|选|确认))?[。！!]?$/u
+const englishCancellation = new RegExp(
+  String.raw`^(?:please\s+)?(?:(?:cancel|revoke|withdraw|discard)\s+the\s+(?:previous|prior|original|confirmed)\s+${englishBasis}|the\s+(?:previous|prior|original|confirmed)\s+${englishBasis}\s+(?:is|has\s+been)\s+(?:cancelled|canceled|revoked|withdrawn|discarded))(?:,\s*(?:we(?:['’]ll|\s+will)\s+)?(?:choose|decide|select)\s+(?:again\s+)?later)?[.!]?$`,
+  'iu'
+)
 
 function selectionRequest(text: string): boolean {
   return chineseChoice.test(text) || englishChoice.test(text)
+}
+
+function reselectionRequest(text: string): boolean {
+  return chineseReselection.test(text) || englishReselection.test(text)
 }
 
 function selectionQuestion(text: string): boolean {
@@ -58,21 +83,34 @@ function selectionQuestion(text: string): boolean {
   return chineseQuestion.test(prompt) || englishQuestion.test(prompt)
 }
 
-function instructionTargets(text: string): readonly ReadTarget[] | undefined {
+function instructionAddress(text: string): string | undefined {
+  if (/^(?: {4}|\t)[ \t]*\S/mu.test(text) || /[\r\n]/u.test(text.trim())) return undefined
   const statement = text.trim().replace(/[。.!！]$/u, '')
   const match = chineseInstruction.exec(statement) ?? englishInstruction.exec(statement)
-  const address = match?.[1] ?? match?.[2]
-  if (address) return parseReadTargetList(address)
+  return match?.[1] ?? match?.[2]
 }
 
 /** Preview explicit targets for selection protection before the host admits the user text. */
 export function proposedVerificationTargets(text: string): readonly ReadTarget[] {
   if (/^(?: {4}|\t)[ \t]*\S/mu.test(text) || /[\r\n]/u.test(text.trim())) return []
-  return instructionTargets(proposedDecisionText(text) ?? text) ?? []
+  const address = instructionAddress(proposedDecisionText(text) ?? text)
+  return address ? (parseReadTargetList(address) ?? []) : []
 }
 
 type Dependency = { kind: 'linked'; targets: readonly ReadTarget[]; basis: readonly number[] } | { kind: 'unlinked' | 'uncertain' }
-type Fact = { since: number; result: Dependency }
+type Binding = { readonly targets: readonly ReadTarget[]; readonly basis: readonly number[] }
+type Decision = Binding | 'uncertain' | 'skipped'
+type Change =
+  | { readonly kind: 'declare' | 'revise' | 'settle'; readonly seq: number; readonly id: number; readonly result: Decision }
+  | { readonly kind: 'ask'; readonly seq: number; readonly reselect: boolean; readonly hasQuestion: boolean }
+  | { readonly kind: 'cancel' | 'hold'; readonly seq: number }
+
+function verifyAddress(address: string | undefined, basis: readonly number[]): Decision {
+  if (!address) return 'uncertain'
+  const targets = parseReadTargetList(address)
+  if (targets) return { targets, basis }
+  return locatorCue.test(address) || qualifier.test(address) ? 'uncertain' : { targets: [], basis }
+}
 
 function linked(targets: readonly ReadTarget[], basis: readonly number[]): Dependency {
   return { kind: 'linked', targets, basis: [...new Set(basis)].sort((a, b) => a - b) }
@@ -95,15 +133,17 @@ type Projection = ReturnType<typeof projectDecisionEffects>
 function projectedInstruction(root: DecisionSource, projection: Projection, original: ReadonlyMap<string, DecisionSource>) {
   const scope = whole(root)
   const effects = projection.effects.filter((effect) => sameSpan(effect.scope, scope))
-  const basis = new Set([root.seq])
   const owned = new Set([spanKey(root)])
-  if (!effects.length) return { text: root.text, basis, owned }
+  const positions = new Set([root.seq])
   for (const effect of effects) {
     owned.add(spanKey(effect.basis))
-    if ('endedBy' in effect) owned.add(spanKey(effect.endedBy))
+    if ('endedBy' in effect) {
+      owned.add(spanKey(effect.endedBy))
+      positions.add(effect.endedBy.seq)
+    }
   }
 
-  function assemble(span: SourceSpan): string | undefined {
+  function assemble(span: SourceSpan, through: number, basis: Set<number>): string | undefined {
     const key = spanKey(span)
     const blocks = effects
       .filter(({ value }) => spanKey(value) === key && span.start <= value.start && value.end <= span.end)
@@ -118,11 +158,14 @@ function projectedInstruction(root: DecisionSource, projection: Projection, orig
       if (effect.status === 'uncertain' || value.start !== cursor) return
       cursor = value.end
       basis.add(effect.basis.seq)
-      if ('endedBy' in effect) basis.add(effect.endedBy.seq)
-      if (effect.status === 'current') text += points.slice(value.start, value.end).join('')
+      if (!('endedBy' in effect) || effect.endedBy.seq > through) {
+        text += points.slice(value.start, value.end).join('')
+        continue
+      }
+      basis.add(effect.endedBy.seq)
       if (effect.status === 'superseded') {
         const next = projection.revisions.find(({ previous }) => sameSpan(previous, value))?.current
-        const replacement = next && assemble(next)
+        const replacement = next && assemble(next, through, basis)
         if (replacement === undefined) return
         text += replacement
       }
@@ -130,16 +173,22 @@ function projectedInstruction(root: DecisionSource, projection: Projection, orig
     if (cursor === span.end) return text
   }
 
-  return { text: assemble(scope), basis, owned }
+  const changes = [...positions].map((seq): Change => {
+    const basis = new Set([root.seq])
+    const text = effects.length ? assemble(scope, seq, basis) : root.text
+    const result = text === '' ? 'skipped' : verifyAddress(text === undefined ? undefined : instructionAddress(text), [...basis])
+    return { kind: seq === root.seq ? 'declare' : 'revise', seq, id: root.seq, result }
+  })
+  return { changes, owned }
 }
 
 function isOrdinaryUser(source: DecisionSource): boolean {
   return source.role === 'user' && !source.question
 }
 
-function questionSelection(row: QuestionConfirmation): Dependency {
-  if (row.status === 'uncertain' || row.status === 'pending') return { kind: 'uncertain' }
-  if (row.status !== 'answered' || row.answer?.state !== 'answered') return { kind: 'unlinked' }
+function questionSelection(row: QuestionConfirmation): Decision {
+  if (row.status === 'uncertain' || row.status === 'pending') return 'uncertain'
+  if (row.status !== 'answered' || row.answer?.state !== 'answered') return 'skipped'
   const { header, detail, options, multiSelect } = row.question
   const { selected, custom } = row.answer
   if (
@@ -150,16 +199,135 @@ function questionSelection(row: QuestionConfirmation): Dependency {
     (selected.length > 1 && multiSelect !== true) ||
     new Set(selected).size !== selected.length
   )
-    return { kind: 'uncertain' }
+    return 'uncertain'
   const targets: ReadTarget[] = []
   for (const label of selected) {
     const matching = options?.filter((option) => option.label === label)
-    if (matching?.length !== 1 || matching[0].description?.trim()) return { kind: 'uncertain' }
+    if (matching?.length !== 1 || matching[0].description?.trim()) return 'uncertain'
     const addresses = parseReadTargetList(label)
     if (addresses) targets.push(...addresses)
-    else if (locatorCue.test(label) || selected.length > 1) return { kind: 'uncertain' }
+    else if (locatorCue.test(label) || qualifier.test(label) || selected.length > 1) return 'uncertain'
   }
-  return targets.length ? linked(targets, [row.callSeq, row.source.seq]) : { kind: 'unlinked' }
+  return { targets, basis: [row.callSeq, row.source.seq] }
+}
+
+function grouped<K, T>(values: readonly T[], keyFor: (value: T) => K): Map<K, T[]> {
+  const groups = new Map<K, T[]>()
+  for (const value of values) {
+    const key = keyFor(value)
+    const group = groups.get(key)
+    if (group) group.push(value)
+    else groups.set(key, [value])
+  }
+  return groups
+}
+
+function questionChanges(sources: readonly DecisionSource[], users: readonly DecisionSource[]): readonly Change[] {
+  const calls = grouped(
+    sources.filter(({ question }) => question !== undefined),
+    ({ question }) => JSON.stringify([question?.callSeq, question?.callId])
+  )
+  const responses = new Map<number, Change[]>()
+  for (const events of calls.values()) {
+    const result = events.find(({ question }) => question && question.form !== 'late')
+    if (!result?.question) continue
+    const { callSeq, resultSeq } = result.question
+    const request = users.filter(({ seq }) => seq < callSeq).at(-1)
+    if (!request || request.turn !== result.turn || request.userReplay) continue
+    if (result.role !== 'tool' || result.toolName !== 'ask_user_question' || result.isError !== false || result.seq !== resultSeq || callSeq >= resultSeq)
+      continue
+    if (events.some(({ seq, role, question }) => question?.resultSeq !== resultSeq || (question.form === 'late' && (role !== 'user' || seq <= resultSeq))))
+      continue
+
+    // M4-A checks consistency within the official call. B2 associates different
+    // calls only by an explicit user action connecting their applicability.
+    const rows = projectDecisionEffects(events, true).questions.filter(({ question, status }) => selectionQuestion(question.question) && status !== 'settled')
+    if (!rows.length) continue
+    const [row] = rows
+    const effective = rows.length === 1 ? questionSelection(row) : 'uncertain'
+    const decision = typeof effective === 'string' ? effective : { ...effective, basis: [request.seq, resultSeq, ...effective.basis] }
+    const response: Change = { kind: 'settle', seq: row.source.seq, id: request.seq, result: decision }
+    const matches = responses.get(request.seq) ?? []
+    matches.push(response)
+    responses.set(request.seq, matches)
+  }
+
+  const changes: Change[] = []
+  for (const user of users) {
+    if (user.userReplay) continue
+    const text = user.text.trim()
+    const reselect = reselectionRequest(text)
+    if (!reselect && !selectionRequest(text)) continue
+    if (users.some((item) => item.seq === user.seq && item.block !== user.block)) {
+      changes.push({ kind: 'hold', seq: user.seq })
+      continue
+    }
+    const matching = responses.get(user.seq) ?? []
+    changes.push({ kind: 'ask', seq: user.seq, reselect, hasQuestion: matching.length > 0 })
+    if (matching.length === 1) changes.push(matching[0])
+  }
+  return changes
+}
+
+function foldVerification(changes: Change[]): Dependency {
+  const bindings = new Map<number, Binding>()
+  const pending = new Map<number, { at: number; prior?: number }>()
+  let held = false
+  let revision = 0
+  for (const change of changes.sort((left, right) => left.seq - right.seq)) {
+    switch (change.kind) {
+      case 'hold':
+        if (bindings.size || pending.size) held = true
+        break
+      case 'cancel':
+        if (!held && bindings.size === 1) {
+          bindings.clear()
+          pending.clear()
+          revision++
+        } else if (bindings.size || pending.size) held = true
+        break
+      case 'ask': {
+        if (!change.reselect && !change.hasQuestion && !bindings.size) break
+        if (change.reselect && (held || bindings.size !== 1 || pending.size > 0)) {
+          held = true
+          break
+        }
+        const prior = change.reselect ? bindings.keys().next().value : undefined
+        pending.set(change.seq, { at: revision, prior })
+        break
+      }
+      case 'settle': {
+        const attempt = pending.get(change.id)
+        if (!attempt) break
+        // A skipped first choice creates no dependency. A skipped re-selection
+        // leaves the old terms in need of confirmation.
+        if (change.result === 'skipped' && attempt.prior === undefined) {
+          pending.delete(change.id)
+          break
+        }
+        if (typeof change.result === 'string') break
+        if (held || attempt.at !== revision || pending.size !== 1) break
+        const previous = attempt.prior === undefined ? undefined : bindings.get(attempt.prior)
+        if (attempt.prior !== undefined && !previous) break
+        pending.delete(change.id)
+        if (attempt.prior !== undefined) bindings.delete(attempt.prior)
+        bindings.set(change.id, { ...change.result, basis: [...(previous?.basis ?? []), ...change.result.basis] })
+        revision++
+        break
+      }
+      case 'declare':
+      case 'revise':
+        if (change.kind === 'revise' && !bindings.has(change.id)) break
+        if (change.result === 'uncertain') held = true
+        else if (change.result === 'skipped') bindings.delete(change.id)
+        else bindings.set(change.id, change.result)
+        revision++
+        break
+    }
+  }
+  if (held || pending.size || bindings.size > 1) return { kind: 'uncertain' }
+  const binding = bindings.values().next().value
+  return binding?.targets.length ? linked(binding.targets, binding.basis) : { kind: 'unlinked' }
 }
 
 /** Resolve the current verification dependency from complete, verified original sources in one lineage. */
@@ -169,57 +337,44 @@ export function verificationDependency(sources: readonly DecisionSource[]): Depe
     const key = spanKey(source)
     const previous = original.get(key)
     if ((previous && !isDeepStrictEqual(previous, source)) || source.userReplay?.kind === 'conflict') return { kind: 'uncertain' }
+    if (![source.seq, source.block, source.turn].every((value) => Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0)))
+      return { kind: 'uncertain' }
     original.set(key, source)
   }
-  const projection = projectDecisionEffects([...original.values()], true)
-  const users = [...original.values()].filter(isOrdinaryUser).sort((left, right) => left.seq - right.seq || left.block - right.block)
-  const facts: Fact[] = []
+  const ordered = [...original.values()].sort((left, right) => left.seq - right.seq || left.block - right.block)
+  const users = ordered.filter(isOrdinaryUser)
+  const projection = projectDecisionEffects(users, true)
+  const changes = [...questionChanges(ordered, users)]
   const handled = new Set<string>()
+  const revised = new Set(projection.effects.flatMap((effect) => ('endedBy' in effect ? [spanKey(effect.endedBy)] : [])))
   for (const source of users) {
-    if (source.userReplay || !instructionTargets(source.text)) continue
+    if (source.userReplay || !instructionAddress(source.text)) continue
+    if (users.some((user) => user.seq === source.seq && user.block !== source.block)) {
+      return { kind: 'uncertain' }
+    }
     const current = projectedInstruction(source, projection, original)
     for (const key of current.owned) handled.add(key)
-    if (current.text === '') continue
-    const targets = current.text === undefined ? undefined : instructionTargets(current.text)
-    facts.push({ since: source.seq, result: targets ? linked(targets, [...current.basis]) : { kind: 'uncertain' } })
+    changes.push(...current.changes)
   }
 
-  for (const row of projection.questions) {
-    if (!selectionQuestion(row.question.question) || row.status === 'settled') continue
-    const source = original.get(spanKey(row.source))
-    if (!source?.question) continue
-    const { resultSeq } = source.question
-    const callSource = row.form === 'late' ? [...original.values()].find((item) => item.seq === resultSeq && item.question?.form === 'pending') : source
-    if (!callSource) continue
-    const request = users.filter((user) => user.seq < row.callSeq).at(-1)
-    if (!request || request.turn !== callSource.turn || request.userReplay || !selectionRequest(request.text.trim())) continue
-    if (users.some((user) => user.seq === request.seq && user.block !== request.block)) {
-      facts.push({ since: request.seq, result: { kind: 'uncertain' } })
-      continue
-    }
-    const result = questionSelection(row)
-    facts.push({
-      since: request.seq,
-      result: result.kind === 'linked' ? linked(result.targets, [request.seq, resultSeq, ...result.basis]) : result,
-    })
-  }
-
-  if (facts.some(({ result }) => result.kind === 'uncertain')) return { kind: 'uncertain' }
-  const active = facts.filter(({ result }) => result.kind === 'linked')
-  if (!active.length) return { kind: 'unlinked' }
-  if (active.length !== 1) return { kind: 'uncertain' }
-  const [current] = active
   for (const user of users) {
-    if (user.seq <= current.since || user.userReplay || handled.has(spanKey(user))) continue
+    const key = spanKey(user)
+    if (user.userReplay || handled.has(key)) continue
     const text = user.text.trim()
-    if (
-      (verificationMention.test(text) && changeCue.test(text)) ||
-      phaseCue.test(text) ||
-      selectionRequest(text) ||
-      chineseInstruction.test(text) ||
-      englishInstruction.test(text)
-    )
-      return { kind: 'uncertain' }
+    if (selectionRequest(text) || reselectionRequest(text)) continue
+    const unquoted = text.replace(quotedPassage, ' ')
+    const proposal = proposedDecisionText(text)
+    if ((chineseCancellation.test(text) || englishCancellation.test(text)) && users.every(({ seq, block }) => seq !== user.seq || block === user.block)) {
+      changes.push({ kind: 'cancel', seq: user.seq })
+    } else if (
+      ((verificationMention.test(unquoted) || earlierPlan.test(unquoted)) && (changeCue.test(unquoted) || qualifier.test(unquoted))) ||
+      phaseCue.test(unquoted) ||
+      newVersionOnly.test(unquoted) ||
+      (proposal !== undefined && instructionAddress(proposal) !== undefined) ||
+      (projection.uncertain.has(key) && !revised.has(key))
+    ) {
+      changes.push({ kind: 'hold', seq: user.seq })
+    }
   }
-  return current.result
+  return foldVerification(changes)
 }
