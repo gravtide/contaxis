@@ -16,7 +16,7 @@ import {
 } from '../recovery/recall'
 import type { SessionSnapshot } from '../session/projection'
 import { sessionKeyFromHeader } from '../session/session-log'
-import { sameSessionKey, subtractSourceSpans, type ScopedSourceSpan, type SourceSpan } from '../session/sources'
+import { mergeSourceSpans, sameSessionKey, subtractSourceSpans, type ScopedSourceSpan, type SourceSpan } from '../session/sources'
 import { readToolReplacement, replaceToolResult, type ToolReplacementSource } from './tool-replacement'
 
 type ToolResult = SessionEvent<'tool/result'>
@@ -43,6 +43,15 @@ function pendingReference(message: UserMessage, session: Session): ScopedSourceS
   if (message.source.kind !== recallSourceKind || message.source.form !== 'recall' || message.content.length !== 0) return undefined
   const parsed = recallRequest.safeParse(message.source.reference)
   if (parsed.success && inOwnSession(session, parsed.data)) return parsed.data
+}
+
+function queueRecall(agent: Agent, reference: ScopedSourceSpan): void {
+  agent.inject(
+    createUserMessage({
+      source: { kind: recallSourceKind, form: 'recall', reference },
+      content: [],
+    })
+  )
 }
 
 /** Walk only replacements with Contaxis provenance for the same tool result. */
@@ -197,7 +206,7 @@ export async function inspectRecallRanges(ctx: Context, agent: Agent, snapshot: 
 export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => boolean) {
   const commands = new WeakMap<Agent, Promise<CommandResult>>()
   const claimed = new WeakMap<Agent, UserMessage[]>()
-  const admittedRecalls = new WeakMap<Agent, { turn: number; step: number; references: ScopedSourceSpan[] }>()
+  const admittedRecalls = new WeakMap<Agent, { position?: { turn: number; step: number }; references: ScopedSourceSpan[] }>()
   const protectedView = new WeakMap<
     Agent,
     {
@@ -233,9 +242,18 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
     else claimed.set(agent, [message])
   })
   ctx.on('agent/status', ({ agent, status }) => {
-    if (status === 'idle') {
-      claimed.delete(agent)
-      admittedRecalls.delete(agent)
+    if (status !== 'idle' || agent.status !== 'idle') return
+    claimed.delete(agent)
+    const batch = admittedRecalls.get(agent)
+    admittedRecalls.delete(agent)
+    if (!batch || batch.position || !owns(agent)) return
+    // The old turn has stopped draining nextStep. Inject now without starting a turn.
+    for (const reference of batch.references) {
+      try {
+        queueRecall(agent, reference)
+      } catch (error) {
+        ctx.logger.debug('Contaxis could not requeue recall for %s', formatRecallSpan(reference.span), error)
+      }
     }
   })
   ctx.on('agent/assistant-stream', ({ agent, frame }) => {
@@ -262,9 +280,17 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
     if (event.type !== 'turn/end') return
     const agent = ctx.get('agents')?.get(session.id)
     if (agent?.session !== session) return
+    const finished = event.data.reason.kind === 'completed' || event.data.reason.kind === 'max-tokens'
+    const batch = admittedRecalls.get(agent)
+    if (batch && (!batch.position || batch.position.turn === event.data.turn)) {
+      // The claimed recalls may have been the only input to the proposed step.
+      // Carry a normally closed batch in memory until the driver starts another turn or becomes idle.
+      if (finished && owns(agent)) batch.position = undefined
+      else admittedRecalls.delete(agent)
+    }
     const guarded = protectedView.get(agent)
     if (guarded?.attempt?.turn !== event.data.turn) return
-    if (guarded.presented && (event.data.reason.kind === 'completed' || event.data.reason.kind === 'max-tokens')) {
+    if (guarded.presented && finished) {
       protectedView.delete(agent)
     } else {
       guarded.attempt = undefined
@@ -275,12 +301,20 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
     const decision = await next()
     if (decision.kind !== 'enter') return decision
     const admitted = decision.messages.filter((message) => message.source.kind !== recallSourceKind)
+    const previous = admittedRecalls.get(agent)
     if (owns(agent) && !signal.aborted) {
       const references = decision.messages.flatMap((message) => {
         const reference = pendingReference(message, agent.session)
         return reference && messages.some(({ id }) => id === message.id) ? [reference] : []
       })
-      if (references.length) admittedRecalls.set(agent, { turn, step, references })
+      if (previous && !previous.position) references.push(...previous.references)
+      if (references.length) {
+        const session = sessionKeyFromHeader(agent.session.header, agent.session.inheritedEventCount)
+        const merged = mergeSourceSpans(session, references).map((span) => ({ session, span }))
+        admittedRecalls.set(agent, { position: { turn, step }, references: merged })
+      }
+    } else if (previous && !previous.position) {
+      admittedRecalls.delete(agent)
     }
     claimed.delete(agent)
     return admitted.length === decision.messages.length ? decision : { ...decision, messages: admitted }
@@ -289,9 +323,13 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
   // requested anyway can apply it, including an ordinary tool continuation.
   ctx.on('agent/request', async ({ agent, signal, turn, step }, next) => {
     const config = await next()
-    if (!owns(agent) || signal.aborted) return config
     const admitted = admittedRecalls.get(agent)
-    if (admitted?.turn === turn && admitted.step === step) {
+    const consumesBatch = admitted?.position?.turn === turn && admitted.position.step === step
+    if (!owns(agent) || signal.aborted) {
+      if (consumesBatch) admittedRecalls.delete(agent)
+      return config
+    }
+    if (consumesBatch) {
       for (const reference of admitted.references) {
         try {
           const prepared = await inspect(ctx, agent, reference)
@@ -331,12 +369,7 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
       const uncovered = subtractSourceSpans(reference, [...prepared.visible, ...pending(agent)]) ?? []
       if (uncovered.length === 0) return { kind: 'success', text: `Pending recall for ${formatRecallSpan(span)}.` }
       for (const span of uncovered) {
-        agent.inject(
-          createUserMessage({
-            source: { kind: recallSourceKind, form: 'recall', reference: { session: reference.session, span } },
-            content: [],
-          })
-        )
+        queueRecall(agent, { session: reference.session, span })
       }
       return { kind: 'success', text: `Queued recall for ${uncovered.map(formatRecallSpan).join(', ')}.` }
     }
