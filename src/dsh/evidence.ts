@@ -1,10 +1,11 @@
 import type {} from '@deepseek-ai/dsh-compaction'
 import { deriveEventMessage, SESSION_FORMAT_VERSION, SessionLogOffset, SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { handoffModel, handoffProvider, parseHandoffManifest, verifyHandoff, type HandoffSource } from '../compaction/handoff'
-import { extractTextBlocks } from '../recovery/evidence'
+import { extractTextBlocks, historyToolName } from '../recovery/evidence'
 import { readRecallEvent } from '../recovery/recall'
 import { applyEvent, initSnapshot, type SessionSnapshot } from '../session/projection'
 import { getLoggedMessage } from '../session/session-log'
+import type { SourceSpan } from '../session/sources'
 import { readToolReplacement } from './tool-replacement'
 
 type Original = SessionEvent<'user/message' | 'assistant/message' | 'tool/result' | 'system/message' | 'developer/message'>
@@ -26,6 +27,19 @@ interface CheckpointReplay {
 }
 
 const checkpointReplays = new WeakMap<Session, CheckpointReplay>()
+
+function evidenceReader(session: Session, signal?: AbortSignal): EventReader {
+  const reads = new Map<number, Promise<SessionEvent | undefined>>()
+  return (seq) => {
+    signal?.throwIfAborted()
+    if (seq < session.inheritedEventCount) return Promise.resolve(undefined)
+    const cached = reads.get(seq)
+    if (cached) return cached
+    const pending = readRecallEvent(session, seq)
+    reads.set(seq, pending)
+    return pending
+  }
+}
 
 function matchesSurface(session: Session, seqs: readonly number[]): boolean {
   const { nodes } = session.surface
@@ -112,7 +126,7 @@ async function checkpointRecord(session: Session, event: Checkpoint, read: Event
   )
     return undefined
   const manifest = parseHandoffManifest(rawOutput)
-  if (manifest) return { shadowed, text: text.text, rawOutput }
+  if (manifest) return { shadowed, text: text.text, rawOutput, manifest }
 }
 
 async function originalResult(session: Session, read: EventReader, current: ToolResult): Promise<ToolResult | undefined> {
@@ -249,7 +263,11 @@ async function extractSources(
           return undefined
         pending.delete(id)
         if (pending.size === 0 && !(await hasClosedToolStep(session, event))) return undefined
-        sources.push(...extractTextBlocks(message, { seq: event.seq, turn, role: 'tool', toolName: call.data.name, isError: message.isError }))
+        // A retrieval is a new transport for an older source. Do not reindex
+        // its body as another original or quote it through a checkpoint.
+        if (call.data.name !== historyToolName) {
+          sources.push(...extractTextBlocks(message, { seq: event.seq, turn, role: 'tool', toolName: call.data.name, isError: message.isError }))
+        }
         break
       }
     }
@@ -273,13 +291,9 @@ async function expandOriginals(
       if (!original) return undefined
       events.push(original)
     } else if (event?.type === 'user/message' && event.surfaceOp !== 'append') {
-      const checkpoint = await checkpointRecord(session, event, read, signal)
-      if (!checkpoint) return undefined
-      const originals = await expandOriginals(session, checkpoint.shadowed, read, signal, depth + 1)
-      if (!originals) return undefined
-      const sources = await extractSources(session, originals, read, signal)
-      if (!sources || !verifyHandoff(checkpoint.text, checkpoint.rawOutput, sources)) return undefined
-      for (const original of originals) events.push(original)
+      const expanded = await expandCheckpoint(session, event, read, signal, depth + 1)
+      if (!expanded) return undefined
+      for (const original of expanded.originals) events.push(original)
     } else if (
       event?.surfaceOp === 'append' &&
       (event.type === 'user/message' || event.type === 'assistant/message' || event.type === 'system/message' || event.type === 'developer/message')
@@ -288,6 +302,50 @@ async function expandOriginals(
     } else return undefined
   }
   if (!events.some((event, index) => index > 0 && event.seq <= events[index - 1].seq)) return events
+}
+
+async function expandCheckpoint(
+  session: Session,
+  event: Checkpoint,
+  read: EventReader,
+  signal: AbortSignal | undefined,
+  depth: number,
+  target?: Pick<SourceSpan, 'seq' | 'block'>
+) {
+  const checkpoint = await checkpointRecord(session, event, read, signal)
+  if (!checkpoint || (target && !checkpoint.manifest.sources.some(({ role, seq, block }) => role === 'tool' && seq === target.seq && block === target.block))) {
+    return undefined
+  }
+  const originals = await expandOriginals(session, checkpoint.shadowed, read, signal, depth)
+  if (!originals) return undefined
+  const sources = await extractSources(session, originals, read, signal)
+  if (sources && verifyHandoff(checkpoint.text, checkpoint.rawOutput, sources)) return { originals, sources }
+}
+
+/** Rebuild one currently visible checkpoint. A target filters by original tool position. */
+export async function readCheckpointEvidence(
+  session: Session,
+  seq: number,
+  signal?: AbortSignal,
+  target?: Pick<SourceSpan, 'seq' | 'block'>
+): Promise<readonly HandoffSource[] | undefined> {
+  if (
+    signal?.aborted ||
+    session.header.version !== SESSION_FORMAT_VERSION ||
+    session.surface.contentGeneration !== session.surface.replaceGeneration ||
+    !matchesSurface(session, [seq])
+  )
+    return undefined
+  const { contentGeneration } = session.surface
+  const read = evidenceReader(session, signal)
+  try {
+    const event = await read(seq)
+    if (event?.type !== 'user/message' || event.data.source.kind !== 'compact-checkpoint') return undefined
+    const expanded = await expandCheckpoint(session, event, read, signal, 1, target)
+    if (!signal?.aborted && session.surface.contentGeneration === contentGeneration && matchesSurface(session, [seq])) return expanded?.sources
+  } catch {
+    // An incomplete checkpoint does not authorize historical retrieval.
+  }
 }
 
 /** Read trusted original text in the order of a contiguous current surface range. */
@@ -303,16 +361,7 @@ export async function extractEvidence(session: Session, seqs: readonly number[],
   )
     return undefined
   const { contentGeneration } = session.surface
-  const reads = new Map<number, Promise<SessionEvent | undefined>>()
-  const read: EventReader = (seq) => {
-    signal?.throwIfAborted()
-    if (seq < session.inheritedEventCount) return Promise.resolve(undefined)
-    const cached = reads.get(seq)
-    if (cached) return cached
-    const pending = readRecallEvent(session, seq)
-    reads.set(seq, pending)
-    return pending
-  }
+  const read = evidenceReader(session, signal)
   try {
     const events = await expandOriginals(session, selection, read, signal)
     if (!events) return undefined
