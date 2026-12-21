@@ -20,6 +20,7 @@ import {
   type RecallPrice,
 } from './recall-budget'
 import { inspectRecall } from './automatic-recall-position'
+import { measureRecallSystem } from './automatic-recall-system'
 import { extendAutomaticRecall, extendRecall, recallDifference, recallMessage, withRecallWrite, type RecallWrite } from './automatic-recall-render'
 import { readToolReplacement, replaceToolResults } from './tool-replacement'
 
@@ -531,6 +532,7 @@ export function createRecallHandler(
       generation === session.surface.contentGeneration
     const autoCurrent = () => current() && currentAutomatic(agent, staged)
     const tools = staged?.position.tools
+    const estimateSystem = () => (staged ? measureRecallSystem(agent, signal) : undefined)
     let route = await resolveRecallBudget(agent, signal, config)
     if (!current()) return
     const manualWrites = new Map<number, RecallWrite>()
@@ -548,7 +550,7 @@ export function createRecallHandler(
         const write = ranges?.length ? await extendRecall(agent, prepared, ranges, prior) : undefined
         if (!write || !current()) continue
         const changes = withRecallWrite(manualWrites, write)
-        const assessment = assessRecallBudget(agent, route, [...changes.values()], manual?.position?.input, tools)
+        const assessment = assessRecallBudget(agent, route, [...changes.values()], manual?.position?.input, tools, estimateSystem())
         if (assessment.kind === 'fits') manualWrites.set(prepared.current.seq, write)
         else budgetIssues.set(agent, missing(reference, assessment.reason).text)
       }
@@ -629,7 +631,7 @@ export function createRecallHandler(
           issues.push({ span: reference.span, text: missing(reference, 'The tool position changed before the combined replacement.').text })
         }
       }
-      const assessment = assessRecallBudget(agent, route, [...manualWrites.values()], manual?.position?.input, tools)
+      const assessment = assessRecallBudget(agent, route, [...manualWrites.values()], manual?.position?.input, tools, estimateSystem())
       if (manual && current() && manualWrites.size > 0) {
         if (assessment.kind === 'fits') commit(manualWrites)
         else budgetIssues.set(agent, missing(manual.references[0], assessment.reason).text)

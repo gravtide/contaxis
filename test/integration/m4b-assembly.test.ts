@@ -1,5 +1,5 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage, type ToolSchema, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createSystemMessage, createUserMessage, type ToolSchema, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { SessionSeq } from '@deepseek-ai/dsh-session'
@@ -257,6 +257,44 @@ it.each(['before-slice', 'after-slice', 'manual-over-window'] as const)('uses ca
     if (pressure !== 'manual-over-window') expect(content).toContain(Array.from(text).slice(span.start, manualEnd).join(''))
     expect(await results(agent)).toHaveLength(before + (pressure === 'manual-over-window' ? 0 : 1))
     expect((await agent.session.readEvents()).some(({ type }) => type === 'compaction/summary')).toBe(false)
+  }, composition)
+})
+
+it('prices a newly assembled system section without rerunning its provider or charging it again after admission', async () => {
+  await withCapacityFixture(async (fixture) => {
+    const { ctx, model } = fixture
+    const { agent, original, span } = await readSource(fixture, 'assembly-system-growth')
+    const { replacement } = await duplicate(model, agent, original.seq)
+    const prior = model.requests.at(-1)!
+    const systemText = 'Preserve the tool identity in the report and check adjacent record numbers. '.repeat(30).trim()
+    const provider = vi.fn(() => systemText)
+    const removeVariable = ctx.systemPrompt.variable('recall_budget_fixture', provider)
+    const removeSection = ctx.systemPrompt.section({ name: 'recall-budget-fixture', order: 10_000, text: '{{recall_budget_fixture}}' })
+    const window = prior.estimatedInputTokens + estimateMessage(createSystemMessage(systemText)) + 120
+    model.setRoute('fixture', { contextWindow: window, maxInputTokens: window })
+    const count = (await results(agent)).length
+    activate(agent, [{ ...span, end: span.start + 1450 }])
+    try {
+      await send(agent, prompt)
+      expect(provider).toHaveBeenCalledTimes(1)
+      const first = model.requests.at(-1)!
+      expect(first.messages.some(({ role, content }) => role === 'system' && evidence(content).includes(systemText))).toBe(true)
+      expect(first.estimatedInputTokens).toBeLessThanOrEqual(window)
+      expect(first.outcome).toBe('answer')
+      expect(first.messages.find(({ id }) => id === original.data.message.id)).toEqual(replacement.data.message)
+      expect(await results(agent)).toHaveLength(count)
+      expect((await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.text).toContain('Automatic recall needs')
+
+      const expanded = first.estimatedInputTokens + 510
+      model.setRoute('fixture', { contextWindow: expanded, maxInputTokens: expanded })
+      await send(agent, prompt)
+      expect(provider).toHaveBeenCalledTimes(2)
+      expect(model.requests.at(-1)?.outcome).toBe('answer')
+      expect(await results(agent)).toHaveLength(count + 1)
+    } finally {
+      removeSection()
+      removeVariable()
+    }
   }, composition)
 })
 

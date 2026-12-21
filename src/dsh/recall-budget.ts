@@ -1,6 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { LlmCallConfig, ToolResultMessage, ToolSchema, UserMessage } from '@deepseek-ai/dsh-llm'
 import { isTokenCount } from '../context/budget'
+import { measureRecallSystem } from './automatic-recall-system'
 import { capacityHeader, measureCapacityBudget, resolveCapacityRoute, sameRoute, type CapacityBudget, type CapacityRoute } from './capacity-budget'
 
 export interface RecallPrice {
@@ -101,9 +102,10 @@ export async function measureAutomaticRecallBudget(
   signal: AbortSignal,
   route: RecallBudget,
   admitted: readonly UserMessage[],
-  tools?: readonly ToolSchema[],
-  systemRebuildTokens?: number
+  tools?: readonly ToolSchema[]
 ) {
+  const systemRebuildTokens = measureRecallSystem(agent, signal)
+  if (systemRebuildTokens === undefined) return undefined
   return measureCapacityBudget({ agent, signal, admitted, tools, systemRebuildTokens, target: route.config }, route)
 }
 
