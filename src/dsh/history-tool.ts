@@ -257,6 +257,7 @@ export function registerHistoryTool(ctx: Context, canManage: (agent: Agent) => b
 
   const tool: ToolDefinition = {
     name: historyToolName,
+    host: 'independent',
     description:
       'Read an original historical tool result referenced by a Contaxis checkpoint in this conversation. Supply its event, block, and half-open Unicode code point range. Results may specify the next missing range.',
     parameters: {
