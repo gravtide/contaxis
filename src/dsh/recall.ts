@@ -26,7 +26,7 @@ type Original = NonNullable<Awaited<ReturnType<typeof readRecallOriginal>>>
 
 type Inspection =
   | { kind: 'visible'; seq: number; presented: boolean }
-  | { kind: 'missing'; reason: string; gaps?: readonly SourceSpan[] }
+  | { kind: 'missing'; reason: string; gaps?: readonly SourceSpan[]; retired?: boolean }
   | {
       kind: 'replace'
       generation: number
@@ -126,6 +126,7 @@ async function inspect(ctx: Context, agent: Agent, reference: ScopedSourceSpan):
     const original = await readRecallOriginal(session, reference)
     return {
       kind: 'missing',
+      retired: Boolean(original),
       reason: original
         ? 'The original is in the log, but there is no verified replacement position for it in the model view.'
         : 'The exact original tool result could not be verified in this session log.',
@@ -212,7 +213,15 @@ export interface RecallCapacityDemand {
 type RecallCapacityPreview = (agent: Agent, recallTokens: number, protectedSeqs: readonly number[], signal: AbortSignal) => Promise<boolean>
 
 /** Install a preset-local recall adapter and return the handler for its Contaxis command branch. */
-export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => boolean, canFitRecall?: RecallCapacityPreview) {
+export function createRecallHandler(
+  ctx: Context,
+  canManage: (agent: Agent) => boolean,
+  options: {
+    canFitRecall?: RecallCapacityPreview
+    locateHistory?(agent: Agent, span: SourceSpan, signal: AbortSignal): Promise<CommandResult | undefined> | undefined
+  } = {}
+) {
+  const { canFitRecall, locateHistory } = options
   const commands = new WeakMap<Agent, Promise<CommandResult>>()
   const claimed = new WeakMap<Agent, UserMessage[]>()
   const admittedRecalls = new WeakMap<Agent, { position?: { turn: number; step: number; input: readonly UserMessage[] }; references: ScopedSourceSpan[] }>()
@@ -432,7 +441,14 @@ export function createRecallHandler(ctx: Context, canManage: (agent: Agent) => b
       if (!owns(agent) || signal.aborted) return missing(reference, 'Recall is no longer active.')
       const prepared = await inspect(ctx, agent, reference)
       if (!owns(agent) || signal.aborted) return missing(reference, 'Recall is no longer active.')
-      if (prepared.kind === 'missing') return missing(reference, prepared.reason, prepared.gaps)
+      if (prepared.kind === 'missing') {
+        if (prepared.retired && locateHistory) {
+          const result = await locateHistory(agent, span, signal)
+          if (!owns(agent) || signal.aborted) return missing(reference, 'Recall is no longer active.')
+          if (result) return result
+        }
+        return missing(reference, prepared.reason, prepared.gaps)
+      }
       if (prepared.kind === 'visible') {
         protect(agent, span.seq, prepared.seq)
         const receipt = prepared.presented ? ' Presentation was confirmed.' : ' Presentation is unconfirmed.'

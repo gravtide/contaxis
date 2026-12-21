@@ -91,7 +91,7 @@ it('delegates other provider errors unchanged, and suppresses recovery after can
     model.enqueue(agent, {
       outcome: 'answer',
       async beforeReply() {
-        throw new LlmError('Fixture route failed', 'FIXTURE_ROUTE')
+        throw new LlmError('Fixture route failed', 'INVALID_REQUEST')
       },
     })
     await send(agent, 'This failure goes to the existing error handlers.')
@@ -102,7 +102,7 @@ it('delegates other provider errors unchanged, and suppresses recovery after can
       },
     })
     await send(agent, 'Cancel before the terminal overflow is handled.')
-    expect(observed).toEqual(['FIXTURE_ROUTE'])
+    expect(observed).toEqual(['INVALID_REQUEST'])
     const events = await agent.session.readEvents()
     expect(events.filter(({ type }) => type === 'compaction/summary')).toEqual([])
     expect(events.at(-1)).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'aborted' } } })

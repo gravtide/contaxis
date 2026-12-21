@@ -7,6 +7,8 @@ import { createLocalManagement } from './local-management'
 import type { ContaxisObserver } from './observer'
 import { localManagementAccess, type LocalManagementStatus } from './ownership'
 import { createRecallHandler, inspectRecallRanges } from './recall'
+import { historyToolName } from '../recovery/evidence'
+import type { registerHistoryTool } from './history-tool'
 
 export const name = 'contaxis-preset'
 export const inject = ['contaxisHost', 'commands']
@@ -67,11 +69,12 @@ function formatInspect(view: ReadView): string {
   return [`Visible nodes ${nodes.length} of ${snapshot.visible.length} at revision ${snapshot.revision}.`, ...rows].join('\n')
 }
 
-async function installCapacityRequestTool(ctx: Context, canManage: (agent: Agent) => boolean) {
-  const api = await import('@deepseek-ai/dsh-tools').catch(() => undefined)
-  if (!api) return undefined
+async function installCapacityTools(ctx: Context, canManage: (agent: Agent) => boolean) {
+  const modules = await Promise.all([import('@deepseek-ai/dsh-tools'), import('./history-tool')]).catch(() => undefined)
+  if (!modules) return undefined
+  const [api, history] = modules
   const requested = new WeakSet<Agent>()
-  const installed = new Map<Agent, () => void>()
+  const installed = new Map<Agent, { dispose(): Promise<void>; history?: ReturnType<typeof registerHistoryTool> }>()
   const name = 'contaxis_request_compaction'
   const tool = api.defineTool({
     name,
@@ -90,44 +93,67 @@ async function installCapacityRequestTool(ctx: Context, canManage: (agent: Agent
     },
   })
 
-  function release(agent: Agent) {
-    installed.get(agent)?.()
+  async function release(agent: Agent) {
+    const binding = installed.get(agent)
     installed.delete(agent)
     requested.delete(agent)
+    await binding?.dispose()
   }
 
-  function register(agent: Agent) {
+  async function register(agent: Agent) {
     if (!canManage(agent)) {
-      release(agent)
+      await release(agent)
       return
     }
-    if (installed.has(agent)) return
+    if (installed.has(agent) || !agent.ctx.get('tools')) return
+    const binding: NonNullable<ReturnType<typeof installed.get>> = { dispose: async () => {} }
+    installed.set(agent, binding)
+    const fiber = agent.ctx.plugin({
+      name: 'contaxis-capacity-tools',
+      apply(scope) {
+        if (!canManage(agent)) return
+        const tools = scope.get('tools')
+        if (!tools) return
+        const available = (subject: Agent) => subject === agent && canManage(agent) && installed.get(agent) === binding
+        if (!tools.get(name, agent)) tools.register(tool)
+        if (!tools.get(historyToolName, agent)) binding.history = history.registerHistoryTool(scope, available)
+      },
+    })
+    binding.dispose = fiber.dispose
     try {
-      const tools = agent.ctx.get('tools')
-      if (!tools || tools.get(name, agent)) return
-      installed.set(agent, tools.register(tool))
+      await fiber
     } catch {
-      // An unavailable tool registry leaves the ordinary Agent unchanged.
+      // An unavailable or conflicting registry leaves the ordinary Agent unchanged.
+      if (installed.get(agent) === binding) await release(agent)
     }
   }
 
-  ctx.on('agent/created', ({ agent }) => {
-    register(agent)
+  ctx.on('agent/created', async ({ agent }) => {
+    await register(agent)
+    return undefined
   })
-  ctx.effect(() => ctx[Context.root].on('agent/disposed', ({ agent }) => release(agent)))
+  ctx.effect(() =>
+    ctx[Context.root].on('agent/disposed', ({ agent }) => {
+      void release(agent)
+    })
+  )
   ctx.effect(() =>
     ctx[Context.root].on('session/event', (session, event) => {
       const agent = ctx.get('agents')?.get(session.id)
       if (agent?.session !== session) return
-      if (event.type === 'agent-preset/selected') register(agent)
+      if (event.type === 'agent-preset/selected') void register(agent)
       if (event.type === 'step/start') requested.delete(agent)
     })
   )
-  ctx.effect(() => () => {
-    for (const agent of installed.keys()) release(agent)
+  ctx.effect(() => async () => {
+    await Promise.allSettled([...installed.keys()].map(release))
   })
-  for (const agent of ctx.get('agents')?.list() ?? []) register(agent)
-  return (agent: Agent) => requested.has(agent)
+  for (const agent of ctx.get('agents')?.list() ?? []) await register(agent)
+  return {
+    requested: (agent: Agent) => requested.has(agent),
+    history: (agent: Agent) => installed.get(agent)?.history,
+    describe: history.formatHistoryRecall,
+  }
 }
 
 export async function apply(ctx: Context, config: PresetConfig = {}): Promise<void> {
@@ -139,7 +165,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
   const canManage = (agent: Agent) => accessFor(agent).status === 'ready'
   let manage: ReturnType<typeof createLocalManagement> | undefined
   let capacity: ReturnType<typeof import('./capacity').createCapacityManagement> | undefined
-  let reviewRequested: Awaited<ReturnType<typeof installCapacityRequestTool>>
+  let capacityTools: Awaited<ReturnType<typeof installCapacityTools>>
   ctx.effect(() => preset.dispose)
   ctx.on('agent/pre-step', async ({ agent, turn, step, signal, messages, modelSelection }, next) => {
     const decision = await next()
@@ -154,19 +180,33 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
     await capacity?.onStep(agent, { turn, step, admitted: decision.messages, target: modelSelection }, signal)
     return decision
   })
-  const recall = enabled ? createRecallHandler(ctx, canManage) : undefined
+  const recall = enabled
+    ? createRecallHandler(ctx, canManage, {
+        ...(capacityEnabled && {
+          canFitRecall: (agent, tokens, seqs, signal) => capacity?.canFitRecall(agent, tokens, seqs, signal) ?? Promise.resolve(false),
+          async locateHistory(agent, span, signal) {
+            if (!capacityTools) return undefined
+            const location = await capacityTools.history(agent)?.locate(agent, span, signal)
+            if (location) return { kind: location.missing.length ? 'error' : 'success', text: capacityTools.describe(location) }
+          },
+        }),
+      })
+    : undefined
   if (recall) manage = createLocalManagement(ctx, (agent) => canManage(agent) && !recall.protects(agent), canManage)
   if (capacityEnabled && manage && recall) {
     const local = manage
-    const modules = await Promise.all([import('./capacity'), import('./engine')]).catch(() => undefined)
+    const modules = await Promise.all([import('./capacity'), import('./engine'), import('./paging')]).catch(() => undefined)
     if (modules) {
-      const [{ createCapacityManagement }, { default: engine }] = modules
+      const [{ createCapacityManagement }, { default: engine }, { createFirstResultPager }] = modules
+      const pageFirstResults = await createFirstResultPager(ctx)
       capacity = createCapacityManagement(ctx, {
         engine,
-        protects: (agent, input) => recall.protects(agent) || local.protects(agent, input),
-        retainedReadSeqs: local.retainedReadSeqs,
+        protects: (agent, input) => local.protects(agent, input) || recall.lockedSeqs(agent) === undefined,
+        recallPlan: recall.recallPlan,
+        retainedReadSeqs: (agent) => [...local.retainedReadSeqs(agent), ...(recall.lockedSeqs(agent) ?? [])],
+        pageFirstResults,
       })
-      reviewRequested = await installCapacityRequestTool(ctx, (agent) => accessFor(agent).engine instanceof engine)
+      capacityTools = await installCapacityTools(ctx, (agent) => accessFor(agent).engine instanceof engine)
     }
   }
   ctx.commands.register({
@@ -185,7 +225,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
     },
     recordInput: false,
     async handler(invocation): Promise<CommandResult> {
-      const { agent, rawInput } = invocation
+      const { agent, rawInput, signal } = invocation
       const action = rawInput.trim()
       if (capacityEnabled && /^compact(?:\s|$)/u.test(action)) {
         if (action !== 'compact') return { kind: 'error', text: 'Usage: /contaxis compact (no arguments)' }
@@ -208,13 +248,17 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
         const issue = recall?.lastIssue(agent)
         const rows = [status]
         if (capacityEnabled) rows.push(capacity?.status(agent) ?? 'Capacity management blocked: controlled engine unavailable.')
-        if (reviewRequested?.(agent)) rows.push('Capacity review requested for the next normal step.')
+        if (capacityTools?.requested(agent)) rows.push('Capacity review requested for the next normal step.')
         if (issue) rows.push('Recall blocked: ' + issue)
         return { kind: 'success', text: rows.join('\n') }
       }
       const text = formatInspect(view)
       const ranges = recall && canManage(agent) && view.snapshot ? await inspectRecallRanges(ctx, agent, view.snapshot) : []
-      return { kind: 'success', text: [text, ...ranges].join('\n') }
+      const tools = capacityTools
+      const history = await tools?.history(agent)?.inspect(agent, signal)
+      const historicalRanges =
+        tools && history ? history.slice(0, 3).map((location) => tools.describe({ ...location, missing: location.missing.slice(0, 3) })) : []
+      return { kind: 'success', text: [text, ...ranges, ...historicalRanges].join('\n') }
     },
   })
 }
