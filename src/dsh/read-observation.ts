@@ -213,6 +213,11 @@ export function createReadObserver(bindingFor: (agent: Agent) => ReadBinding | u
     }
   }
 
+  function recordsFor(agent: Agent): readonly ReadObservation[] | undefined {
+    const state = sessions.get(agent.session)
+    if (active && state?.agent === agent && sameBinding(state.binding, bindingOf(agent))) return state.records
+  }
+
   function liveExecution(exec: Readonly<ToolExecution>) {
     const { agent } = exec
     if (!active || !agent || exec.name !== 'read' || exec.parent || exec.rootCallId !== exec.callId || exec.host) return undefined
@@ -374,9 +379,11 @@ export function createReadObserver(bindingFor: (agent: Agent) => ReadBinding | u
     },
 
     read(agent: Agent): readonly ReadObservation[] {
-      const state = sessions.get(agent.session)
-      if (!active || state?.agent !== agent || !sameBinding(state.binding, bindingOf(agent))) return []
-      return state.records.slice()
+      return recordsFor(agent)?.slice() ?? []
+    },
+
+    latest(agent: Agent): ReadObservation | undefined {
+      return recordsFor(agent)?.at(-1)
     },
 
     currentWriteEpoch(agent: Agent): number | undefined {
