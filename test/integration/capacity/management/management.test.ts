@@ -78,6 +78,7 @@ it('runs /compact through the production engine and retains the command identity
     await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
     const result = await ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
     expect(result?.result.kind).toBe('success')
+    expect(result?.result.text).toMatch(/^Contaxis: Compacted \d+ history items \(~\d+ tokens\)\.$/u)
     const events = await agent.session.readEvents()
     const start = events.find(({ type }) => type === 'compaction/start')
     assert.ok(start?.type === 'compaction/start')

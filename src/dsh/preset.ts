@@ -1,6 +1,6 @@
 import { Context, type Plugin } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { CommandResult } from '@deepseek-ai/dsh-commands'
+import { CommandDefinitionId, type CommandInvocation, type CommandResult } from '@deepseek-ai/dsh-commands'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { z } from 'zod'
 import { activeMemoryReasons, type MemoryEntry } from '../memory/obligations'
@@ -315,4 +315,35 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
         return branded(await recallCommand(invocation))
       },
     })
+  if (capacityEnabled) {
+    const active = new Set<Promise<CommandResult>>()
+    const compact = async (invocation: CommandInvocation): Promise<CommandResult> => {
+      if (invocation.rawInput.trim().length > 0) return branded({ kind: 'error', text: '/compact does not take arguments.' })
+      const result = capacity ? await capacity.compact(invocation) : undefined
+      return branded(result ?? { kind: 'error', text: 'Capacity management is unavailable in this preset.' })
+    }
+    ctx.effect(function* () {
+      // Yield drain before registration: composite teardown is LIFO, so no new
+      // invocation can enter while already-started handlers quiesce.
+      yield async () => {
+        await Promise.allSettled(active)
+      }
+      yield ctx.commands.register({
+        name: 'compact',
+        definitionId: CommandDefinitionId('@deepseek-ai/dsh-command-compact'),
+        description: 'Compact older conversation history',
+        handler(invocation): Promise<CommandResult> {
+          const operation = compact(invocation)
+          active.add(operation)
+          const retire = (): void => {
+            active.delete(operation)
+          }
+          // Both branches retire without rethrowing, so the derived observer promise
+          // cannot become an unhandled mirror of an expected handler rejection.
+          void operation.then(retire, retire)
+          return operation
+        },
+      })
+    }, 'contaxis compact lifecycle')
+  }
 }

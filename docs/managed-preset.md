@@ -28,7 +28,7 @@ Contaxis Managed 沿用 Standard 的系统提示、工具和平台设置，由 `
 | `localManagement`    | 精简重复读取结果，按需补回原文                               |
 | `capacityManagement` | 评估上下文容量，生成交接记录和检查点。依赖 `localManagement` |
 
-会话空闲时可通过 `/compact` 请求压缩。Agent 可调用 `contaxis_request_compaction` 请求在下一步评估容量。是否执行压缩取决于当前预算、原文保护要求及工具调用的完整性。
+会话空闲时可通过 `/compact` 请求压缩（受管预设中该命令由 Contaxis 提供，输出同样以 `Contaxis: ` 开头）。Agent 可调用 `contaxis_request_compaction` 请求在下一步评估容量。是否执行压缩取决于当前预算、原文保护要求及工具调用的完整性。
 
 ## 回查工具输出
 

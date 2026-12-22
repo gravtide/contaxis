@@ -38,19 +38,16 @@ async function compose(ctx, root, workspace, questionDirectory) {
   const questionPlugins = []
   const compactionPlugins = [{ id: 'engine', name: 'dsh-contaxis/engine', config: { auto: false } }]
   if (questionDirectory) {
-    const [storage, json, domain, questions, compact] = await Promise.all([
+    const [storage, json, domain, questions] = await Promise.all([
       import('@deepseek-ai/dsh-storage'),
       import('@deepseek-ai/dsh-storage-json'),
       import('@deepseek-ai/dsh-storage-domain'),
       import('@deepseek-ai/dsh-user-questions'),
-      import('@deepseek-ai/dsh-command-compact'),
     ])
     await ctx.plugin(storage.default)
     await ctx.plugin(json, { root: join(questionDirectory, 'question-storage') })
     await ctx.plugin(domain, { backend: 'json' })
     await ctx.plugin(questions.default)
-    ctx.loader.builtins['smoke-compact'] = compact
-    compactionPlugins.push({ id: 'compact', name: 'cordis:smoke-compact' })
     questionPlugins.push({ id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user', config: { mode: 'timed', timeout: 1 } })
   }
   const unregister = await ctx.agentPresets.register({

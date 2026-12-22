@@ -99,7 +99,7 @@ try {
     'The derived preset declaration must stay the verified rc.3 artifact'
   )
   assert.equal(readFileSync(BUNDLE_PATCH_PATH, 'utf8'), bundle, 'cordis.patch.yml must match the embedded sample and generator')
-  assert.equal(createHash('sha256').update(bundle, 'utf8').digest('hex'), '7982ada09b1f2d1f72bf80c14be0bced495442d2aa969eb33bbd4a81fd56dd05')
+  assert.equal(createHash('sha256').update(bundle, 'utf8').digest('hex'), '235423c3327c892acac97b2577d767eb6986e7590e0cd99d0e038afcba88773f')
   assert(!bundle.includes('workspace:'), 'The bundle patch must not contain workspace references')
   assert(!/(?:[A-Za-z]:[\\/]|\/(?:Users|home)\/)/u.test(bundle), 'The bundle patch must stay free of local absolute paths')
 
@@ -139,6 +139,7 @@ try {
   const expectedCompaction = expectedPlugins.find((row) => row.id === 'compaction')
   expectedCompaction.config = expectedCompaction.config.flatMap((row) => {
     if (row.id === 'compaction-basic') return [{ ...row, name: 'dsh-contaxis/engine', config: { auto: false } }]
+    if (row.id === 'command-compact') return []
     if (row.id === 'tool-result-pruner') return []
     return [row]
   })
@@ -155,12 +156,11 @@ try {
   assert.deepEqual(generatedCompaction.isolate, { compaction: true, toolResultPruner: true })
   assert.deepEqual(
     generatedCompaction.config.map((row) => row.id),
-    ['compaction-basic', 'command-compact']
+    ['compaction-basic']
   )
   const engine = generatedCompaction.config[0]
   assert.equal(engine.name, 'dsh-contaxis/engine')
   assert.deepEqual(engine.config, { auto: false })
-  assert.equal(generatedCompaction.config[1].name, '@deepseek-ai/dsh-command-compact')
 
   const rows = []
   walkRows(generatedDeclaration.config.plugins, (row) => rows.push(row))
@@ -172,6 +172,10 @@ try {
   )
   assert.equal(
     rows.some((row) => row.name === '@deepseek-ai/dsh-compaction-tool-result-pruner'),
+    false
+  )
+  assert.equal(
+    rows.some((row) => row.name === '@deepseek-ai/dsh-command-compact' || row.id === 'command-compact'),
     false
   )
   assert.equal(

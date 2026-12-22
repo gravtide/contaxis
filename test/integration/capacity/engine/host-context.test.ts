@@ -209,7 +209,7 @@ it('still declines when host context cannot be separated from the only reducible
     const before = [...agent.session.surface.nodes]
     const manual = await fixture.ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
     expect(manual?.result.kind).toBe('error')
-    expect(manual?.result.text).toContain('could not produce a useful summary')
+    expect(manual?.result.text).toContain('declined')
     expect((await agent.session.readEvents()).filter((event) => event.type === 'compaction/summary')).toEqual([])
     expect(agent.session.surface.nodes).toEqual(before)
 

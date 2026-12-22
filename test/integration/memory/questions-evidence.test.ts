@@ -309,6 +309,7 @@ it('replays an actual legacy checkpoint without reconstructing unobserved choice
       mode: 'legacy',
       composition: {
         engine: ContaxisEngine,
+        bindPresetPolicy: false,
         preset: { ...preset, apply: (...[ctx, config]: Parameters<typeof preset.apply>) => preset.apply(ctx, { ...config, capacityManagement: false }) },
       },
     }

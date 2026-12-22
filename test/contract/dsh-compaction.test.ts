@@ -2,9 +2,12 @@ import assert from 'node:assert/strict'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { builtinCommandName, resolveCommand } from '@deepseek-ai/dsh-commands/builtin'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, type GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { expect, it } from 'vitest'
+import ContaxisEngine from '../../src/dsh/engine/engine'
+import * as preset from '../../src/dsh/preset'
 import { capacityPresets, traceCapacityRequests, withCapacityFixture } from '../support/capacity-fixture'
 import { send } from '../support/dsh-fixture'
 
@@ -229,4 +232,22 @@ it('keeps an unrecoverable first overflow as a single failed attempt and resumes
     expect(original).toHaveLength(1)
     expect(model.requests[1].messages).toContainEqual(original[0].data)
   })
+})
+
+it('keeps the builtin compact identity when the managed preset provides /compact', async () => {
+  await withCapacityFixture(
+    async ({ ctx, create }) => {
+      const { agent } = await create('managed-compact-identity', capacityPresets.managed)
+      const descriptors = ctx.commands.list(agent)
+      const descriptor = descriptors.find(({ name }) => name === 'compact')
+      assert.ok(descriptor)
+      expect(descriptor.definitionId).toBe('@deepseek-ai/dsh-command-compact')
+      expect(builtinCommandName(descriptor)).toBe('compact')
+      expect(resolveCommand('压缩', descriptors)?.name).toBe('compact')
+      expect(resolveCommand('compact', descriptors)?.name).toBe('compact')
+      const usage = await ctx.commands.execute(agent, '/compact extra', [], new AbortController().signal)
+      expect(usage?.result).toMatchObject({ kind: 'error', text: 'Contaxis: /compact does not take arguments.' })
+    },
+    { engine: ContaxisEngine, preset }
+  )
 })

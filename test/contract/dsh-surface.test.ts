@@ -66,8 +66,7 @@ describe('DSH bundle contract', () => {
     expect(compaction?.isolate).toEqual({ compaction: true, toolResultPruner: true })
     const engine = (compaction?.config as readonly PresetRow[] | undefined)?.find((row) => row.id === 'compaction-basic')
     expect(engine).toMatchObject({ name: 'dsh-contaxis/engine', config: { auto: false } })
-    const compact = (compaction?.config as readonly PresetRow[] | undefined)?.find((row) => row.id === 'command-compact')
-    expect(compact?.name).toBe('@deepseek-ai/dsh-command-compact')
+    expect(all.some((row) => row.name === '@deepseek-ai/dsh-command-compact' || row.id === 'command-compact')).toBe(false)
     expect(plugins.at(-1)).toEqual({
       id: 'contaxis',
       name: 'dsh-contaxis/preset',

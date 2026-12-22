@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 export const DSH_VERSION = '0.3.0-rc.3'
 export const STANDARD_PATCH_SHA256 = 'c218f397bd59dc25064388c06e0940d21d6bf303bb8e2575c23eda283fbb6a2a'
 export const STANDARD_PATCH_BYTES = 7247
-export const MANAGED_PATCH_SHA256 = 'fda5f9458a4a3de2e58c56d34f6796a50c1085d24fec68356092997aaeb7bb04'
+export const MANAGED_PATCH_SHA256 = 'dbcd1004177b2c8d0329a6ca9c6cd90cc72a8470a40e93f4483ab6c04b47b194'
 export const PACKAGE_NAME = 'dsh-contaxis'
 export const HOST_ROW_ID = 'contaxis'
 export const PRESET_ID = 'contaxis-managed'
@@ -60,6 +60,13 @@ const PATCH_EDITS = [
     'compaction-basic row',
   ],
   [
+    `              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+`,
+    '',
+    'native command-compact row',
+  ],
+  [
     `              - id: tool-result-pruner
                 name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
@@ -88,6 +95,8 @@ const FORBIDDEN_FRAGMENTS = [
   '    - id: preset-standard',
   '        id: standard',
   "                name: '@deepseek-ai/dsh-compaction-basic'",
+  '              - id: command-compact',
+  "                name: '@deepseek-ai/dsh-command-compact'",
   '              - id: tool-result-pruner',
   "                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'",
 ]
@@ -139,9 +148,6 @@ function verifyManagedPatch(text, original) {
   }
   const isolation = ['            isolate:', '              compaction: true', '              toolResultPruner: true'].join('\n')
   if (!text.includes(isolation)) throw new ManagedPresetError('generated patch did not preserve the compaction isolation')
-  if (!text.includes("              - id: command-compact\n                name: '@deepseek-ai/dsh-command-compact'")) {
-    throw new ManagedPresetError('generated patch did not preserve /compact')
-  }
   if (jsLines(text).join('\n') !== jsLines(original).join('\n')) {
     throw new ManagedPresetError('generated patch changed a Loader expression line')
   }

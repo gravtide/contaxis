@@ -43,31 +43,19 @@ const body = (message) =>
     .join('\n')
 
 async function compose(ctx, root, workspace, mode) {
-  const [
-    host,
-    engine,
-    compact,
-    { default: Group },
-    { default: Questions },
-    { default: Storage },
-    json,
-    domain,
-    { default: LocalFs },
-    { default: WorkDir },
-    files,
-  ] = await Promise.all([
-    import('dsh-contaxis'),
-    import('dsh-contaxis/engine'),
-    import('@deepseek-ai/dsh-command-compact'),
-    import('@deepseek-ai/cordis-plugin-group'),
-    import('@deepseek-ai/dsh-user-questions'),
-    import('@deepseek-ai/dsh-storage'),
-    import('@deepseek-ai/dsh-storage-json'),
-    import('@deepseek-ai/dsh-storage-domain'),
-    import('@deepseek-ai/dsh-fs-local'),
-    import('@deepseek-ai/dsh-working-directory'),
-    import('@deepseek-ai/dsh-tool-fs'),
-  ])
+  const [host, engine, { default: Group }, { default: Questions }, { default: Storage }, json, domain, { default: LocalFs }, { default: WorkDir }, files] =
+    await Promise.all([
+      import('dsh-contaxis'),
+      import('dsh-contaxis/engine'),
+      import('@deepseek-ai/cordis-plugin-group'),
+      import('@deepseek-ai/dsh-user-questions'),
+      import('@deepseek-ai/dsh-storage'),
+      import('@deepseek-ai/dsh-storage-json'),
+      import('@deepseek-ai/dsh-storage-domain'),
+      import('@deepseek-ai/dsh-fs-local'),
+      import('@deepseek-ai/dsh-working-directory'),
+      import('@deepseek-ai/dsh-tool-fs'),
+    ])
   ctx.baseUrl = new URL('./package.json', import.meta.url).href
   await ctx.plugin(Storage)
   await ctx.plugin(json, { root: join(root, 'storage') })
@@ -87,7 +75,7 @@ async function compose(ctx, root, workspace, mode) {
     clearTimeout(timer)
     await waiter.dispose()
   }
-  Object.assign(ctx.loader.builtins, { 'memory-group': Group, 'memory-compact': compact })
+  Object.assign(ctx.loader.builtins, { 'memory-group': Group })
   const unregister = await ctx.agentPresets.register({
     id: presetId,
     plugins: [
@@ -97,10 +85,7 @@ async function compose(ctx, root, workspace, mode) {
         name: 'cordis:memory-group',
         group: true,
         isolate: { compaction: true, toolResultPruner: true },
-        config: [
-          { id: 'engine', name: 'dsh-contaxis/engine', config: { auto: false } },
-          { id: 'compact', name: 'cordis:memory-compact' },
-        ],
+        config: [{ id: 'engine', name: 'dsh-contaxis/engine', config: { auto: false } }],
       },
       { id: 'contaxis', name: 'dsh-contaxis/preset', config: { localManagement: true, capacityManagement: true } },
     ],

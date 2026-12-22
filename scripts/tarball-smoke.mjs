@@ -78,11 +78,14 @@ function verifyManagedDeclaration(patches) {
   assert.deepEqual(compaction.isolate, { compaction: true, toolResultPruner: true })
   assert.deepEqual(
     compaction.config.map((row) => row.id),
-    ['compaction-basic', 'command-compact']
+    ['compaction-basic']
   )
   assert.equal(compaction.config[0].name, manifest.name + '/engine')
   assert.deepEqual(compaction.config[0].config, { auto: false })
-  assert.equal(compaction.config[1].name, '@deepseek-ai/dsh-command-compact')
+  assert.equal(
+    all.some((row) => row.name === '@deepseek-ai/dsh-command-compact' || row.id === 'command-compact'),
+    false
+  )
   assert.deepEqual(plugins.at(-1), {
     id: 'contaxis',
     name: manifest.name + '/preset',

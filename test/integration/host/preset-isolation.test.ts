@@ -32,7 +32,7 @@ function managedPresetRevision(id: string, capacity: boolean): PresetDefinition 
         isolate: { compaction: true, toolResultPruner: true },
         config: [
           { id: 'engine', name: capacity ? 'cordis:capacity-engine' : 'cordis:capacity-basic', config: { auto: false } },
-          { id: 'compact', name: 'cordis:capacity-compact' },
+          ...(capacity ? [] : [{ id: 'compact', name: 'cordis:capacity-compact' }]),
         ],
       },
       {

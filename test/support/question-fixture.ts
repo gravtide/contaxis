@@ -79,7 +79,7 @@ export interface QuestionFixture extends ReadFixture {
 interface QuestionFixtureOptions {
   readonly mode?: 'legacy' | 'timed'
   readonly placement?: 'root' | 'preset'
-  readonly composition?: Pick<CapacityComposition, 'engine' | 'preset'>
+  readonly composition?: Pick<CapacityComposition, 'engine' | 'preset' | 'bindPresetPolicy'>
 }
 
 /** Boot the real capacity fixture with question UI responses and a separate temporary JSON store. */

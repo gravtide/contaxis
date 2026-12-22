@@ -21,11 +21,10 @@ function observationRows(batch) {
 }
 
 async function compose(ctx, root, workspace) {
-  const [host, preset, engine, compact, { default: Group }, { default: LocalFileSystem }, { default: WorkingDirectory }, toolFs] = await Promise.all([
+  const [host, preset, engine, { default: Group }, { default: LocalFileSystem }, { default: WorkingDirectory }, toolFs] = await Promise.all([
     import('dsh-contaxis'),
     import('dsh-contaxis/preset'),
     import('dsh-contaxis/engine'),
-    import('@deepseek-ai/dsh-command-compact'),
     import('@deepseek-ai/cordis-plugin-group'),
     import('@deepseek-ai/dsh-fs-local'),
     import('@deepseek-ai/dsh-working-directory'),
@@ -46,7 +45,7 @@ async function compose(ctx, root, workspace) {
     await waiter.dispose()
   }
 
-  Object.assign(ctx.loader.builtins, { 'smoke-group': Group, 'smoke-compact': compact })
+  Object.assign(ctx.loader.builtins, { 'smoke-group': Group })
   const unregister = await ctx.agentPresets.register({
     id: presetId,
     plugins: [
@@ -55,10 +54,7 @@ async function compose(ctx, root, workspace) {
         name: 'cordis:smoke-group',
         group: true,
         isolate: { compaction: true, toolResultPruner: true },
-        config: [
-          { id: 'engine', name: 'dsh-contaxis/engine', config: { auto: false } },
-          { id: 'compact', name: 'cordis:smoke-compact' },
-        ],
+        config: [{ id: 'engine', name: 'dsh-contaxis/engine', config: { auto: false } }],
       },
       { id: 'contaxis', name: 'dsh-contaxis/preset', config: { localManagement: true, capacityManagement: true } },
     ],
@@ -285,7 +281,6 @@ function runSmoke(tarball = new URL('../.cache/dsh-contaxis.tgz', import.meta.ur
     const hostPackages = new Set([
       ...Object.keys(packed.peerDependencies),
       '@deepseek-ai/cordis-plugin-group',
-      '@deepseek-ai/dsh-command-compact',
       '@deepseek-ai/dsh-fs-local',
       '@deepseek-ai/dsh-working-directory',
     ])

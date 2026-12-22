@@ -84,8 +84,6 @@
                 name: dsh-contaxis/engine
                 config:
                   auto: false
-              - id: command-compact
-                name: '@deepseek-ai/dsh-command-compact'
           - id: delegation
             name: cordis:group
             group: true

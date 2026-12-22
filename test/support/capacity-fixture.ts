@@ -34,14 +34,14 @@ export async function withCapacityFixture(run: (fixture: ReadFixture) => Promise
       'capacity-compact': compactCommand,
     })
 
-    const group = (engine: string, native: boolean): PresetDefinition['plugins'][number] => ({
+    const group = (engine: string, native: boolean, compact = true): PresetDefinition['plugins'][number] => ({
       id: 'compaction',
       name: 'cordis:capacity-group',
       group: true,
       isolate: { compaction: true, toolResultPruner: true },
       config: [
         { id: 'engine', name: engine, config: { auto: native } },
-        { id: 'compact', name: 'cordis:capacity-compact' },
+        ...(compact ? [{ id: 'compact', name: 'cordis:capacity-compact' }] : []),
         ...(native ? [{ id: 'pruner', name: 'cordis:capacity-pruner' }] : []),
       ],
     })
@@ -61,7 +61,7 @@ export async function withCapacityFixture(run: (fixture: ReadFixture) => Promise
       await ctx.agentPresets.register({
         id: capacityPresets.managed,
         plugins: [
-          group('cordis:capacity-engine', false),
+          group('cordis:capacity-engine', false, managed.bindPresetPolicy === false),
           ...additional,
           { id: 'contaxis', name: 'cordis:capacity-preset', config: { localManagement: true, capacityManagement: managed.bindPresetPolicy ?? true } },
         ],
