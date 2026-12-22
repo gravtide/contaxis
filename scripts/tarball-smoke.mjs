@@ -165,7 +165,7 @@ try {
   const packed = JSON.parse(readFileSync(join(layer.packageDir, 'package.json'), 'utf8'))
   assert.equal(packed.name, manifest.name)
   assert.equal(packed.version, manifest.version)
-  assert.equal(packed.engines.dsh, '0.3.0-rc.3')
+  assert.equal(packed.engines.dsh, manifest.engines.dsh)
   assert.equal(packed.main, './dist/index.js')
   assert.equal(packed.types, './dist/index.d.ts')
   assert.deepEqual(packed.exports, manifest.exports)

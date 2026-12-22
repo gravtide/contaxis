@@ -33,11 +33,14 @@ function rows(plugins: readonly PresetRow[]): PresetRow[] {
 }
 
 describe('DSH bundle contract', () => {
-  it('admits only the verified DSH host release', () => {
-    expect(manifest.engines.dsh).toBe('0.3.0-rc.3')
+  it('admits the supported DSH host range and rejects releases outside it', () => {
+    expect(manifest.engines.dsh).toBe('>=0.3.0-rc.1 <0.4.0')
     expect(getDshRuntimeVersion()).toBe(manifest.devDependencies['@deepseek-ai/dsh-app-boot'])
     expect(evaluatePluginCompatibility(manifest)).toBeUndefined()
-    for (const runtime of ['0.3.0-rc.2', '0.3.0-rc.4', '0.3.0', '0.4.0']) {
+    for (const runtime of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.4', '0.3.0']) {
+      expect(evaluatePluginCompatibility(manifest, {}, runtime)).toBeUndefined()
+    }
+    for (const runtime of ['0.3.0-rc.0', '0.4.0']) {
       expect(evaluatePluginCompatibility(manifest, {}, runtime)?.requirements['engines.dsh']).toBe(manifest.engines.dsh)
     }
   })

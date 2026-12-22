@@ -6,7 +6,7 @@ export default defineConfig({
   dts: true,
   format: 'esm',
   platform: 'node',
-  target: 'node24',
+  target: 'es2024',
   deps: { alwaysBundle: [/^zod(?:\/|$)/], neverBundle: [/^node:/, /^@deepseek-ai\//] },
   fixedExtension: false,
 })
