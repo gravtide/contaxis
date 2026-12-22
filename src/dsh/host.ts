@@ -10,8 +10,8 @@ export function apply(ctx: Context): void {
     const [{ isAgentLoopRequest }, { applyEvent, initSnapshot, snapshotSchema }, { createObserver }, { createQuestionService }] = await Promise.all([
       import('@deepseek-ai/dsh-llm'),
       import('../session/projection'),
-      import('./observer'),
-      import('./question-service'),
+      import('./observe/observer'),
+      import('./questions/question-service'),
     ])
     const projection = await child.sessionProjections.register<'contaxis/session', SessionSnapshot>({
       key: 'contaxis/session',

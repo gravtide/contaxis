@@ -6,4 +6,4 @@
 - `'defer'` 走宿主一秒前台超时。`'cancel'` 模拟客户端撤销问答。使用 `questions.answer(agent, callId, batch)` 提交迟答，`questions.state(agent)` 读取实际投影。取消排队中的迟答时，可在调用 `answer` 后、等待前调用 `agent.cancel({ kind: 'user' })`。
 - `storageRoot` 位于夹具临时目录，和 JSONL 会话文件分开。用 `mountQuestionStorage(ctx, storageRoot)` 在另一个宿主上下文打开同一后端。调用方负责关闭已打开的域。夹具结束时释放宿主与临时数据。
 
-运行 `pnpm run test:contract test/contract/m4a-questions.test.ts` 复核工具、迟答和存储契约。
+运行 `pnpm run test:contract test/contract/dsh-questions.test.ts` 复核工具、迟答和存储契约。

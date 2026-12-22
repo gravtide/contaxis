@@ -1,7 +1,7 @@
 import { defineConfig } from 'tsdown'
 
 export default defineConfig({
-  entry: { index: 'src/dsh/host.ts', preset: 'src/dsh/preset.ts', engine: 'src/dsh/engine.ts' },
+  entry: { index: 'src/dsh/host.ts', preset: 'src/dsh/preset.ts', engine: 'src/dsh/engine/engine.ts' },
   clean: true,
   dts: true,
   format: 'esm',

@@ -4,13 +4,13 @@ import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { z } from 'zod'
 import { activeMemoryReasons, type MemoryEntry } from '../memory/obligations'
-import { createLocalManagement } from './local-management'
-import type { ContaxisObserver } from './observer'
+import { createLocalManagement } from './local/local-management'
+import type { ContaxisObserver } from './observe/observer'
 import { localManagementAccess, type LocalManagementStatus } from './ownership'
-import { installRequestInputGuard } from './request-input-guard'
-import { createRecallHandler, inspectRecallRanges } from './recall'
+import { installRequestInputGuard } from './local/request-input-guard'
+import { createRecallHandler, inspectRecallRanges } from './recall/recall'
 import { historyToolName } from '../recovery/evidence'
-import type { registerHistoryTool } from './history-tool'
+import type { registerHistoryTool } from './recall/history-tool'
 
 export const name = 'contaxis-preset'
 export const inject = ['contaxisHost', 'commands']
@@ -72,7 +72,7 @@ function formatInspect(view: ReadView): string {
 }
 
 async function installCapacityTools(ctx: Context, canManage: (agent: Agent) => boolean) {
-  const modules = await Promise.all([import('@deepseek-ai/dsh-tools'), import('./history-tool')]).catch(() => undefined)
+  const modules = await Promise.all([import('@deepseek-ai/dsh-tools'), import('./recall/history-tool')]).catch(() => undefined)
   if (!modules) return undefined
   const [api, history] = modules
   const requested = new WeakSet<Agent>()
@@ -184,7 +184,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
   const accessFor = (agent: Agent) => localManagementAccess(ctx, agent, enabled)
   const canManage = (agent: Agent) => accessFor(agent).status === 'ready'
   let manage: ReturnType<typeof createLocalManagement> | undefined
-  let capacity: ReturnType<typeof import('./capacity').createCapacityManagement> | undefined
+  let capacity: ReturnType<typeof import('./capacity/capacity').createCapacityManagement> | undefined
   let capacityTools: Awaited<ReturnType<typeof installCapacityTools>>
   ctx.effect(() => preset.dispose)
   const onEnter: Parameters<typeof installRequestInputGuard>[2] = async ({ agent, turn, step, signal, messages, modelSelection }, decision, input) => {
@@ -229,7 +229,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
   if (recall) manage = createLocalManagement(ctx, (agent) => canManage(agent) && !recall.protects(agent), canManage, capacityEnabled)
   if (capacityEnabled && manage && recall) {
     const local = manage
-    const modules = await Promise.all([import('./capacity'), import('./engine'), import('./paging')]).catch(() => undefined)
+    const modules = await Promise.all([import('./capacity/capacity'), import('./engine/engine'), import('./capacity/paging')]).catch(() => undefined)
     if (modules) {
       const [{ createCapacityManagement }, { default: engine }, { createFirstResultPager }] = modules
       const pageFirstResults = await createFirstResultPager(ctx)
