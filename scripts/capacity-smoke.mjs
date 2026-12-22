@@ -11,7 +11,9 @@ const sourceLine = 'Smoke fixture original evidence 🧭'
 const filename = 'observations.txt'
 const latestRequirement = '移交前核对原始异常行，保留引用。'
 const diskUpdate = 'Replacement physical file after durable compaction.'
-const route = { contextWindow: 4_450 }
+// Keep headroom so the absolute workspace path the read tool echoes in its <path>
+// envelope (and the token meter prices) cannot shift the compaction schedule across hosts.
+const route = { contextWindow: 5_000 }
 const outputReservation = 256
 
 function observationRows(batch) {
