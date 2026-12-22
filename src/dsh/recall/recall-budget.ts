@@ -87,7 +87,7 @@ export function assessRecallBudget(
           total +
           ' needed; ' +
           Math.max(0, budget.limit) +
-          ' available after reserving output). Retry with a smaller range or a model with a larger context window.',
+          ' available after reserving output). Retry with a smaller range or a model with a larger context window. Run /probe to see recallable ranges.',
       }
     }
     return { kind: 'fits' }

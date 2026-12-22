@@ -76,6 +76,8 @@ it('runs /compact through the production engine and retains the command identity
     const original = (await agent.session.readEvents()).find(({ type }) => type === 'tool/result')
     assert.ok(original)
     await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
+    const status = await ctx.commands.execute(agent, '/ctx', [], new AbortController().signal)
+    expect(status?.result.text?.split('\n')[0]).toMatch(/^Contaxis: Agent \w+\. Context usage (?:\d+|\d+k) of \d+k \(\d+%\)\.$/u)
     const result = await ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
     expect(result?.result.kind).toBe('success')
     expect(result?.result.text).toMatch(/^Contaxis: Compacted \d+ history items \(~\d+ tokens\)\.$/u)

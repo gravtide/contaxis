@@ -106,7 +106,7 @@ it('keeps native, local-only and fully managed live sessions isolated in one hos
       const nativeArgs = await ctx.commands.execute(native, '/ctx extra', [], signal())
       expect(nativeArgs?.result).toMatchObject({ kind: 'error', text: 'Contaxis: /ctx does not take arguments.' })
       const localRecallUsage = await ctx.commands.execute(local, '/recall', [], signal())
-      expect(localRecallUsage?.result).toMatchObject({ kind: 'error', text: 'Contaxis: Use /recall #18 0 [6,15).' })
+      expect(localRecallUsage?.result).toMatchObject({ kind: 'error', text: 'Contaxis: Use /recall #18 0 [6,15). Run /probe to see recallable ranges.' })
 
       const file = 'isolation-record.txt'
       await writeFile(join(workspace, file), readFixtureLines.join('\n') + '\n')

@@ -44,11 +44,24 @@ function branded(result: CommandResult): CommandResult {
   return result.kind === 'error' ? { kind: 'error', text: output } : { ...result, text: output }
 }
 
-function formatStatus(agent: Agent, view: ReadView, tokens: number | 'unknown', localManagement: LocalManagementStatus) {
+function formatTokens(count: number): string {
+  return count < 1000 ? String(count) : Math.round(count / 1000) + 'k'
+}
+
+function formatStatus(
+  agent: Agent,
+  view: ReadView,
+  tokens: number | 'unknown',
+  localManagement: LocalManagementStatus,
+  usage?: { used: number; limit: number }
+) {
   const { snapshot, requests, attempts, returned, failed, cancelled, unknown, unmapped, latest } = view
   const available = snapshot && !snapshot.uncertain
+  const context = usage
+    ? `Context usage ${formatTokens(usage.used)} of ${formatTokens(usage.limit)} (${Math.round((usage.used / usage.limit) * 100)}%).`
+    : `Estimated tokens ${tokens}.`
   return {
-    qualitative: [`active. Agent ${agent.status}. Estimated tokens ${tokens}.`, `Local management ${localManagement}.`],
+    qualitative: [`Agent ${agent.status}. ${context}`, `Local management ${localManagement}.`],
     ledger: [
       `Visible nodes ${available ? snapshot.visible.length : 'unknown'}. Adopted replacements ${available ? snapshot.replacements : 'unknown'}.`,
       `Requests ${requests}, attempts ${attempts}, returned ${returned}, failed ${failed}, cancelled ${cancelled}, outcome unknown ${unknown}.`,
@@ -67,9 +80,9 @@ function eventPositions(seqs: readonly number[]): string {
   return seqs.length > 4 ? `${displayed} +${seqs.length - 4}` : displayed
 }
 
-function formatInspect(view: ReadView): string {
+function formatInspect(view: ReadView): { summary: string; rows: string[] } {
   const { snapshot, presented } = view
-  if (!snapshot || snapshot.uncertain) return 'Visible positions and original coverage are unknown.'
+  if (!snapshot || snapshot.uncertain) return { summary: 'Visible positions and original coverage are unknown.', rows: [] }
   const nodes = snapshot.visible.slice(-6)
   const rows = nodes.map(({ seq, role, empty, sources, replaced }) => {
     const receipt = presented.get(seq)
@@ -77,10 +90,10 @@ function formatInspect(view: ReadView): string {
     const spans = receipt?.original.slice(0, 3).map(({ span, replySeq }) => `block ${span.block} [${span.start}, ${span.end}) via reply #${replySeq}`) ?? []
     const coverage = spans.length ? spans.join(', ') : 'unknown'
     const additional = receipt && receipt.original.length > spans.length ? ` +${receipt.original.length - spans.length} ranges` : ''
-    const missing = spans.length && !receipt?.complete ? '; remaining coverage unknown' : ''
-    return `#${seq} ${role}; sources ${eventPositions(sources)}; replaced ${eventPositions(replaced)}; ${reply}; original ${coverage}${additional}${missing}.`
+    const missing = spans.length && !receipt?.complete ? ', remaining coverage unknown' : ''
+    return `#${seq} ${role}\tsources ${eventPositions(sources)}, replaced ${eventPositions(replaced)}, ${reply}, original ${coverage}${additional}${missing}.`
   })
-  return [`Visible nodes ${nodes.length} of ${snapshot.visible.length} at revision ${snapshot.revision}.`, ...rows].join('\n')
+  return { summary: `Visible nodes ${nodes.length} of ${snapshot.visible.length} at revision ${snapshot.revision}.`, rows }
 }
 
 async function installCapacityTools(ctx: Context, canManage: (agent: Agent) => boolean) {
@@ -265,10 +278,11 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
     description: 'Show Contaxis status: agent state, context estimate, and management readiness.',
     recordInput: false,
     async handler(invocation): Promise<CommandResult> {
-      const { agent, rawInput } = invocation
+      const { agent, rawInput, signal } = invocation
       if (rawInput.trim().length > 0) return branded({ kind: 'error', text: '/ctx does not take arguments.' })
       const view = host.read(agent.session)
-      const { qualitative, ledger } = formatStatus(agent, view, estimateTokens(agent, ctx.get('tokenMeter')), accessFor(agent).status)
+      const usage = capacity ? await capacity.usage(agent, signal) : undefined
+      const { qualitative, ledger } = formatStatus(agent, view, estimateTokens(agent, ctx.get('tokenMeter')), accessFor(agent).status, usage)
       const issue = recall?.lastIssue(agent)
       const rows = [...qualitative]
       if (capacityEnabled) rows.push(capacity?.status(agent) ?? 'Capacity management blocked: controlled engine unavailable.')
@@ -286,8 +300,11 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
       const { agent, rawInput, signal } = invocation
       if (rawInput.trim().length > 0) return branded({ kind: 'error', text: '/probe does not take arguments.' })
       const view = host.read(agent.session)
-      const text = formatInspect(view)
-      const ranges = recall && canManage(agent) && view.snapshot ? await inspectRecallRanges(ctx, agent, view.snapshot) : []
+      const { summary, rows } = formatInspect(view)
+      const known = view.snapshot !== undefined && !view.snapshot.uncertain
+      const inspection = recall && canManage(agent) && view.snapshot ? await inspectRecallRanges(ctx, agent, view.snapshot) : { rows: [], ranges: 0 }
+      const ranges = inspection.rows
+      const headline = known ? `${summary} ${inspection.ranges} range${inspection.ranges === 1 ? '' : 's'} can be recalled.` : summary
       const memory = formatMemoryInspect(manage?.memoryOf(agent) ?? [], agent.session.seq - 1)
       const tools = capacityTools
       const history = await tools?.history(agent)?.inspectWithMemory(agent, 3 - memory.length, signal)
@@ -296,11 +313,16 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
       const issue = recall?.lastIssue(agent)
       const lookup = manage?.lastReadLookupIssue(agent)
       const lookupRows = lookup ? ['Automatic read lookup: ' + lookup] : []
+      const sections = [
+        [headline],
+        rows,
+        [...ranges, ...historicalRanges],
+        [...memory, ...(history?.memory ?? [])],
+        [...lookupRows, ...(issue ? ['Recall blocked: ' + issue] : [])],
+      ].filter((section) => section.length > 0)
       return branded({
         kind: 'success',
-        text: [text, ...ranges, ...historicalRanges, ...memory, ...(history?.memory ?? []), ...lookupRows, ...(issue ? ['Recall blocked: ' + issue] : [])].join(
-          '\n'
-        ),
+        text: sections.map((section) => section.join('\n')).join('\n\n'),
       })
     },
   })

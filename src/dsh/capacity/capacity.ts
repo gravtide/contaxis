@@ -1267,10 +1267,24 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     }
   }
 
+  async function usage(agent: Agent, signal: AbortSignal): Promise<{ used: number; limit: number } | undefined> {
+    try {
+      if (!currentEngine(agent) || signal.aborted) return undefined
+      const selection = agent.model.current()
+      if (!selection) return undefined
+      const budget = await measureCapacityBudget({ agent, signal, admitted: [], target: selection, systemRebuildTokens: 0 })
+      if (!budget || budget.B <= 0) return undefined
+      return { used: budget.U, limit: budget.B }
+    } catch {
+      return undefined
+    }
+  }
+
   return {
     onStep,
     canFitRecall,
     compact,
+    usage,
     status(agent: Agent) {
       if (!currentEngine(agent)) return 'Capacity management blocked: controlled engine unavailable.'
       const adopted = adoptions.get(agent)

@@ -44,12 +44,13 @@ function queueRecall(agent: Agent, reference: ScopedSourceSpan): void {
 }
 
 /** Describe verified ranges for recent visible replacements without returning source text. */
-export async function inspectRecallRanges(ctx: Context, agent: Agent, snapshot: SessionSnapshot): Promise<string[]> {
-  if (snapshot.uncertain) return []
+export async function inspectRecallRanges(ctx: Context, agent: Agent, snapshot: SessionSnapshot): Promise<{ rows: string[]; ranges: number }> {
+  if (snapshot.uncertain) return { rows: [], ranges: 0 }
   const { session } = agent
   const generation = session.surface.contentGeneration
   const nodes = snapshot.visible.filter((node) => node.role === 'tool' && node.replaced.length === 1).slice(-3)
   const rows: string[] = []
+  let total = 0
   for (const node of nodes) {
     const event = await readRecallEvent(session, node.seq)
     if (event?.type !== 'tool/result') continue
@@ -65,9 +66,12 @@ export async function inspectRecallRanges(ctx: Context, agent: Agent, snapshot: 
       if (result.kind !== 'missing') ranges.push('/recall #' + span.seq + ' ' + span.block + ' [' + span.start + ',' + span.end + ')')
       if (ranges.length === 3) break
     }
-    if (ranges.length) rows.push('Replacement #' + node.seq + ' from original #' + original.seq + '. Recall: ' + ranges.join(', '))
+    if (ranges.length) {
+      rows.push('Replacement #' + node.seq + ' from original #' + original.seq + '.\n' + ranges.map((range) => '  ' + range).join('\n'))
+      total += ranges.length
+    }
   }
-  return generation === session.surface.contentGeneration ? rows : []
+  return generation === session.surface.contentGeneration ? { rows, ranges: total } : { rows: [], ranges: 0 }
 }
 
 export interface RecallCapacityDemand {
@@ -644,7 +648,7 @@ export function createRecallHandler(
 
   const handler = ({ agent, rawInput, signal }: Pick<CommandInvocation, 'agent' | 'rawInput' | 'signal'>): Promise<CommandResult> => {
     const span = parseRecallInput(rawInput)
-    if (!span) return Promise.resolve({ kind: 'error', text: 'Use /recall #18 0 [6,15).' })
+    if (!span) return Promise.resolve({ kind: 'error', text: 'Use /recall #18 0 [6,15). Run /probe to see recallable ranges.' })
     const { session } = agent
     const reference = { session: sessionKeyFromHeader(session.header, session.inheritedEventCount), span }
     const run = async (): Promise<CommandResult> => {
