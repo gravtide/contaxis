@@ -29,7 +29,7 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 export function parseRecallInput(rawInput: string): SourceSpan | undefined {
-  const match = /^recall\s+#(\d+)\s+(\d+)\s+\[\s*(\d+)\s*,\s*(\d+)\s*\)$/u.exec(rawInput.trim())
+  const match = /^#(\d+)\s+(?:block\s+)?(\d+)\s+\[\s*(\d+)\s*,\s*(\d+)\s*\)$/u.exec(rawInput.trim())
   if (!match) return undefined
   const [, seq, block, start, end] = match
   const result = span.safeParse({ seq: Number(seq), block: Number(block), start: Number(start), end: Number(end) })

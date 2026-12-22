@@ -72,7 +72,7 @@ export function renderResultPage(seq: number, points: readonly string[], retaine
       return undefined
     if (span.start > end) {
       omitted.push({ seq, block: 0, start: end, end: span.start })
-      parts.push(`\n[Contaxis: omitted. Continue with /contaxis recall #${seq} 0 [${end},${span.start})]\n`)
+      parts.push(`\n[Contaxis: omitted. Continue with /recall #${seq} 0 [${end},${span.start})]\n`)
     }
     parts.push(points.slice(span.start, span.end).join(''))
     end = span.end

@@ -15,7 +15,7 @@ const modules = { engine: ContaxisEngine, preset }
 const directive = 'Please keep each original result verbatim until I finish comparing the two shifts tomorrow. Read the morning file now.'
 const morning = 'morning-check.txt'
 const body = readFixtureLines.join('\r\n') + '\r\n'
-const commands = ['/compact', '/contaxis compact'] as const
+const commands = ['/compact'] as const
 
 async function command(ctx: Context, agent: Agent, input: string) {
   return ctx.commands.execute(agent, input, [], new AbortController().signal)

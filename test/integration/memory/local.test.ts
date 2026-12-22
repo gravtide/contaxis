@@ -118,8 +118,8 @@ it.each([false, true])('changes actual local excerpt order after an independent 
       expect(await results(agent)).toHaveLength(2)
     } else {
       const signal = new AbortController().signal
-      await ctx.commands.execute(agent, '/contaxis inspect', [], signal)
-      await ctx.commands.execute(agent, '/contaxis status', [], signal)
+      await ctx.commands.execute(agent, '/probe', [], signal)
+      await ctx.commands.execute(agent, '/ctx', [], signal)
     }
     await send(agent, 'Continue.')
     const replacement = (await results(agent)).find((event) => event.surfaceOp !== 'append')
@@ -202,7 +202,7 @@ it('preserves a renewed line lock and last-use position when old messages replay
     await handle.dispose()
 
     const reopened = (await resume(agent.id, capacityPresets.managed)).agent
-    const inspect = async () => (await ctx.commands.execute(reopened, '/contaxis inspect', [], new AbortController().signal))?.result.text ?? ''
+    const inspect = async () => (await ctx.commands.execute(reopened, '/probe', [], new AbortController().signal))?.result.text ?? ''
     const before = await inspect()
     expect(before).toContain('keep verbatim (retention #' + renewed.seq + ')')
     expect(before).toContain('used at #' + oldUse.seq + '.')
@@ -271,7 +271,7 @@ it('honors a resubmitted directive with the same ID when the first claim was rej
     const committed = (await agent.session.readEvents()).filter((event) => event.type === 'user/message').filter((event) => event.data.id === directive.id)
     expect(committed).toHaveLength(1)
     await send(agent, 'Continue work.')
-    const inspected = await ctx.commands.execute(agent, '/contaxis inspect', [], new AbortController().signal)
+    const inspected = await ctx.commands.execute(agent, '/probe', [], new AbortController().signal)
     expect(inspected?.result.text).toContain('keep verbatim (retention #' + committed[0].seq + ')')
   }, modules)
 })

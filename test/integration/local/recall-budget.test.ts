@@ -37,7 +37,7 @@ async function pruneDuplicate({ ctx, workspace, create, model }: Fixture, id: st
     replacement,
     points,
     async recall(start: number, end: number) {
-      const result = await ctx.commands.execute(agent, `/contaxis recall #${original.seq} 0 [${start},${end})`, [], new AbortController().signal)
+      const result = await ctx.commands.execute(agent, `/recall #${original.seq} 0 [${start},${end})`, [], new AbortController().signal)
       assert.ok(result)
       return result.result
     },
@@ -162,7 +162,7 @@ it.each(['route-capacity', 'admitted-input', 'carried-input'] as const)(
       expect(actual).toMatchObject({ rejected: false })
       expect(actual?.input.messages.find(({ id }) => id === original.data.message.id)).toEqual(replacement.data.message)
       expect(await replacements(agent)).toEqual([replacement])
-      const status = await ctx.commands.execute(agent, '/contaxis status', [], new AbortController().signal)
+      const status = await ctx.commands.execute(agent, '/ctx', [], new AbortController().signal)
       expect(status?.result.text).toMatch(/Recall blocked: .*Retry with a smaller range/u)
       const recallDone = (await agent.session.readEvents()).filter(
         (event) => event.type === 'command/done' && event.data.commandId === recallRun.data.commandId

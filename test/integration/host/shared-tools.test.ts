@@ -105,7 +105,7 @@ it.each(['native', 'execution host'] as const)('recovers checkpoint evidence for
       ])
       expect(firstResult).toMatchObject({ isError: false, content: expect.arrayContaining([{ type: 'text', text: firstRecord.firstText }]) })
       expect(secondResult).toMatchObject({ isError: false, content: expect.arrayContaining([{ type: 'text', text: secondRecord.firstText }]) })
-      expect((await execute(second.agent, '/contaxis inspect'))?.result.text).toContain(historyToolName + '(')
+      expect((await execute(second.agent, '/probe'))?.result.text).toContain(historyToolName + '(')
 
       const foreign = await recall(model, first.agent, 'foreign-checkpoint', secondRecord.rest)
       expect(foreign.isError).toBe(true)

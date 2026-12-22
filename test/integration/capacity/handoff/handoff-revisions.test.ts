@@ -38,7 +38,7 @@ it.each([0, 1, 2])('settles the same revision chain in live requests and after r
         if (index + 1 === earlyCut) expect((await command('/compact'))?.result.kind).toBe('success')
       }
 
-      expect((await command('/contaxis compact'))?.result.kind).toBe('success')
+      expect((await command('/compact'))?.result.kind).toBe('success')
       const log = await session.readEvents()
       const userEvents = inputs.map((text) => {
         const event = log.find(
@@ -107,7 +107,7 @@ it.each(['same-id', 'new-id'] as const)('keeps a %s user resubmission traceable 
         const result = (await session.readEvents()).filter((event) => event.type === 'tool/result' && event.surfaceOp === 'append').at(-1)
         assert.ok(result)
         await expect.poll(() => read(ctx, session).presented.get(result.seq)?.complete).toBe(true)
-        const command = await ctx.commands.execute(agent, '/contaxis compact', [], new AbortController().signal)
+        const command = await ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
         expect(command?.result.kind, command?.result.text).toBe('success')
       }
       const followup = async (input: ReturnType<typeof message>) => {
@@ -194,7 +194,7 @@ it('leaves a reused ID with different full content unverified without blocking i
       const padding = (await agent.session.readEvents()).filter((event) => event.type === 'tool/result').at(-1)
       assert.ok(padding)
       await expect.poll(() => read(ctx, agent.session).presented.get(padding.seq)?.complete).toBe(true)
-      expect((await ctx.commands.execute(agent, '/contaxis compact', [], new AbortController().signal))?.result.kind).toBe('success')
+      expect((await ctx.commands.execute(agent, '/compact', [], new AbortController().signal))?.result.kind).toBe('success')
       const checkpoint = (await agent.session.readEvents())
         .filter((event) => event.type === 'user/message' && event.data.source.kind === 'compact-checkpoint')
         .at(-1)

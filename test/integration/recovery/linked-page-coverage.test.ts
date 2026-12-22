@@ -85,7 +85,7 @@ it.each(['excerpt', 'recalled-excerpt'] as const)('re-establishes delivery of a 
     await writeFile(join(workspace, 'archive.txt'), 'Long archived trace of supplier arrivals and paper stock. '.repeat(120))
     const archive = await originalRead(model, reopened, 'archive.txt')
     await expect.poll(() => read(ctx, reopened.session).presented.get(archive.seq)?.complete).toBe(true)
-    const compact = await ctx.commands.execute(reopened, '/contaxis compact', [], new AbortController().signal)
+    const compact = await ctx.commands.execute(reopened, '/compact', [], new AbortController().signal)
     expect(compact?.result.kind, compact?.result.text).toBe('success')
     expect(reopened.session.surface.nodes).not.toContain(prior.seq)
     const span = { seq: original.seq, block: 0, ...lineSpan(original, 25) }
@@ -213,7 +213,7 @@ it('keeps a presented M3 derivative with only a partial recall of its page gaps'
     model.setRoute('fixture', { contextWindow: 100_000 })
     const queued = await ctx.commands.execute(
       agent,
-      '/contaxis recall #' + source.originalSeq + ' 0 [' + start + ',' + (start + 12) + ')',
+      '/recall #' + source.originalSeq + ' 0 [' + start + ',' + (start + 12) + ')',
       [],
       new AbortController().signal
     )

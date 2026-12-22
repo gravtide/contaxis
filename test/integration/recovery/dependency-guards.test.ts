@@ -63,7 +63,7 @@ it.each(['no read addresses', 'two recorded addresses', 'a basename shared by tw
       model.setRoute('fixture', { contextWindow: 100_000 })
       expect(questions.state(agent).active).toMatchObject([{ callId, state: 'continued' }])
       await ordinaryTurn(model, agent, followAcceptance)
-      const inspection = await ctx.commands.execute(agent, '/contaxis inspect', [], new AbortController().signal)
+      const inspection = await ctx.commands.execute(agent, '/probe', [], new AbortController().signal)
       expect(inspection?.result.text).toContain('The current verification basis needs confirmation.')
     })
   }
@@ -95,7 +95,7 @@ it.each(['an unbounded address', 'a failed first attempt'] as const)('holds exit
     expect(model.requests).toHaveLength(before)
     expect((await agent.session.readEvents(from)).some(({ type }) => type === 'compaction/summary')).toBe(false)
     expect(questions.state(agent).active).toMatchObject([{ callId, state: 'continued' }])
-    const status = await ctx.commands.execute(agent, '/contaxis status', [], new AbortController().signal)
+    const status = await ctx.commands.execute(agent, '/ctx', [], new AbortController().signal)
     expect(status?.result.text).toContain('no safe reduction is available')
   })
 })

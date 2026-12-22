@@ -202,7 +202,7 @@ it('reconciles official compact after a one-shot flush failure and a normal late
       expect(interrupted?.result.text).toContain('could not be saved')
       const [first] = (await log(agent)).filter((event) => event.type === 'compaction/summary')
       expect(first.data.shadowedSeqs).toContain(old.seq)
-      const status = async () => (await run('/contaxis status'))?.result.text
+      const status = async () => (await run('/ctx'))?.result.text
       expect(await status()).toContain('still needs a durability check')
       await ctx.sessions.flush(session)
       await readFileThroughAgent(model, agent, { file_path: 'newer.log' }, 'Review the follow-up runner data.')
@@ -210,7 +210,7 @@ it('reconciles official compact after a one-shot flush failure and a normal late
       assert.ok(later)
       await expect.poll(() => read(ctx, session).presented.get(later.seq)?.complete).toBe(true)
       expect(await status()).toContain('still needs a durability check')
-      const retry = await run('/contaxis compact')
+      const retry = await run('/compact')
       expect(retry?.result.kind).toBe('success')
       const compacted = (await log(agent)).filter((event) => event.type === 'compaction/summary')
       expect(compacted).toHaveLength(2)
@@ -249,10 +249,10 @@ it('publishes the confirmed checkpoint even when the deferred operation is the o
       })
       expect(interrupted?.result.kind).toBe('error')
       const [summary] = (await log(agent)).filter((event) => event.type === 'compaction/summary')
-      expect((await run('/contaxis status'))?.result.text).toContain('still needs a durability check')
+      expect((await run('/ctx'))?.result.text).toContain('still needs a durability check')
       const engine = getEngine(ctx, agent)
       await expect(engine.reconcile(agent)).resolves.toMatchObject({ durability: 'confirmed', summarySeq: summary.seq })
-      expect((await run('/contaxis status'))?.result.text).toContain(`Latest checkpoint #${summary.seq + 1} (confirmed)`)
+      expect((await run('/ctx'))?.result.text).toContain(`Latest checkpoint #${summary.seq + 1} (confirmed)`)
       expect((await log(agent)).filter((event) => event.type === 'compaction/summary')).toEqual([summary])
     },
     { engine: ContaxisEngine, preset }

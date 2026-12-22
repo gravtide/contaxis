@@ -68,7 +68,7 @@ it('compacts a closed old turn before committing the next user input and reopens
   }, modules)
 })
 
-it.each(['/compact', '/contaxis compact'])('runs %s through the production engine and retains the command identity', async (command) => {
+it('runs /compact through the production engine and retains the command identity', async () => {
   await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
     await writeFile(join(workspace, filename), readFixtureLines.join('\n') + '\n')
     const { agent } = await create('manual', capacityPresets.managed)
@@ -76,7 +76,7 @@ it.each(['/compact', '/contaxis compact'])('runs %s through the production engin
     const original = (await agent.session.readEvents()).find(({ type }) => type === 'tool/result')
     assert.ok(original)
     await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
-    const result = await ctx.commands.execute(agent, command, [], new AbortController().signal)
+    const result = await ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
     expect(result?.result.kind).toBe('success')
     const events = await agent.session.readEvents()
     const start = events.find(({ type }) => type === 'compaction/start')
@@ -104,10 +104,10 @@ it('allows only one manual adoption per agent and does not alter the other manag
     const stop = ctx.on('session/flush', async (session) => {
       if (session !== first.session || inspected) return
       inspected = true
-      const result = await ctx.commands.execute(first, '/contaxis inspect', [], new AbortController().signal)
+      const result = await ctx.commands.execute(first, '/probe', [], new AbortController().signal)
       expect(result?.result.kind).toBe('success')
     })
-    const results = await Promise.all([compact('/compact'), compact('/contaxis compact')]).finally(stop)
+    const results = await Promise.all([compact('/compact'), compact('/compact')]).finally(stop)
     expect(inspected).toBe(true)
     expect(results.map((result) => result?.result.kind)).toEqual(['success', 'error'])
     expect(results[1]?.result.text).toMatch(/active|busy/i)

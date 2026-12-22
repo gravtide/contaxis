@@ -46,7 +46,7 @@ it('queues verified recall under pressure and frees only history unrelated to th
     model.setRoute('fixture', { contextWindow: window, maxInputTokens: window })
 
     const count = model.requests.length
-    const recall = '/contaxis recall #' + original.seq + ' 0 [' + start + ',' + end + ')'
+    const recall = '/recall #' + original.seq + ' 0 [' + start + ',' + end + ')'
     const accepted = await ctx.commands.execute(agent, recall, [], signal())
     expect(accepted?.result).toMatchObject({ kind: 'success', text: expect.stringContaining('Queued recall') })
     expect(model.requests).toHaveLength(count)
@@ -94,10 +94,10 @@ it('refuses to defer an over-budget recall when every useful historical cut woul
     const count = model.requests.length
     const block = original.data.message.content[0]
     assert.ok(block?.type === 'text')
-    const command = '/contaxis recall #' + original.seq + ' 0 [0,' + Array.from(block.text).length + ')'
+    const command = '/recall #' + original.seq + ' 0 [0,' + Array.from(block.text).length + ')'
     const refused = await ctx.commands.execute(agent, command, [], signal())
     expect(refused?.result).toMatchObject({ kind: 'error', text: expect.stringContaining('Retry with a smaller range') })
-    const status = await ctx.commands.execute(agent, '/contaxis status', [], signal())
+    const status = await ctx.commands.execute(agent, '/ctx', [], signal())
     expect(status?.result.text).toContain('Recall blocked:')
     expect(agent.inbox.nextStep).toHaveLength(0)
     expect(model.requests).toHaveLength(count)

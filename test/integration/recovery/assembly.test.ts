@@ -121,7 +121,7 @@ it('joins touching manual and automatic additions in one original-position write
     const { handle, agent, original, span } = await readSource(fixture, 'assembly-merge')
     const { replacement, representative } = await duplicate(model, agent, original.seq)
     const locks = activate(agent, [span, { ...span, start: span.start + 10 }])
-    const manual = '/contaxis recall #' + span.seq + ' 0 [' + span.start + ',' + (span.start + 16) + ')'
+    const manual = '/recall #' + span.seq + ' 0 [' + span.start + ',' + (span.start + 16) + ')'
     expect((await ctx.commands.execute(agent, manual, [], signal()))?.result.text).toContain('Queued recall')
     const count = (await results(agent)).length
     const requests = model.requests.length
@@ -158,7 +158,7 @@ it('leaves an over-budget automatic increment optional, skips repeat slicing and
     const { ctx, model } = fixture
     await duplicate(model, agent, original.seq)
     const target = { ...span, start: 0, end: Array.from(text).length }
-    const manual = '/contaxis recall #' + span.seq + ' 0 [' + span.start + ',' + (span.start + 16) + ')'
+    const manual = '/recall #' + span.seq + ' 0 [' + span.start + ',' + (span.start + 16) + ')'
     expect((await ctx.commands.execute(agent, manual, [], signal()))?.result.text).toContain('Queued recall')
     const base = model.requests.at(-1)!.estimatedInputTokens
     const window = base + 220
@@ -172,7 +172,7 @@ it('leaves an over-budget automatic increment optional, skips repeat slicing and
     expect(await results(agent)).toHaveLength(count + 1)
     expect(slices.mock.calls.length).toBeGreaterThan(readsBefore)
     expect(evidence((await results(agent)).at(-1)!.data.message.content)).toContain(Array.from(exact).slice(0, 16).join(''))
-    const status = (await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.text
+    const status = (await ctx.commands.execute(agent, '/ctx', [], signal()))?.result.text
     expect(status).toContain('Automatic recall needs')
     expect(status).toContain('[' + (span.start + 16) + ',')
 
@@ -185,7 +185,7 @@ it('leaves an over-budget automatic increment optional, skips repeat slicing and
     model.setRoute('fixture', { contextWindow: 100000, maxInputTokens: 100000 })
     await send(agent, prompt)
     expect(await results(agent)).toHaveLength(count + 2)
-    expect((await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.text).not.toContain('Recall blocked')
+    expect((await ctx.commands.execute(agent, '/ctx', [], signal()))?.result.text).not.toContain('Recall blocked')
   }, composition)
 })
 
@@ -202,7 +202,7 @@ it('rechecks the adapter window when it shrinks during an automatic slice read',
     expect(model.requests.at(-1)?.outcome).toBe('answer')
     expect(await results(agent)).toHaveLength(count)
     expect((await agent.session.readEvents()).some(({ type }) => type === 'compaction/summary')).toBe(false)
-    expect((await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.text).toContain('Automatic recall needs')
+    expect((await ctx.commands.execute(agent, '/ctx', [], signal()))?.result.text).toContain('Automatic recall needs')
   }, composition)
 })
 
@@ -213,7 +213,7 @@ it.each(['before-slice', 'after-slice', 'manual-over-window'] as const)('uses ca
     await duplicate(model, agent, original.seq)
     const target = { ...span, end: span.start + 1450 }
     const manualEnd = pressure === 'manual-over-window' ? span.start + 750 : span.start + 16
-    const manual = '/contaxis recall #' + span.seq + ' 0 [' + span.start + ',' + manualEnd + ')'
+    const manual = '/recall #' + span.seq + ' 0 [' + span.start + ',' + manualEnd + ')'
     expect((await ctx.commands.execute(agent, manual, [], signal()))?.result.text).toContain('Queued recall')
 
     const tool = defineTool({
@@ -283,7 +283,7 @@ it('prices a newly assembled system section without rerunning its provider or ch
       expect(first.outcome).toBe('answer')
       expect(first.messages.find(({ id }) => id === original.data.message.id)).toEqual(replacement.data.message)
       expect(await results(agent)).toHaveLength(count)
-      expect((await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.text).toContain('Automatic recall needs')
+      expect((await ctx.commands.execute(agent, '/ctx', [], signal()))?.result.text).toContain('Automatic recall needs')
 
       const expanded = first.estimatedInputTokens + 510
       model.setRoute('fixture', { contextWindow: expanded, maxInputTokens: expanded })
@@ -354,7 +354,7 @@ it('releases only optional source locks when existing hard pressure would block 
     expect(agent.session.surface.nodes).not.toContain(original.seq)
     const summary = (await agent.session.readEvents()).find((event) => event.type === 'compaction/summary')
     expect(summary?.data.shadowedSeqs).toContain(original.seq)
-    expect((await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.text).toContain(formatRecallSpan(span))
+    expect((await ctx.commands.execute(agent, '/ctx', [], signal()))?.result.text).toContain(formatRecallSpan(span))
   }, composition)
 })
 
@@ -369,7 +369,7 @@ it('reports a retired location to the human and clears it after verified tool de
     const first = model.requests.at(-1)!
     expect(first.messages.some(({ role }) => role === 'tool')).toBe(false)
     expect(first.messages.flatMap(({ content }) => evidence(content)).join('')).not.toContain(formatRecallSpan(span))
-    const status = (await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.text
+    const status = (await ctx.commands.execute(agent, '/ctx', [], signal()))?.result.text
     expect(status).toContain('Missing from the current tool evidence: ' + formatRecallSpan(span))
     expect(status).not.toContain(exact)
 
@@ -382,6 +382,6 @@ it('reports a retired location to the human and clears it after verified tool de
         .flatMap(({ content }) => evidence(content))
         .filter((line) => line === exact)
     ).toHaveLength(1)
-    expect((await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.text).not.toContain('Recall blocked')
+    expect((await ctx.commands.execute(agent, '/ctx', [], signal()))?.result.text).not.toContain('Recall blocked')
   }, composition)
 })

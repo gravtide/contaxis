@@ -113,7 +113,7 @@ it.each([1, 2])('projects the first %s built-in read results within the target w
       assert.ok(shown.type === 'text')
       expect(shown.text).toContain(required)
       expect(shown.text).toContain(failure)
-      expect(shown.text).toContain('/contaxis recall')
+      expect(shown.text).toContain('/recall')
       expect(read(ctx, agent.session).presented.get(page.seq)?.complete).toBe(false)
       expect(read(ctx, agent.session).presented.has(original.seq)).toBe(false)
       expect((await readToolReplacement(agent.session, page))?.retained).toEqual(result.retained)
@@ -131,10 +131,10 @@ it.each([1, 2])('projects the first %s built-in read results within the target w
     const reopened = await resume(agent.id, 'fixture-paged')
     model.setRoute('fixture', { contextWindow: 8000, maxInputTokens: 8000 })
     const signal = new AbortController().signal
-    const inspection = await ctx.commands.execute(reopened.agent, '/contaxis inspect', [], signal)
+    const inspection = await ctx.commands.execute(reopened.agent, '/probe', [], signal)
     expect(inspection?.result.text).toContain(`from original #${first.originalSeq}`)
     const beforeRecall = model.requests.length
-    const recall = await ctx.commands.execute(reopened.agent, `/contaxis recall #${first.originalSeq} 0 [${gap.start},${gap.start + 12})`, [], signal)
+    const recall = await ctx.commands.execute(reopened.agent, `/recall #${first.originalSeq} 0 [${gap.start},${gap.start + 12})`, [], signal)
     expect(recall?.result.kind).toBe('success')
     expect(model.requests).toHaveLength(beforeRecall)
     await send(reopened.agent, 'Use the recovered evidence')

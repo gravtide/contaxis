@@ -164,7 +164,7 @@ it.each(['reopen', 'cancel', 'flush', 'open-marker'] as const)('keeps the select
     expect(summary.data.shadowedSeqs).not.toContain(chosen.seq)
     expect(events.filter((event) => event.type === 'turn/start')).toHaveLength(0)
     if (mode === 'flush') {
-      expect((await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.text).toContain('still needs a durability check')
+      expect((await ctx.commands.execute(agent, '/ctx', [], signal()))?.result.text).toContain('still needs a durability check')
       expect(await ctx.sessions.flush(agent.session)).toBe(true)
     }
     const id = agent.id
@@ -197,7 +197,7 @@ it('allows status and rejects an overlapping manual command while a selected cut
     const compacting = run()
     try {
       await Promise.race([entered.promise, compacting])
-      expect((await ctx.commands.execute(agent, '/contaxis status', [], signal()))?.result.kind).toBe('success')
+      expect((await ctx.commands.execute(agent, '/ctx', [], signal()))?.result.kind).toBe('success')
       expect((await run())?.result.kind).toBe('error')
       expect(await summaries(agent)).toEqual([])
     } finally {
@@ -326,7 +326,7 @@ it('keeps an unresolved scope from exiting and allows a verified archived origin
 
     await expect(current()).resolves.toMatchObject({ result: { kind: 'error' } })
     expect(await summaries(agent)).toEqual([])
-    const status = await ctx.commands.execute(agent, '/contaxis status', [], signal())
+    const status = await ctx.commands.execute(agent, '/ctx', [], signal())
     expect(status?.result.text).toContain('the original reads needed for verification could not be resolved')
     verify.mockResolvedValue([])
     await expect(current()).resolves.toMatchObject({ result: { kind: 'success' } })
@@ -339,7 +339,7 @@ it('keeps an unresolved scope from exiting and allows a verified archived origin
     expect(summary?.data.shadowedSeqs).toContain(unrelated.seq)
     const block = retired.data.message.content[0]
     assert.ok(block.type === 'text')
-    const locator = await ctx.commands.execute(agent, '/contaxis recall #' + retired.seq + ' 0 [0,8)', [], signal())
+    const locator = await ctx.commands.execute(agent, '/recall #' + retired.seq + ' 0 [0,8)', [], signal())
     expect(locator?.result.text).toContain('contaxis_recall(')
   }, composition)
 })

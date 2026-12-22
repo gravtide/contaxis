@@ -114,7 +114,7 @@ it.each(['admission', 'provider'] as const)(
       expect(agent.session.surface.nodes).toContain(result.seq)
       expect(events.filter((event) => event.type === 'tool/result')).toEqual([result])
       expect(events.some(({ type }) => type === 'compaction/start' || type === 'compaction/prune')).toBe(false)
-      const status = () => ctx.commands.execute(agent, '/contaxis status', [], new AbortController().signal)
+      const status = () => ctx.commands.execute(agent, '/ctx', [], new AbortController().signal)
       const blocked = await status()
       expect(blocked?.result.text).toContain('while required originals must remain visible')
       expect(blocked?.result.text).toContain('Select a larger context window')

@@ -33,7 +33,7 @@ it('shows at most three committed memory ranges and preserves confirmed use acro
       const requests = model.requests.length
       const before = structuredClone(read(ctx, agent.session))
       const messages = agent.session.deriveMessages()
-      const inspect = () => ctx.commands.execute(agent, '/contaxis inspect', [], new AbortController().signal)
+      const inspect = () => ctx.commands.execute(agent, '/probe', [], new AbortController().signal)
       const first = await inspect()
       const second = await inspect()
       assert.ok(first?.result.kind === 'success' && second?.result.kind === 'success')
@@ -53,7 +53,7 @@ it('shows at most three committed memory ranges and preserves confirmed use acro
       expect(inspectionEvents.map(({ type }) => type)).toEqual(['command/run', 'command/done', 'command/run', 'command/done'])
 
       const { agent: unmanaged } = await create('inspect-unmanaged', capacityPresets.native)
-      const other = await ctx.commands.execute(unmanaged, '/contaxis inspect', [], new AbortController().signal)
+      const other = await ctx.commands.execute(unmanaged, '/probe', [], new AbortController().signal)
       expect(other?.result.kind).toBe('success')
       expect(other?.result.text).not.toContain('Memory #')
     },
@@ -100,7 +100,7 @@ it('locates verified historical answers and explicit revisions after JSONL reope
     const requests = model.requests.length
     const before = structuredClone(read(ctx, reopened.session))
     const messages = reopened.session.deriveMessages()
-    const inspect = await ctx.commands.execute(reopened, '/contaxis inspect', [], new AbortController().signal)
+    const inspect = await ctx.commands.execute(reopened, '/probe', [], new AbortController().signal)
     assert.ok(inspect?.result.kind === 'success' && typeof inspect.result.text === 'string')
     const lines = inspect.result.text.split('\n').filter((line) => line.startsWith('Memory #'))
     expect(lines).toHaveLength(3)

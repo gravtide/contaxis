@@ -34,7 +34,7 @@ function originalRange(seq: number, message: Message) {
   assert.ok(offset >= 0)
   const start = Array.from(block.text.slice(0, offset)).length
   const end = start + Array.from(middle).length
-  return { span: { seq, block: 0, start, end }, command: '/contaxis recall #' + seq + ' 0 [' + start + ',' + end + ')' }
+  return { span: { seq, block: 0, start, end }, command: '/recall #' + seq + ' 0 [' + start + ',' + end + ')' }
 }
 
 function occurrences(messages: readonly RequestMessage[]) {
@@ -107,19 +107,16 @@ it('saves tokens on a redundant native read and restores an old code-point range
     const reopenedSnapshot = read(ctx, reopened.session).snapshot
     expect(reopenedSnapshot.visible).toEqual(snapshot.visible)
     await expect(readSessionSourceSpan(reopened.session, { session: reopenedSnapshot.key, span })).resolves.toBe(middle)
-    expect(ctx.commands.list(reopened)).toContainEqual(
-      expect.objectContaining({
-        name: 'contaxis',
-        input: { hint: 'status | inspect | recall #event block [start,end)' },
-      })
-    )
-    expect(ctx.commands.list(native.agent)).toContainEqual(expect.objectContaining({ name: 'contaxis', input: { hint: 'status | inspect' } }))
-    const inspection = await ctx.commands.execute(reopened, '/contaxis inspect', [], new AbortController().signal)
+    expect(ctx.commands.find(reopened, 'recall')?.input).toEqual({ hint: '#event block [start,end)' })
+    expect(ctx.commands.find(reopened, 'recall')?.recordInput).toBe(false)
+    expect(ctx.commands.find(native.agent, 'recall')).toBeUndefined()
+    expect(ctx.commands.find(native.agent, 'ctx')).toBeDefined()
+    const inspection = await ctx.commands.execute(reopened, '/probe', [], new AbortController().signal)
     expect(inspection?.result.kind).toBe('success')
     expect(inspection?.result.text).toContain('Replacement #' + replacement.seq + ' from original #' + first.seq)
     const originalBlock = first.data.message.content[0]
     assert.ok(originalBlock.type === 'text')
-    expect(inspection?.result.text).toContain('#' + first.seq + ' block 0 [0,' + Array.from(originalBlock.text).length + ')')
+    expect(inspection?.result.text).toContain('/recall #' + first.seq + ' 0 [0,' + Array.from(originalBlock.text).length + ')')
     expect(inspection?.result.text).not.toContain(middle)
     const modelCalls = model.requests.length
     const before = occurrences(reopened.session.deriveMessages())

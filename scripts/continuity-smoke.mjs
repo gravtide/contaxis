@@ -107,7 +107,7 @@ export async function runContinuitySmoke(root, phase, baseline, compose) {
           const address = '#' + source.seq + ' block 0 [' + start + ',' + end + ')'
           const view = session.deriveMessages()
           const modelCalls = model.requests.length
-          const inspected = await ctx.commands.execute(agent, '/contaxis inspect', [], new AbortController().signal)
+          const inspected = await ctx.commands.execute(agent, '/probe', [], new AbortController().signal)
           assert.equal(inspected?.result.kind, 'success')
           observation.exactLocation = inspected.result.text.includes(address)
           assert.equal(observation.exactLocation, !baseline, 'Expected the exact retired acceptance location')

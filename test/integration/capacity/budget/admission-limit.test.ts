@@ -10,7 +10,7 @@ const modules = { engine: ContaxisEngine, preset }
 const oversized = 'Pending input. ' + 'x'.repeat(12000)
 
 async function status(ctx: Context, agent: Agent) {
-  const command = await ctx.commands.execute(agent, '/contaxis status', [], new AbortController().signal)
+  const command = await ctx.commands.execute(agent, '/ctx', [], new AbortController().signal)
   return command?.result.text
 }
 

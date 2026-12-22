@@ -31,19 +31,16 @@ export async function readCommands(ctx: Context, agent: Agent) {
   const before = structuredClone(read(ctx, session))
   const messages = structuredClone(session.deriveMessages())
   const signal = new AbortController().signal
-  const status = await ctx.commands.execute(agent, '/contaxis status', [], signal)
-  const inspect = await ctx.commands.execute(agent, '/contaxis inspect', [], signal)
+  const status = await ctx.commands.execute(agent, '/ctx', [], signal)
+  const inspect = await ctx.commands.execute(agent, '/probe', [], signal)
   assert.ok(status && inspect)
   expect(status.result.kind).toBe('success')
   expect(inspect.result.kind).toBe('success')
   const events = await session.readEvents(boundary, session.seq)
   expect(events.map((event) => event.type)).toEqual(['command/run', 'command/done', 'command/run', 'command/done'])
-  for (const event of events) {
-    if (event.type === 'command/run') {
-      expect(event.data.name).toBe('contaxis')
-      expect(event.data.args).toBeUndefined()
-    }
-  }
+  const runs = events.filter((event) => event.type === 'command/run')
+  expect(runs.map((event) => event.data.name)).toEqual(['ctx', 'probe'])
+  for (const run of runs) expect(run.data.args).toBeUndefined()
   expect(read(ctx, session)).toEqual(before)
   expect(session.deriveMessages()).toEqual(messages)
   expect(status.result.text).toBeTypeOf('string')

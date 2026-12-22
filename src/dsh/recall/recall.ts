@@ -62,10 +62,10 @@ export async function inspectRecallRanges(ctx: Context, agent: Agent, snapshot: 
       if (content.type !== 'text' || !content.text) continue
       const span = { seq: original.seq, block, start: 0, end: Array.from(content.text).length }
       const result = await inspectRecall(ctx, agent, { session: snapshot.key, span })
-      if (result.kind !== 'missing') ranges.push(formatRecallSpan(span))
+      if (result.kind !== 'missing') ranges.push('/recall #' + span.seq + ' ' + span.block + ' [' + span.start + ',' + span.end + ')')
       if (ranges.length === 3) break
     }
-    if (ranges.length) rows.push('Replacement #' + node.seq + ' from original #' + original.seq + '. Recall ranges ' + ranges.join(', ') + '.')
+    if (ranges.length) rows.push('Replacement #' + node.seq + ' from original #' + original.seq + '. Recall: ' + ranges.join(', '))
   }
   return generation === session.surface.contentGeneration ? rows : []
 }
@@ -644,7 +644,7 @@ export function createRecallHandler(
 
   const handler = ({ agent, rawInput, signal }: Pick<CommandInvocation, 'agent' | 'rawInput' | 'signal'>): Promise<CommandResult> => {
     const span = parseRecallInput(rawInput)
-    if (!span) return Promise.resolve({ kind: 'error', text: 'Use /contaxis recall #18 0 [6,15).' })
+    if (!span) return Promise.resolve({ kind: 'error', text: 'Use /recall #18 0 [6,15).' })
     const { session } = agent
     const reference = { session: sessionKeyFromHeader(session.header, session.inheritedEventCount), span }
     const run = async (): Promise<CommandResult> => {

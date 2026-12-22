@@ -10,7 +10,7 @@
 - **创造模式**　使用 `plugin_manager` 的 `install_bundle` 操作，将 `target` 设为包名及版本或本地归档的绝对路径。
 - **DSH CLI**　将 `<profile>` 替换为目标配置名称，执行 `dsh plugin --profile <profile> add dsh-contaxis@0.1.0-beta.1`。
 
-按 DSH 提示重启后，新建会话，在发送首条消息前选择 **Contaxis Managed**。执行 `/contaxis status`，确认输出包含以下状态。
+按 DSH 提示重启后，新建会话，在发送首条消息前选择 **Contaxis Managed**。执行 `/ctx`，确认输出包含以下状态。
 
 ```text
 Local management ready.
@@ -28,14 +28,14 @@ Contaxis Managed 沿用 Standard 的系统提示、工具和平台设置，由 `
 | `localManagement`    | 精简重复读取结果，按需补回原文                               |
 | `capacityManagement` | 评估上下文容量，生成交接记录和检查点。依赖 `localManagement` |
 
-会话空闲时可通过 `/contaxis compact` 或 `/compact` 请求压缩。Agent 可调用 `contaxis_request_compaction` 请求在下一步评估容量。是否执行压缩取决于当前预算、原文保护要求及工具调用的完整性。
+会话空闲时可通过 `/compact` 请求压缩。Agent 可调用 `contaxis_request_compaction` 请求在下一步评估容量。是否执行压缩取决于当前预算、原文保护要求及工具调用的完整性。
 
 ## 回查工具输出
 
-执行 `/contaxis inspect`，从输出中定位原始事件、文本块和可回查范围。例如，输出包含 `Recall ranges #18 block 0 [6,15).` 时，可执行以下命令。
+执行 `/probe`，从输出中定位原始事件、文本块和可回查范围。可回查的行会直接给出命令，例如 `Recall: /recall #18 0 [6,15)`，复制执行即可。
 
 ```text
-/contaxis recall #18 0 [6,15)
+/recall #18 0 [6,15)
 ```
 
 `#18` 为原始工具结果的事件序号，`0` 为文本块索引。区间 `[6,15)` 按 Unicode 码点计数，从零开始，包含起点、排除终点。
@@ -53,10 +53,10 @@ Contaxis Managed 沿用 Standard 的系统提示、工具和平台设置，由 `
 
 | 现象                                     | 处理方式                                                     |
 | ---------------------------------------- | ------------------------------------------------------------ |
-| 找不到 `/contaxis`                       | 确认插件已启用，并在新会话中选择 Contaxis Managed            |
+| 找不到 `/ctx`                            | 确认插件已启用，并在新会话中选择 Contaxis Managed            |
 | `Unknown agent preset: contaxis-managed` | 检查当前配置是否已加载 Contaxis Managed 预设，按提示重启 DSH |
-| `Capacity management blocked`            | 查看 `/contaxis status` 中的阻止原因，检查压缩引擎是否已加载 |
+| `Capacity management blocked`            | 查看 `/ctx` 中的阻止原因，检查压缩引擎是否已加载             |
 | `No compactable history yet.`            | 当前没有可安全压缩的历史区间，可继续会话                     |
-| `Recall blocked`                         | 用 `/contaxis inspect` 核对事件序号、文本块和可用区间        |
+| `Recall blocked`                         | 用 `/probe` 核对事件序号、文本块和可用区间                   |
 
-`status` 和 `inspect` 仅读取已提交的会话状态。Contaxis 在本地生成诊断信息。提交问题时，请仅附与故障相关的脱敏输出。
+`/ctx` 和 `/probe` 仅读取已提交的会话状态。Contaxis 在本地生成诊断信息。提交问题时，请仅附与故障相关的脱敏输出。

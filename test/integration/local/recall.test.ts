@@ -12,7 +12,7 @@ import { FixtureCompaction, registerReadTool, send, withDshFixture } from '../..
 
 const text = (value: string) => ({ type: 'text' as const, text: value })
 const signal = () => new AbortController().signal
-const history = 'abc\r\n𠮷/contaxis recall rest of original output '.repeat(10)
+const history = 'abc\r\n𠮷/recall rest of original output '.repeat(10)
 const slice = (start: number, end: number) => Array.from(history).slice(start, end).join('')
 
 async function setup(ctx: Context, canManage = (_agent: Agent) => true, toolText = history) {
@@ -46,7 +46,7 @@ async function setup(ctx: Context, canManage = (_agent: Agent) => true, toolText
   return {
     protects: (agent: Agent) => handlers.get(agent)?.protects(agent),
     async recall(agent: Agent, seq: number, start: number, end: number) {
-      const command = await ctx.commands.execute(agent, `/fixture-recall recall #${seq} 0 [${start},${end})`, [], signal())
+      const command = await ctx.commands.execute(agent, `/fixture-recall #${seq} 0 [${start},${end})`, [], signal())
       assert.ok(command)
       return command.result
     },

@@ -10,19 +10,25 @@ it('resolves read commands only in a managed preset and leaves slash text in its
     const managed = (await create('managed')).agent
     const unmanaged = (await create('unmanaged', emptyPreset)).agent
     const signal = new AbortController().signal
-    expect(ctx.commands.list(managed)).toContainEqual(expect.objectContaining({ name: 'contaxis', input: { hint: 'status | inspect' } }))
-    expect(ctx.commands.list(unmanaged)).not.toContainEqual(expect.objectContaining({ name: 'contaxis' }))
-    expect(ctx.commands.find(managed, 'contaxis')?.recordInput).toBe(false)
-    expect(ctx.commands.find(unmanaged, 'contaxis')).toBeUndefined()
-    expect(await ctx.commands.execute(unmanaged, '/contaxis status', [], signal)).toBeUndefined()
-    expect(await ctx.commands.execute(unmanaged, '/contaxis inspect', [], signal)).toBeUndefined()
+    const managedNames = ctx.commands.list(managed).map(({ name }) => name)
+    const unmanagedNames = ctx.commands.list(unmanaged).map(({ name }) => name)
+    expect(managedNames).toEqual(expect.arrayContaining(['ctx', 'probe']))
+    expect(managedNames).not.toContain('recall')
+    expect(unmanagedNames).not.toContain('ctx')
+    expect(unmanagedNames).not.toContain('probe')
+    expect(ctx.commands.find(managed, 'ctx')?.input).toBeUndefined()
+    expect(ctx.commands.find(managed, 'ctx')?.recordInput).toBe(false)
+    expect(ctx.commands.find(managed, 'probe')?.recordInput).toBe(false)
+    expect(ctx.commands.find(unmanaged, 'ctx')).toBeUndefined()
+    expect(await ctx.commands.execute(unmanaged, '/ctx', [], signal)).toBeUndefined()
+    expect(await ctx.commands.execute(unmanaged, '/probe', [], signal)).toBeUndefined()
 
     await readCommands(ctx, managed)
     expect(model.requests).toHaveLength(0)
     const managedBoundary = managed.session.seq
 
-    const userText = '/contaxis status'
-    const toolText = '/contaxis inspect'
+    const userText = '/ctx'
+    const toolText = '/probe'
     registerReadTool(ctx, toolText)
     model.enqueue(managed, { outcome: 'tool' })
     await send(managed, userText)
@@ -39,8 +45,8 @@ it('resolves read commands only in a managed preset and leaves slash text in its
     const { session } = managed
     const boundary = session.seq
     const messages = session.deriveMessages()
-    const result = await ctx.commands.execute(managed, '/contaxis compact', [], signal)
-    expect(result?.result.kind).toBe('error')
+    const result = await ctx.commands.execute(managed, '/ctx extra', [], signal)
+    expect(result?.result).toMatchObject({ kind: 'error', text: 'Contaxis: /ctx does not take arguments.' })
     expect((await session.readEvents(boundary, session.seq)).map((event) => event.type)).toEqual(['command/run', 'command/done'])
     expect(session.deriveMessages()).toEqual(messages)
     expect(model.requests).toHaveLength(2)

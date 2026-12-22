@@ -95,8 +95,8 @@ async function worker(phase, root, fixtureUrl) {
       assert.equal(ctx.get('compaction'), undefined)
       assert.equal(ctx.agentPresets.serviceFor(agent, 'toolResultPruner'), undefined)
       assert.equal(ctx.commands.find(agent, 'compact')?.definitionId, '@deepseek-ai/dsh-command-compact')
-      assert.match(ctx.commands.find(agent, 'contaxis')?.input?.hint ?? '', /\bcompact\b/u)
-      assert.equal((await run('/contaxis status'))?.result.kind, 'success')
+      assert.equal(ctx.commands.find(agent, 'recall')?.input?.hint, '#event block [start,end)')
+      assert.equal((await run('/ctx'))?.result.kind, 'success')
 
       if (seed) {
         const restoredModel = 'fixture-after-reopen'

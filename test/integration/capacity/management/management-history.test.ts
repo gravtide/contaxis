@@ -17,7 +17,7 @@ const ordinary = () => new AbortController().signal
 it('points a human recall at the verified tool channel and recovers the exact saved span in the tool role', async () => {
   await withCapacityFixture(async ({ ctx, create, model, workspace, resume }) => {
     const path = 'retired-report.txt'
-    const exact = 'Calibration note 🧭 /contaxis compact'
+    const exact = 'Calibration note 🧭 /compact'
     const text = readFixtureLines.map((line, i) => (i === 14 ? exact : line)).join('\r\n') + '\r\n'
     await writeFile(join(workspace, path), text)
     const handle = await create('history-agent', capacityPresets.managed)
@@ -44,11 +44,11 @@ it('points a human recall at the verified tool channel and recovers the exact sa
     const { agent: reopened } = resumed
     const calls = model.requests.length
 
-    const inspect = await ctx.commands.execute(reopened, '/contaxis inspect', [], ordinary())
+    const inspect = await ctx.commands.execute(reopened, '/probe', [], ordinary())
     expect(inspect?.result.kind).toBe('success')
     expect(inspect?.result.text).toContain('contaxis_recall(' + JSON.stringify({ ...span, start: 0, end: Array.from(block.text).length }) + ')')
     expect(inspect?.result.text).not.toContain(exact)
-    const recall = '/contaxis recall #' + span.seq + ' 0 [' + span.start + ',' + span.end + ')'
+    const recall = '/recall #' + span.seq + ' 0 [' + span.start + ',' + span.end + ')'
     const unavailable = await ctx.commands.execute(reopened, recall, [], ordinary())
     expect(unavailable?.result.kind).toBe('error')
     expect(unavailable?.result.text).toContain('contaxis_recall(' + JSON.stringify(span) + ')')
@@ -74,7 +74,7 @@ it('points a human recall at the verified tool channel and recovers the exact sa
     expect(unconfirmed?.text).toContain(`Presentation unconfirmed for visible ranges ${formatRecallSpan(span)}.`)
     expect(unconfirmed?.text).not.toContain('Presentation confirmed')
     expect(unconfirmed?.text).not.toContain(historyToolName + '(')
-    const wider = `/contaxis recall #${span.seq} 0 [${span.start},${span.end + 1})`
+    const wider = `/recall #${span.seq} 0 [${span.start},${span.end + 1})`
     const missing = { ...span, start: span.end, end: span.end + 1 }
     const partial = (await ctx.commands.execute(reopened, wider, [], ordinary()))?.result
     expect(partial?.text).toContain(`Presentation unconfirmed for visible ranges ${formatRecallSpan(span)}.`)

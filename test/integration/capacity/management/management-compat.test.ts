@@ -10,12 +10,13 @@ it('keeps the M1 command surface and leaves M2 as local-only under model pressur
   await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
     const { agent: native } = await create('m1-capacity-opt-out', capacityPresets.native)
     const { agent: local } = await create('m2-capacity-opt-out', capacityPresets.local)
-    const hint = (agent: typeof local) => ctx.commands.list(agent).find(({ name }) => name === 'contaxis')?.input?.hint
-    expect(hint(native)).toBe('status | inspect')
-    expect(hint(local)).toBe('status | inspect | recall #event block [start,end)')
-    expect(ctx.commands.list(local).some(({ name }) => name === 'compact')).toBe(true)
-    const compact = await ctx.commands.execute(local, '/contaxis compact', [], new AbortController().signal)
-    expect(compact?.result.kind).toBe('error')
+    const names = (agent: typeof local) => ctx.commands.list(agent).map(({ name }) => name)
+    expect(names(native)).toEqual(expect.arrayContaining(['ctx', 'probe']))
+    expect(names(native)).not.toContain('recall')
+    expect(names(local)).toEqual(expect.arrayContaining(['ctx', 'probe', 'recall', 'compact']))
+    expect(ctx.commands.find(local, 'recall')?.input?.hint).toBe('#event block [start,end)')
+    const compact = await ctx.commands.execute(local, '/compact', [], new AbortController().signal)
+    expect(compact?.result).toMatchObject({ kind: 'success', text: 'No compactable history yet.' })
 
     const file = 'review-record.txt'
     await writeFile(join(workspace, file), readFixtureLines.join('\r\n') + '\r\n')

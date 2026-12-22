@@ -43,7 +43,7 @@ describe('closed-group pagination budget', () => {
     expect(page.tokens + 200).toBeLessThanOrEqual(700)
     expect(plan.savedTokens).toBe(price(input.text) - page.tokens)
     expect(renderResultPage(15, points, page.retained)).toEqual({ text: page.text, omitted: page.omitted })
-    expect(page.omitted.every(({ start, end }) => page.text.includes(`/contaxis recall #15 0 [${start},${end})`))).toBe(true)
+    expect(page.omitted.every(({ start, end }) => page.text.includes(`/recall #15 0 [${start},${end})`))).toBe(true)
     expect([...page.retained, ...page.omitted].reduce((sum, { start, end }) => sum + end - start, 0)).toBe(points.length)
   })
 

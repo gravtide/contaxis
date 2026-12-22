@@ -33,17 +33,29 @@ function estimateTokens(agent: Agent, meter: TokenMeter | undefined): number | '
   }
 }
 
-function formatStatus(agent: Agent, view: ReadView, tokens: number | 'unknown', localManagement: LocalManagementStatus): string {
+const brand = 'Contaxis: '
+
+/** Prefix one user-facing result once; the first line closes as a sentence. */
+function branded(result: CommandResult): CommandResult {
+  const text = result.text
+  if (text === undefined) return result
+  const sentence = /[.!?)]$/u.test(text) ? text : text + '.'
+  const output = brand + sentence
+  return result.kind === 'error' ? { kind: 'error', text: output } : { ...result, text: output }
+}
+
+function formatStatus(agent: Agent, view: ReadView, tokens: number | 'unknown', localManagement: LocalManagementStatus) {
   const { snapshot, requests, attempts, returned, failed, cancelled, unknown, unmapped, latest } = view
   const available = snapshot && !snapshot.uncertain
-  return [
-    `Contaxis active. Agent ${agent.status}. Estimated tokens ${tokens}.`,
-    `Local management ${localManagement}.`,
-    `Visible nodes ${available ? snapshot.visible.length : 'unknown'}. Adopted replacements ${available ? snapshot.replacements : 'unknown'}.`,
-    `Requests ${requests}, attempts ${attempts}, returned ${returned}, failed ${failed}, cancelled ${cancelled}, outcome unknown ${unknown}.`,
-    `Presented nodes this runtime ${view.presented.size}. Returned attempts with unknown range ${unmapped}.`,
-    ...(latest ? [`Latest attempt ${latest.turn}/${latest.step}/${latest.attempt} ${latest.outcome}.`] : []),
-  ].join('\n')
+  return {
+    qualitative: [`active. Agent ${agent.status}. Estimated tokens ${tokens}.`, `Local management ${localManagement}.`],
+    ledger: [
+      `Visible nodes ${available ? snapshot.visible.length : 'unknown'}. Adopted replacements ${available ? snapshot.replacements : 'unknown'}.`,
+      `Requests ${requests}, attempts ${attempts}, returned ${returned}, failed ${failed}, cancelled ${cancelled}, outcome unknown ${unknown}.`,
+      `Presented nodes this runtime ${view.presented.size}. Returned attempts with unknown range ${unmapped}.`,
+      ...(latest ? [`Latest attempt ${latest.turn}/${latest.step}/${latest.attempt} ${latest.outcome}.`] : []),
+    ],
+  }
 }
 
 function eventPositions(seqs: readonly number[]): string {
@@ -249,48 +261,31 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
     }
   }
   ctx.commands.register({
-    name: 'contaxis',
-    description: capacityEnabled
-      ? 'Show status, inspect event positions, recall a range, or compact historical context.'
-      : recall
-        ? 'Show status, inspect event positions, or recall an exact historical range.'
-        : 'Show Contaxis status or inspect visible event positions.',
-    input: {
-      hint: capacityEnabled
-        ? 'status | inspect | recall #event block [start,end) | compact'
-        : recall
-          ? 'status | inspect | recall #event block [start,end)'
-          : 'status | inspect',
+    name: 'ctx',
+    description: 'Show Contaxis status: agent state, context estimate, and management readiness.',
+    recordInput: false,
+    async handler(invocation): Promise<CommandResult> {
+      const { agent, rawInput } = invocation
+      if (rawInput.trim().length > 0) return branded({ kind: 'error', text: '/ctx does not take arguments.' })
+      const view = host.read(agent.session)
+      const { qualitative, ledger } = formatStatus(agent, view, estimateTokens(agent, ctx.get('tokenMeter')), accessFor(agent).status)
+      const issue = recall?.lastIssue(agent)
+      const rows = [...qualitative]
+      if (capacityEnabled) rows.push(capacity?.status(agent) ?? 'Capacity management blocked: controlled engine unavailable.')
+      if (capacityTools?.requested(agent)) rows.push('Capacity review requested for the next normal step.')
+      if (issue) rows.push('Recall blocked: ' + issue)
+      rows.push(...ledger)
+      return branded({ kind: 'success', text: rows.join('\n') })
     },
+  })
+  ctx.commands.register({
+    name: 'probe',
+    description: 'Probe the evidence behind the visible context: sources, replacements, memory, and recallable ranges.',
     recordInput: false,
     async handler(invocation): Promise<CommandResult> {
       const { agent, rawInput, signal } = invocation
-      const action = rawInput.trim()
-      if (capacityEnabled && /^compact(?:\s|$)/u.test(action)) {
-        if (action !== 'compact') return { kind: 'error', text: 'Usage: /contaxis compact (no arguments)' }
-        return capacity?.compact(invocation) ?? { kind: 'error', text: 'Capacity management is unavailable in this preset.' }
-      }
-      if (recall && /^recall(?:\s|$)/u.test(action)) return recall(invocation)
-      if (action !== 'status' && action !== 'inspect') {
-        return {
-          kind: 'error',
-          text: capacityEnabled
-            ? 'Use /contaxis status, /contaxis inspect, /contaxis recall #18 0 [6,15), or /contaxis compact.'
-            : recall
-              ? 'Use /contaxis status, /contaxis inspect, or /contaxis recall #18 0 [6,15).'
-              : 'Use /contaxis status or /contaxis inspect.',
-        }
-      }
+      if (rawInput.trim().length > 0) return branded({ kind: 'error', text: '/probe does not take arguments.' })
       const view = host.read(agent.session)
-      if (action === 'status') {
-        const status = formatStatus(agent, view, estimateTokens(agent, ctx.get('tokenMeter')), accessFor(agent).status)
-        const issue = recall?.lastIssue(agent)
-        const rows = [status]
-        if (capacityEnabled) rows.push(capacity?.status(agent) ?? 'Capacity management blocked: controlled engine unavailable.')
-        if (capacityTools?.requested(agent)) rows.push('Capacity review requested for the next normal step.')
-        if (issue) rows.push('Recall blocked: ' + issue)
-        return { kind: 'success', text: rows.join('\n') }
-      }
       const text = formatInspect(view)
       const ranges = recall && canManage(agent) && view.snapshot ? await inspectRecallRanges(ctx, agent, view.snapshot) : []
       const memory = formatMemoryInspect(manage?.memoryOf(agent) ?? [], agent.session.seq - 1)
@@ -301,12 +296,23 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
       const issue = recall?.lastIssue(agent)
       const lookup = manage?.lastReadLookupIssue(agent)
       const lookupRows = lookup ? ['Automatic read lookup: ' + lookup] : []
-      return {
+      return branded({
         kind: 'success',
         text: [text, ...ranges, ...historicalRanges, ...memory, ...(history?.memory ?? []), ...lookupRows, ...(issue ? ['Recall blocked: ' + issue] : [])].join(
           '\n'
         ),
-      }
+      })
     },
   })
+  const recallCommand = recall
+  if (recallCommand)
+    ctx.commands.register({
+      name: 'recall',
+      description: 'Recall an exact original range of an older tool result.',
+      input: { hint: '#event block [start,end)' },
+      recordInput: false,
+      async handler(invocation): Promise<CommandResult> {
+        return branded(await recallCommand(invocation))
+      },
+    })
 }

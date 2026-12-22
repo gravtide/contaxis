@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Contaxis",
-    "description": "Optional Contaxis Managed preset for DeepSeek Harness. Install this bundle, open a new session, and select Contaxis Managed; Standard stays the default. Adds /contaxis status, inspect, recall, compact, and exact historical recall. Requires DSH 0.3.0-rc.3."
+    "description": "Optional Contaxis Managed preset for DeepSeek Harness. Install this bundle, open a new session, and select Contaxis Managed; Standard stays the default. Adds /ctx, /probe, /recall, /compact, and exact historical recall. Requires DSH 0.3.0-rc.3."
   }
 }

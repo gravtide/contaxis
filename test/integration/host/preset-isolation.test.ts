@@ -14,10 +14,10 @@ import { readFileThroughAgent, readFixtureLines } from '../../support/read-fixtu
 
 const reviewTool = 'contaxis_request_compaction'
 const managedTools = [reviewTool, historyToolName] as const
-const commandHints = {
-  [capacityPresets.native]: 'status | inspect',
-  [capacityPresets.local]: 'status | inspect | recall #event block [start,end)',
-  [capacityPresets.managed]: 'status | inspect | recall #event block [start,end) | compact',
+const recallHints = {
+  [capacityPresets.native]: undefined,
+  [capacityPresets.local]: '#event block [start,end)',
+  [capacityPresets.managed]: '#event block [start,end)',
 } as const
 const signal = () => new AbortController().signal
 
@@ -50,7 +50,7 @@ it('keeps native, local-only and fully managed live sessions isolated in one hos
       const native = (await create('isolation-native', capacityPresets.native)).agent
       const local = (await create('isolation-local', capacityPresets.local)).agent
       const managed = (await create('isolation-managed', capacityPresets.managed)).agent
-      const sessions: [Agent, keyof typeof commandHints][] = [
+      const sessions: [Agent, keyof typeof recallHints][] = [
         [native, capacityPresets.native],
         [local, capacityPresets.local],
         [managed, capacityPresets.managed],
@@ -58,12 +58,13 @@ it('keeps native, local-only and fully managed live sessions isolated in one hos
 
       for (const [agent, presetId] of sessions) {
         const catalog = ctx.commands.list(agent)
-        expect(catalog.find(({ name }) => name === 'contaxis')).toMatchObject({
-          name: 'contaxis',
-          input: { hint: commandHints[presetId] },
-        })
+        expect(catalog.find(({ name }) => name === 'ctx')?.input).toBeUndefined()
+        expect(catalog.find(({ name }) => name === 'probe')?.input).toBeUndefined()
+        expect(catalog.find(({ name }) => name === 'recall')?.input?.hint).toBe(recallHints[presetId])
+        expect(ctx.commands.find(agent, 'ctx')?.recordInput).toBe(false)
+        expect(ctx.commands.find(agent, 'probe')?.recordInput).toBe(false)
+        if (presetId !== capacityPresets.native) expect(ctx.commands.find(agent, 'recall')?.recordInput).toBe(false)
         expect(catalog.some(({ name }) => name === 'compact')).toBe(true)
-        expect(ctx.commands.find(agent, 'contaxis')?.recordInput).toBe(false)
         expect(ctx.commands.find(agent, 'compact')).toBeDefined()
       }
 
@@ -101,13 +102,11 @@ it('keeps native, local-only and fully managed live sessions isolated in one hos
       expect(localView.status).not.toContain('Capacity management')
       expect(managedView.status).toContain('Capacity management ready.')
 
-      const unsupported = await ctx.commands.execute(native, '/contaxis recall #1 0 [0,1)', [], signal())
-      expect(unsupported?.result).toMatchObject({ kind: 'error', text: 'Use /contaxis status or /contaxis inspect.' })
-      const localCompact = await ctx.commands.execute(local, '/contaxis compact', [], signal())
-      expect(localCompact?.result).toMatchObject({
-        kind: 'error',
-        text: 'Use /contaxis status, /contaxis inspect, or /contaxis recall #18 0 [6,15).',
-      })
+      expect(ctx.commands.find(native, 'recall')).toBeUndefined()
+      const nativeArgs = await ctx.commands.execute(native, '/ctx extra', [], signal())
+      expect(nativeArgs?.result).toMatchObject({ kind: 'error', text: 'Contaxis: /ctx does not take arguments.' })
+      const localRecallUsage = await ctx.commands.execute(local, '/recall', [], signal())
+      expect(localRecallUsage?.result).toMatchObject({ kind: 'error', text: 'Contaxis: Use /recall #18 0 [6,15).' })
 
       const file = 'isolation-record.txt'
       await writeFile(join(workspace, file), readFixtureLines.join('\n') + '\n')
@@ -123,7 +122,7 @@ it('keeps native, local-only and fully managed live sessions isolated in one hos
         boundary: agent.session.seq,
       }))
       const beforeCompact = model.requests.length
-      const compact = await ctx.commands.execute(managed, '/contaxis compact', [], signal())
+      const compact = await ctx.commands.execute(managed, '/compact', [], signal())
       expect(compact?.result.kind, compact?.result.text).toBe('success')
       expect(compact?.result.text).toContain('Compacted')
       expect(model.requests).toHaveLength(beforeCompact)
@@ -160,9 +159,9 @@ it('keeps old and replacement sessions on the managed preset revision each joine
       await ctx.agentPresets.register(managedPresetRevision(presetId, false))
       const fresh = (await create('revision-new', presetId)).agent
 
-      const hint = (agent: Agent) => ctx.commands.list(agent).find(({ name }) => name === 'contaxis')?.input?.hint
-      expect(hint(old)).toBe(commandHints[capacityPresets.managed])
-      expect(hint(fresh)).toBe(commandHints[capacityPresets.local])
+      const statusText = async (agent: Agent) => (await ctx.commands.execute(agent, '/ctx', [], signal()))?.result.text ?? ''
+      expect(await statusText(old)).toContain('Capacity management ready.')
+      expect(await statusText(fresh)).not.toContain('Capacity management')
       for (const name of managedTools) {
         expect(ctx.tools.get(name, old)).toBeDefined()
         expect(ctx.tools.get(name, fresh)).toBeUndefined()
@@ -186,15 +185,10 @@ it('keeps old and replacement sessions on the managed preset revision each joine
       }
 
       const modelCalls = model.requests.length
-      const compact = await ctx.commands.execute(old, '/contaxis compact', [], signal())
+      const compact = await ctx.commands.execute(old, '/compact', [], signal())
       expect(compact?.result.kind, compact?.result.text).toBe('success')
       expect(compact?.result.text).toContain('Compacted')
       expect(await old.session.readEvents()).toContainEqual(expect.objectContaining({ type: 'compaction/summary' }))
-      const denied = await ctx.commands.execute(fresh, '/contaxis compact', [], signal())
-      expect(denied?.result).toMatchObject({
-        kind: 'error',
-        text: 'Use /contaxis status, /contaxis inspect, or /contaxis recall #18 0 [6,15).',
-      })
       expect(model.requests).toHaveLength(modelCalls)
     },
     { engine: ContaxisEngine, preset }

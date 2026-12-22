@@ -389,7 +389,7 @@ it.each(['missing', 'repeated'] as const)('rejects a native JSONL replacement wi
     async function assertRejected(owner: Agent, event: Result) {
       await expect(readToolReplacement(owner.session, event)).resolves.toBeUndefined()
       for (const { seq, block, start, end } of retained) {
-        const command = '/contaxis recall #' + seq + ' ' + block + ' [' + start + ',' + end + ')'
+        const command = '/recall #' + seq + ' ' + block + ' [' + start + ',' + end + ')'
         const result = await ctx.commands.execute(owner, command, [], new AbortController().signal)
         expect(result?.result).toMatchObject({ kind: 'error', text: expect.stringContaining('verified pruning history') })
       }
@@ -438,7 +438,7 @@ it('verifies an ordered native log excerpt with a separate recalled slice after 
     expect(beforeOffset).toBeGreaterThan(0)
     const start = Array.from(originalText(original).slice(0, beforeOffset)).length
     const span = { seq: original.seq, block: 0, start, end: start + omittedText.length }
-    const command = '/contaxis recall #' + span.seq + ' 0 [' + span.start + ',' + span.end + ')'
+    const command = '/recall #' + span.seq + ' 0 [' + span.start + ',' + span.end + ')'
     const signal = new AbortController().signal
     const queued = await ctx.commands.execute(agent, command, [], signal)
     expect(queued?.result).toMatchObject({ kind: 'success', text: expect.stringContaining('Queued recall') })

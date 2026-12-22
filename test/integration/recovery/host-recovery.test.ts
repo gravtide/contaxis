@@ -120,7 +120,7 @@ it('leaves a same-name source ambiguous until the user supplies its directory', 
     const before = await results(agent)
     await send(agent, query(16))
     expect(await results(agent)).toHaveLength(before.length)
-    const inspected = await ctx.commands.execute(agent, '/contaxis inspect', [], new AbortController().signal)
+    const inspected = await ctx.commands.execute(agent, '/probe', [], new AbortController().signal)
     expect(inspected?.result.text).toContain('More than one source path matches.')
     await send(agent, query(16, 'west/record.txt'))
     const recovered = (await results(agent)).at(-1)
@@ -263,7 +263,7 @@ it('reports the exact retired gap through inspect without changing the visible r
     await readFileThroughAgent(model, agent, { file_path: file })
     const [original] = await results(agent)
     await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
-    const compact = await ctx.commands.execute(agent, '/contaxis compact', [], new AbortController().signal)
+    const compact = await ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
     expect(compact?.result.kind, compact?.result.text).toBe('success')
     expect(agent.session.surface.nodes).not.toContain(original.seq)
     const id = agent.id
@@ -285,7 +285,7 @@ it('reports the exact retired gap through inspect without changing the visible r
     const surface = reopened.session.deriveMessages()
     const cursor = reopened.session.seq
     const count = model.requests.length
-    const inspected = await ctx.commands.execute(reopened, '/contaxis inspect', [], new AbortController().signal)
+    const inspected = await ctx.commands.execute(reopened, '/probe', [], new AbortController().signal)
     expect(inspected?.result.kind).toBe('success')
     const exactIssue = inspected?.result.text?.split('\n').find((line) => line.startsWith('Recall blocked:'))
     expect(
@@ -368,7 +368,7 @@ it('pauses while an unofficial read shadows the declared source and resumes afte
 it('reports lookup failures only after exact admission and clears them on the next ordinary turn', async () => {
   await withCapacityFixture(async ({ ctx, create, model, workspace }) => {
     const { agent } = await create('host-lookup-notices', capacityPresets.managed)
-    const inspect = async () => (await ctx.commands.execute(agent, '/contaxis inspect', [], new AbortController().signal))?.result.text
+    const inspect = async () => (await ctx.commands.execute(agent, '/probe', [], new AbortController().signal))?.result.text
     const off = ctx.on(
       'agent/request',
       async ({ agent: subject }, next) => {

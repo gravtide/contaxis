@@ -238,7 +238,7 @@ async function immediate(state, mode, selection) {
       assert.deepEqual(JSON.parse(call.data.arguments).questions, selection.questions ?? [question])
       assert.deepEqual(JSON.parse(body(result.data.message)), selection.batch)
       const source = { callSeq: call.seq, resultSeq: result.seq }
-      for (const [index, line] of ['/compact', '/contaxis compact'].entries()) {
+      for (const [index, line] of ['/compact', '/compact'].entries()) {
         await pad(index)
         const summary = await compact(line)
         adopted.push(summary.seq + 1)
@@ -303,7 +303,7 @@ async function delayed(state, pasted) {
     assert.equal(view.settled.length, pasted ? 0 : 1)
     if (!pasted) assert.equal(ctx.userQuestions.answer(agent, callId, choices[1].batch), false)
     await pad(1)
-    const summary = await compact('/contaxis compact', !pasted && state.baseline ? 'error' : 'success')
+    const summary = await compact('/compact', !pasted && state.baseline ? 'error' : 'success')
     if (state.baseline && !pasted) assert.match(summary.data.error, /policy declined to compile/u)
     else {
       assert.ok(summary.data.shadowedSeqs.includes(admitted.seq))
@@ -397,7 +397,7 @@ async function previousArtifact(state) {
     const older = recipe(before.summary)
     assert.equal(older.schema, 'contaxis-handoff/3')
     await pad(1)
-    const summary = await compact('/contaxis compact')
+    const summary = await compact('/compact')
     assert.ok(summary.data.shadowedSeqs.includes(seed.checkpoint), 'The candidate must extract the previous checkpoint')
     const adopted = recipe(summary)
     assert.ok(older.sources.every(({ seq, block }) => adopted.sources.some((source) => source.seq === seq && source.block === block)))

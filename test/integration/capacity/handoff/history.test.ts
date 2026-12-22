@@ -65,7 +65,7 @@ async function evidenceTurn(model: DshFixture['model'], agent: Agent, args: Reco
 
 async function prepareEvidence({ ctx, model, workspace }: DshFixture, agent: Agent) {
   const path = join(workspace, evidenceName)
-  const record = ['Original 🧭 diagnostics. /contaxis compact', ...readFixtureLines].join('\r\n') + '\r\n'
+  const record = ['Original 🧭 diagnostics. /compact', ...readFixtureLines].join('\r\n') + '\r\n'
   await writeFile(path, record)
   await readFileThroughAgent(model, agent, { file_path: evidenceName }, 'Check the diagnostic report')
   const original = (await agent.session.readEvents()).find((event) => event.type === 'tool/result' && event.surfaceOp === 'append')
@@ -73,10 +73,10 @@ async function prepareEvidence({ ctx, model, workspace }: DshFixture, agent: Age
   const block = original.data.message.content[0]
   assert.ok(block?.type === 'text')
   await expect.poll(() => read(ctx, agent.session).presented.get(original.seq)?.complete).toBe(true)
-  const compacted = await ctx.commands.execute(agent, '/contaxis compact', [], signal())
+  const compacted = await ctx.commands.execute(agent, '/compact', [], signal())
   expect(compacted?.result.kind).toBe('success')
   expect(agent.session.surface.nodes).not.toContain(original.seq)
-  expect(block.text).toContain('Original 🧭 diagnostics. /contaxis compact')
+  expect(block.text).toContain('Original 🧭 diagnostics. /compact')
   return { original, points: Array.from(block.text), path }
 }
 
@@ -107,7 +107,7 @@ it('recovers bounded original slices through a real tool after reopen and subtra
     expect(proof).toMatchObject({ checkpointSeq: before?.checkpointSeq, returned: { ...requested, end: next.start } })
     expect(proof.returned.end - proof.returned.start).toBeLessThanOrEqual(1024)
     expect(first.data.message.content).toContainEqual({ type: 'text', text: points.slice(requested.start, next.start).join('') })
-    expect(first.data.message.content[1]).toMatchObject({ text: expect.stringContaining('/contaxis compact') })
+    expect(first.data.message.content[1]).toMatchObject({ text: expect.stringContaining('/compact') })
     expect(first.data.message.content[0]).toMatchObject({ text: expect.stringContaining('Next missing range') })
     expect(ctx.tokenMeter.estimateMessage(first.data.message)).toBeLessThanOrEqual(512)
     const partial = await history.locate(reopened.agent, requested)
@@ -235,14 +235,14 @@ it('follows a nested checkpoint through an M2 replacement and ignores a policy-a
     expect(position).toBeGreaterThanOrEqual(0)
     const start = Array.from(originalText.text.slice(0, position)).length
     const requested = { seq: original.seq, block: 0, start, end: start + Array.from(line).length }
-    expect((await ctx.commands.execute(agent, '/contaxis compact', [], signal()))?.result.kind).toBe('success')
+    expect((await ctx.commands.execute(agent, '/compact', [], signal()))?.result.kind).toBe('success')
     const first = await history.locate(agent, requested)
     assert.ok(first)
     expect((await session.readEvents()).find((event) => event.type === 'compaction/summary')?.data.shadowedSeqs).toContain(replacement.seq)
 
     await writeFile(path, ['Changed value on disk', ...readFixtureLines].join('\n'))
     await readFileThroughAgent(model, agent, { file_path: evidenceName }, 'Read the current version')
-    expect((await ctx.commands.execute(agent, '/contaxis compact', [], signal()))?.result.kind).toBe('success')
+    expect((await ctx.commands.execute(agent, '/compact', [], signal()))?.result.kind).toBe('success')
     const second = await history.locate(agent, requested)
     assert.ok(second)
     expect(second.checkpointSeq).not.toBe(first.checkpointSeq)

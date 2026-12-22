@@ -107,11 +107,11 @@ async function inducePressure(fixture: ReadFixture, agent: Agent, removableToken
   return { events: await agent.session.readEvents(start), start, requests, window }
 }
 
-it.each(['/compact', '/contaxis compact'])('keeps host context in place and compacts a later closed turn after %s', async (command) => {
+it('keeps host context in place and compacts a later closed turn', async () => {
   await withCapacityFixture(async (fixture) => {
-    const { agent, firstNodes, injected, east, west } = await hostHistory(fixture, 'host-manual-' + command.length)
+    const { agent, firstNodes, injected, east, west } = await hostHistory(fixture, 'host-manual')
     const before = [...agent.session.surface.nodes]
-    const result = await fixture.ctx.commands.execute(agent, command, [], new AbortController().signal)
+    const result = await fixture.ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
     expect(result?.result.kind).toBe('success')
     const events = await agent.session.readEvents()
     const summary = events.filter((event) => event.type === 'compaction/summary').at(-1)
@@ -207,9 +207,9 @@ it('still declines when host context cannot be separated from the only reducible
     injectStandardHostContext(fixture.ctx, agent)
     const source = await recordRead(fixture, agent, 'only', 'Review the only runner.', 55)
     const before = [...agent.session.surface.nodes]
-    const manual = await fixture.ctx.commands.execute(agent, '/contaxis compact', [], new AbortController().signal)
+    const manual = await fixture.ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
     expect(manual?.result.kind).toBe('error')
-    expect(manual?.result.text).toContain('declined')
+    expect(manual?.result.text).toContain('could not produce a useful summary')
     expect((await agent.session.readEvents()).filter((event) => event.type === 'compaction/summary')).toEqual([])
     expect(agent.session.surface.nodes).toEqual(before)
 

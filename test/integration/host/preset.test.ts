@@ -115,3 +115,33 @@ it('keeps a preset read-only when its scope cannot reach session persistence', a
     await expectLocalManagement(ctx, agent, 'blocked: metering or persistence unavailable')
   })
 })
+
+it('brands command output and orders the status summary before its ledger', async () => {
+  await withDshFixture(async ({ ctx, create }) => {
+    await loadContaxis(ctx)
+    installFixturePlugins(ctx)
+    const id = 'command-output'
+    await ctx.agentPresets.register({ id, plugins: [contaxis(true), compactionGroup('compaction', false)] })
+    const { agent } = await create(id, id)
+    const signal = new AbortController().signal
+
+    const status = await ctx.commands.execute(agent, '/ctx', [], signal)
+    expect(status?.result.kind).toBe('success')
+    const lines = (status?.result.text ?? '').split('\n')
+    expect(lines[0]).toMatch(/^Contaxis: active\. Agent \w+\. Estimated tokens (?:\d+|unknown)\.$/u)
+    expect(lines[1]).toBe('Local management ready.')
+    expect(lines[2]).toMatch(/^Visible nodes \d+\. Adopted replacements \d+\.$/u)
+    expect(lines[3]).toMatch(/^Requests \d+, attempts \d+, returned \d+, failed \d+, cancelled \d+, outcome unknown \d+\.$/u)
+    expect(lines[4]).toMatch(/^Presented nodes this runtime \d+\. Returned attempts with unknown range \d+\.$/u)
+
+    const inspect = await ctx.commands.execute(agent, '/probe', [], signal)
+    expect(inspect?.result.text?.split('\n')[0]).toMatch(/^Contaxis: Visible nodes \d+ of \d+ at revision \d+\.$/u)
+    const recall = await ctx.commands.execute(agent, '/recall 18 0 [6,15)', [], signal)
+    expect(recall?.result).toMatchObject({ kind: 'error', text: 'Contaxis: Use /recall #18 0 [6,15).' })
+    const usage = await ctx.commands.execute(agent, '/ctx nope', [], signal)
+    expect(usage?.result).toMatchObject({ kind: 'error', text: 'Contaxis: /ctx does not take arguments.' })
+    const probeUsage = await ctx.commands.execute(agent, '/probe nope', [], signal)
+    expect(probeUsage?.result).toMatchObject({ kind: 'error', text: 'Contaxis: /probe does not take arguments.' })
+    expect(await ctx.commands.execute(agent, '/contaxis status', [], signal)).toBeUndefined()
+  })
+})

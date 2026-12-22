@@ -206,14 +206,14 @@ it('unions manual recall and automatic coverage on their original tool pair', as
     const { agent, source, turn } = await excerpted(fixture, 'b1-manual-overlap')
     const { start, end } = lineSpan(source, 16)
     const count = model.requests.length
-    const accepted = await ctx.commands.execute(agent, '/contaxis recall #' + source.seq + ' 0 [' + start + ',' + end + ')', [], new AbortController().signal)
+    const accepted = await ctx.commands.execute(agent, '/recall #' + source.seq + ' 0 [' + start + ',' + end + ')', [], new AbortController().signal)
     expect(accepted?.result).toMatchObject({ kind: 'success', text: expect.stringContaining('Queued recall') })
     expect(model.requests).toHaveLength(count)
 
     const request = await turn(query('15 至 17'))
     assertRows(request.messages, pairedRead(request.messages, source), [15, 16, 17, 32])
     expect(occurrences(request.messages, row(18))).toBe(0)
-    const again = await ctx.commands.execute(agent, '/contaxis recall #' + source.seq + ' 0 [' + start + ',' + end + ')', [], new AbortController().signal)
+    const again = await ctx.commands.execute(agent, '/recall #' + source.seq + ' 0 [' + start + ',' + end + ')', [], new AbortController().signal)
     expect(again?.result).toMatchObject({ kind: 'success', text: expect.stringContaining('Already visible') })
   }, composition)
 })

@@ -88,8 +88,8 @@ it('observes one managed request per step across two retained revisions and an e
     const unmanagedView = read(ctx, unmanaged.session)
     expect(unmanagedView).toMatchObject({ requests: 0, attempts: 0, returned: 0 })
     expect(unmanagedView.presented.size).toBe(0)
-    expect(ctx.commands.find(unmanaged, 'contaxis')).toBeUndefined()
-    expect(await ctx.commands.execute(unmanaged, '/contaxis status', [], new AbortController().signal)).toBeUndefined()
+    expect(ctx.commands.find(unmanaged, 'ctx')).toBeUndefined()
+    expect(await ctx.commands.execute(unmanaged, '/ctx', [], new AbortController().signal)).toBeUndefined()
 
     expect(model.requests).toHaveLength(5)
     await readCommands(ctx, old)

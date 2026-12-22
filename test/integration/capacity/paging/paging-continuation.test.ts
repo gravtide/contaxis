@@ -177,7 +177,7 @@ it.each(['direct-page', 'complete-recall'] as const)('allows the official manual
         assert.ok(block.type === 'text')
         const end = Array.from(block.text).length
         const locator = '#' + original.seq + ' 0 [0,' + end + ')'
-        expect((await ctx.commands.execute(subject, '/contaxis recall ' + locator, [], signal))?.result.kind).toBe('success')
+        expect((await ctx.commands.execute(subject, '/recall ' + locator, [], signal))?.result.kind).toBe('success')
         requests.push({ locator, id: original.data.message.id, seq: original.seq, end })
       }
       await send(subject, 'Review both full logs before you finish, please.')
@@ -199,7 +199,7 @@ it.each(['direct-page', 'complete-recall'] as const)('allows the official manual
         expect(read(ctx, subject.session).presented.get(event.seq)).toMatchObject({ complete: false })
         const tool = model.requests[2].messages.find((message) => message.role === 'tool' && message.id === id)
         expect(tool?.content.length).toBeGreaterThan(1)
-        const command = await ctx.commands.execute(subject, '/contaxis recall ' + locator, [], signal)
+        const command = await ctx.commands.execute(subject, '/recall ' + locator, [], signal)
         expect(command?.result.text).toContain('Already visible')
       }
       await send(subject, 'The review is done. Continue with the next schedule.')

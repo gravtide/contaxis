@@ -502,7 +502,7 @@ it.each(['retained', 'missing'])('reopens a retired choice with %s explicit conf
     const address = '#' + source.seq + ' block 0 [' + from + ',' + to + ')'
     const count = model.requests.length
     const visible = reopened.session.deriveMessages()
-    const inspected = await ctx.commands.execute(reopened, '/contaxis inspect', [], signal())
+    const inspected = await ctx.commands.execute(reopened, '/probe', [], signal())
     expect(inspected?.result.kind).toBe('success')
     if (witness === 'retained') expect(inspected?.result.text).toContain(address)
     else {
