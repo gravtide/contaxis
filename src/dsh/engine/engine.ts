@@ -12,9 +12,18 @@ import { isDeepStrictEqual } from 'node:util'
 import { handoffModel, handoffProvider } from '../../compaction/handoff'
 import { sessionKeyFromHeader } from '../../session/session-log'
 import { sameSessionKey } from '../../session/sources'
+import { ManualCompactionRefusal, RepeatedCompactionFailure } from './engine-failure'
 import type { CompactionPlan, EngineAdoption, EngineFailure, EngineInput, EnginePolicy, LocalSummary } from './engine-policy'
 import { checkCompactionAdoption, type CompactionAdoption } from './engine-receipt'
-import { captureSurface, containsRange, engineReplayMessages, matchCompactionRegion, sameSurface, type CompactionSurface } from './engine-selection'
+import {
+  captureSurface,
+  containsRange,
+  engineReplayMessages,
+  includesHostContext,
+  matchCompactionRegion,
+  sameSurface,
+  type CompactionSurface,
+} from './engine-selection'
 
 export type { CompactionPlan, EngineAdoption, EngineFailure, EngineInput, EnginePolicy, LocalSummary } from './engine-policy'
 export { readCompactionAdoption } from './engine-receipt'
@@ -26,7 +35,7 @@ interface Binding {
 
 interface TransactionState {
   failedSurface?: string
-  readonly failed: Set<string>
+  readonly failed: Map<string, { error: unknown }>
   pending?: { readonly adoption: CompactionAdoption; readonly window: Window; readonly plan?: CompactionPlan }
   confirmed?: { readonly adoption: CompactionAdoption; readonly plan?: CompactionPlan }
   uncertain?: true
@@ -209,7 +218,7 @@ export class ContaxisEngine extends BasicCompactionEngine {
     if (!binding || binding.session !== session || !this.owns(agent)) throw error('summary', 'No authorized Contaxis compaction policy for this agent')
     let state = this.transactions.get(session)
     if (!state) {
-      state = { failed: new Set() }
+      state = { failed: new Map() }
       this.transactions.set(session, state)
     }
     if (this.running.has(session) || this.reconciling.has(session)) throw error('busy', 'A Contaxis compaction is already active')
@@ -240,7 +249,8 @@ export class ContaxisEngine extends BasicCompactionEngine {
       state.failedSurface = failedSurface
       state.failed.clear()
     }
-    if (state.failed.has(key)) throw error('summary', 'The same Contaxis compaction basis already failed')
+    const previousFailure = state.failed.get(key)
+    if (previousFailure) throw new RepeatedCompactionFailure(previousFailure.error)
 
     const operation: Operation = { binding, agent, mode, surface, controller: new AbortController(), from: session.seq }
     const operationSignal = AbortSignal.any([signal, operation.controller.signal])
@@ -294,11 +304,14 @@ export class ContaxisEngine extends BasicCompactionEngine {
           this.fail(binding, { kind: 'unknown', trigger: trigger(mode), error: failure.error })
         } else if (failure) {
           if (!signal.aborted && !(failure.error instanceof ManualCompactionError && ['busy', 'cancelled', 'changed'].includes(failure.error.code))) {
-            state.failed.add(key)
+            state.failed.set(key, failure)
           }
           this.fail(binding, { kind: 'not-adopted', trigger: trigger(mode), error: failure.error })
         }
       } else if (failure) {
+        if (!signal.aborted && failure.error instanceof ManualCompactionRefusal && failure.error.reason === 'no-safe-history') {
+          state.failed.set(key, failure)
+        }
         this.fail(binding, { kind: 'not-adopted', trigger: trigger(mode), error: failure.error })
       }
       if (failure) throw failure.error
@@ -372,6 +385,10 @@ export class ContaxisEngine extends BasicCompactionEngine {
           return await commitManualCompaction(this.ctx, input, operation.compiled, validate, () => policy.canCommit(input))
         } catch (cause) {
           if (agentSignal.aborted) throw new ManualCompactionError('cancelled', 'The manual compaction was cancelled', { cause })
+          if (cause instanceof ManualCompactionRefusal && cause.reason === 'no-safe-history') {
+            validate()
+            operation.from = session.seq
+          }
           throw cause
         } finally {
           stop()
@@ -473,8 +490,14 @@ export class ContaxisEngine extends BasicCompactionEngine {
       signal.throwIfAborted()
       if (operation.input || !this.owns(agent) || !sameSurface(session, surface)) throw error('changed', 'The Contaxis operation or surface changed')
       const sessionKey = sessionKeyFromHeader(session.header, session.inheritedEventCount)
-      const shadowedSeqs = await matchCompactionRegion(session, surface, input.messages, signal, mode.kind === 'planned' ? mode.selected : undefined)
-      const candidate: EngineInput = {
+      const { shadowedSeqs, hasHostContext } = await matchCompactionRegion(
+        session,
+        surface,
+        input.messages,
+        signal,
+        mode.kind === 'planned' ? mode.selected : undefined
+      )
+      const candidate: EngineInput & { readonly [includesHostContext]?: true } = {
         agent,
         session,
         trigger: trigger(mode),
@@ -485,6 +508,7 @@ export class ContaxisEngine extends BasicCompactionEngine {
         messages: Object.freeze([...input.messages]),
         tools: input.tools && Object.freeze([...input.tools]),
         ...(mode.kind === 'manual' && mode.commandId !== undefined && { sourceCommandId: mode.commandId }),
+        ...(mode.kind === 'manual' && hasHostContext && { [includesHostContext]: true }),
       }
       operation.input = candidate
       const validateOwner = () => {

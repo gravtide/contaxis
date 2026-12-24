@@ -199,7 +199,7 @@ it('reconciles official compact after a one-shot flush failure and a normal late
         stopFlush()
         stopEvent()
       })
-      expect(interrupted?.result.text).toContain('durability checkpoint failed')
+      expect(interrupted?.result.text).toBe('Contaxis: Compaction was applied, but saving the checkpoint could not be confirmed.')
       const [first] = (await log(agent)).filter((event) => event.type === 'compaction/summary')
       expect(first.data.shadowedSeqs).toContain(old.seq)
       const status = async () => (await run('/ctx'))?.result.text

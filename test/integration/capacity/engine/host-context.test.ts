@@ -200,23 +200,63 @@ it('supports repeated automatic compaction after a cold resume with host context
   }, modules)
 })
 
-it('still declines when host context cannot be separated from the only reducible turn', async () => {
+it('skips Basic when protected host context leaves no safe cut', async () => {
   await withCapacityFixture(async (fixture) => {
     fixture.ctx.systemPrompt.context({ name: 'fixture-host-context', order: 1, text: 'Runtime fixture context.', required: true })
     const { agent } = await fixture.create('host-refusal', capacityPresets.managed, { maxTokens: outputTokens })
     injectStandardHostContext(fixture.ctx, agent)
     const source = await recordRead(fixture, agent, 'only', 'Review the only runner.', 55)
     const before = [...agent.session.surface.nodes]
-    const manual = await fixture.ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
-    expect(manual?.result.kind).toBe('error')
-    expect(manual?.result.text).toContain('declined')
-    expect((await agent.session.readEvents()).filter((event) => event.type === 'compaction/summary')).toEqual([])
+    const from = agent.session.seq
+    const compact = () => fixture.ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
+    const first = await compact()
+    expect(first?.result).toMatchObject({ kind: 'error', text: 'Contaxis: No history can be safely compacted while keeping protected context.' })
+    expect((await compact())?.result).toEqual(first?.result)
+    expect((await agent.session.readEvents(from)).map(({ type }) => type)).toEqual(['command/run', 'command/done', 'command/run', 'command/done'])
     expect(agent.session.surface.nodes).toEqual(before)
 
     const { events } = await inducePressure(fixture, agent, fixture.ctx.tokenMeter.estimateMessage(source.data.message), 'Retry the only turn.')
     expect(events.filter((event) => event.type === 'compaction/summary')).toEqual([])
     expect(agent.session.surface.nodes).toEqual(before)
     expect(events.at(-1)).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'error' } } })
+  }, modules)
+})
+
+it('rejects protected context in the matched Basic fallback and reuses the failure reason', async () => {
+  await withCapacityFixture(async (fixture) => {
+    const { agent } = await fixture.create('host-fallback', capacityPresets.managed, { maxTokens: outputTokens })
+    injectStandardHostContext(fixture.ctx, agent)
+    const source = await recordRead(fixture, agent, 'protected', 'Review the protected runner.')
+    await send(agent, 'Thanks.')
+    const before = [...agent.session.surface.nodes]
+    const from = agent.session.seq
+    const compact = () => fixture.ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
+    const first = await compact()
+    expect(first?.result).toMatchObject({ kind: 'error', text: 'Contaxis: The selected history includes protected host context.' })
+    expect((await compact())?.result).toEqual(first?.result)
+    const events = await agent.session.readEvents(from)
+    expect(events.map(({ type }) => type)).toEqual(['command/run', 'compaction/start', 'compaction/end', 'command/done', 'command/run', 'command/done'])
+    const end = events.find(({ type }) => type === 'compaction/end')
+    assert.ok(end?.type === 'compaction/end')
+    expect(end.data.error).toContain('rejected the selected history')
+    expect(agent.session.surface.nodes).toEqual(before)
+    await send(agent, 'Continue with the same context.')
+    expect(fixture.model.requests.at(-1)?.messages).toContainEqual(source.data.message)
+  }, modules)
+})
+
+it('keeps an adjacent host node outside the Basic fallback range', async () => {
+  await withCapacityFixture(async (fixture) => {
+    const { agent } = await fixture.create('host-tail', capacityPresets.managed, { maxTokens: outputTokens })
+    const source = await recordRead(fixture, agent, 'tail', 'Review the runner before the host update.')
+    const tail = agent.session.append('user/message', hostMessage('time-context'), { surfaceOp: 'append' })
+    const result = await fixture.ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
+    expect(result?.result.kind).toBe('success')
+    const summary = (await agent.session.readEvents()).find(({ type }) => type === 'compaction/summary')
+    assert.ok(summary?.type === 'compaction/summary')
+    expect(summary.data.shadowedSeqs).toContain(source.seq)
+    expect(summary.data.shadowedSeqs).not.toContain(tail.seq)
+    expect(agent.session.surface.nodes).toContain(tail.seq)
   }, modules)
 })
 

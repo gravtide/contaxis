@@ -11,6 +11,7 @@ import { installRequestInputGuard } from './local/request-input-guard'
 import { createRecallHandler, inspectRecallRanges } from './recall/recall'
 import { historyToolName } from '../recovery/evidence'
 import type { registerHistoryTool } from './recall/history-tool'
+import { formatConversationBudgetUsage } from './capacity/capacity-usage'
 
 export const name = 'contaxis-preset'
 export const inject = ['contaxisHost', 'commands']
@@ -44,10 +45,6 @@ function branded(result: CommandResult): CommandResult {
   return result.kind === 'error' ? { kind: 'error', text: output } : { ...result, text: output }
 }
 
-function formatTokens(count: number): string {
-  return count < 1000 ? String(count) : Math.round(count / 1000) + 'k'
-}
-
 function formatStatus(
   agent: Agent,
   view: ReadView,
@@ -57,9 +54,7 @@ function formatStatus(
 ) {
   const { snapshot, requests, attempts, returned, failed, cancelled, unknown, unmapped, latest } = view
   const available = snapshot && !snapshot.uncertain
-  const context = usage
-    ? `Context usage ${formatTokens(usage.used)} of ${formatTokens(usage.limit)} (${Math.round((usage.used / usage.limit) * 100)}%).`
-    : `Estimated tokens ${tokens}.`
+  const context = usage ? formatConversationBudgetUsage(usage) : `Estimated tokens ${tokens}.`
   return {
     qualitative: [`Agent ${agent.status}. ${context}`, `Local management ${localManagement}.`],
     ledger: [
@@ -288,7 +283,7 @@ export async function apply(ctx: Context, config: PresetConfig = {}): Promise<vo
       if (capacityEnabled) rows.push(capacity?.status(agent) ?? 'Capacity management blocked: controlled engine unavailable.')
       if (capacityTools?.requested(agent)) rows.push('Capacity review requested for the next normal step.')
       if (issue) rows.push('Recall blocked: ' + issue)
-      rows.push(...ledger)
+      rows.push('', ...ledger)
       return branded({ kind: 'success', text: rows.join('\n') })
     },
   })

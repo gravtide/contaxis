@@ -181,7 +181,11 @@ async function worker(phase, root, fixtureUrl) {
 
       const command = await run('/compact')
       assert.equal(command?.result.kind, 'success', command?.result.text)
+      assert.match(command.result.text, /^Contaxis: Compacted .*\nConversation budget usage .* → /u)
       const evidence = await session.readEvents()
+      const done = evidence.find(({ type, data }) => type === 'command/done' && data.commandId === command.commandId)
+      assert.equal(done?.data.text, command.result.text)
+      assert.equal(done.data.sourceEventSeq, undefined)
       const checkpoints = evidence.filter((event) => event.type === 'user/message' && event.data.source.kind === 'compact-checkpoint')
       assert.equal(checkpoints.length, 1)
       const [checkpoint] = checkpoints

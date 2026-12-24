@@ -130,9 +130,10 @@ it('brands command output and orders the status summary before its ledger', asyn
     const lines = (status?.result.text ?? '').split('\n')
     expect(lines[0]).toMatch(/^Contaxis: Agent \w+\. Estimated tokens (?:\d+|unknown)\.$/u)
     expect(lines[1]).toBe('Local management ready.')
-    expect(lines[2]).toMatch(/^Visible nodes \d+\. Adopted replacements \d+\.$/u)
-    expect(lines[3]).toMatch(/^Requests \d+, attempts \d+, returned \d+, failed \d+, cancelled \d+, outcome unknown \d+\.$/u)
-    expect(lines[4]).toMatch(/^Presented nodes this runtime \d+\. Returned attempts with unknown range \d+\.$/u)
+    expect(lines[2]).toBe('')
+    expect(lines[3]).toMatch(/^Visible nodes \d+\. Adopted replacements \d+\.$/u)
+    expect(lines[4]).toMatch(/^Requests \d+, attempts \d+, returned \d+, failed \d+, cancelled \d+, outcome unknown \d+\.$/u)
+    expect(lines[5]).toMatch(/^Presented nodes this runtime \d+\. Returned attempts with unknown range \d+\.$/u)
 
     const inspect = await ctx.commands.execute(agent, '/probe', [], signal)
     expect(inspect?.result.text?.split('\n')[0]).toMatch(/^Contaxis: Visible nodes \d+ of \d+ at revision \d+\. \d+ ranges? can be recalled\.$/u)

@@ -14,11 +14,14 @@ import {
   type CapacityRoute,
 } from './capacity-budget'
 import { extractEvidence } from '../engine/evidence'
+import { formatManualCompactionFailure, ManualCompactionRefusal } from '../engine/engine-failure'
+import { includesHostContext, isHostContext, sameSeqs } from '../engine/engine-selection'
+import { formatConversationBudgetUsage } from './capacity-usage'
 import type { CapacityTrigger, EnginePolicy, EngineInput, EngineAdoption, CompactionPlan } from '../engine/engine-policy'
 import { localManagementAccess } from '../ownership'
 import { symbols, type Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
-import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
+import type { CommandId, CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import { ManualCompactionError, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage, LlmError, type UserMessage } from '@deepseek-ai/dsh-llm'
@@ -60,12 +63,6 @@ function oldEnough(seq: number, openTurnStart: number | null | undefined) {
 }
 
 type CapacityNode = NonNullable<View['snapshot']>['visible'][number]
-
-const hostContextKinds: ReadonlySet<string> = new Set(['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context'])
-
-function isHostContext(event: SessionEvent): boolean {
-  return event.type === 'user/message' && event.surfaceOp === 'append' && event.data.role === 'user' && hostContextKinds.has(event.data.source.kind)
-}
 
 function mayExit(
   node: CapacityNode,
@@ -260,10 +257,10 @@ export async function capacityCuts(
   const events = await session.readEvents(SessionLogOffset(from), SessionLogOffset(cursor))
   if (events.length !== cursor - from || events.some((event, index) => event.seq !== from + index)) return []
   const { userTurns, toolEnds, closed, hostContexts: contexts } = historyBoundaries(events, step?.turn ?? -1, hard)
-  for (const seq of contexts) hostContexts?.add(seq)
   const locks = new Set(retained)
   await verifyPresentedPages(ctx, agent, view, locks)
   if (generation !== session.surface.contentGeneration || cursor !== session.seq) return []
+  for (const seq of contexts) hostContexts?.add(seq)
   const nodes: CutNode[] = visible.map((node, index) => ({
     seq: node.seq,
     boundary: userTurns.has(node.seq) ? 'user-turn' : toolEnds.has(seqs[index - 1]) ? 'tool-group' : undefined,
@@ -483,6 +480,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
   const protectionErrors = new WeakMap<Agent, string>()
   const admissionPrompts = new WeakMap<Agent, AdmissionPrompt & { readonly session: Session; readonly signal: AbortSignal }>()
   const manualLocks = new WeakMap<Agent, readonly number[]>()
+  const manualBudgets = new Map<CommandId, CapacityBudget | undefined>()
   const growth = createGrowthTracker(ctx, { excludeToolNames: ['contaxis_recall', 'contaxis_request_compaction'] })
 
   function currentEngine(agent: Agent): PolicyEngine | undefined {
@@ -610,10 +608,25 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     }
     const hostContexts = new Set<number>()
     const cuts = await capacityCuts(ctx, agent, view, undefined, retained, true, undefined, true, hostContexts)
-    if (!cuts?.length || !current()) return undefined
-    if (!verified.some((seq) => nativePrefix.has(seq)) && ![...hostContexts].some((seq) => nativePrefix.has(seq))) return undefined
+    if (!cuts || !current()) return undefined
+    const hostContextInPrefix = [...hostContexts].some((seq) => nativePrefix.has(seq))
+    if (!hostContextInPrefix && !verified.some((seq) => nativePrefix.has(seq))) return undefined
 
     const measured = meter.measure(session)
+    if (!cuts.length) {
+      // An empty selection alone is inconclusive. Only skip Basic when the
+      // verified history also proves that its prefix crosses host context.
+      if (
+        hostContextInPrefix &&
+        sameSeqs(
+          measured.nodes.map(({ seq }) => seq),
+          surface
+        )
+      ) {
+        throw new ManualCompactionRefusal('no-safe-history')
+      }
+      return undefined
+    }
     const costs = new Map<number, number>(measured.nodes.map(({ seq, tokens }) => [seq, tokens]))
     const prefixSeq = snapshot.visible[head].seq
     const userSeqs = snapshot.visible.filter(({ role }) => role === 'user').map(({ seq }) => seq)
@@ -662,14 +675,19 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         return false
       if (options.protects(agent, input.trigger === 'manual' ? [] : proposal?.step.admitted)) return false
       const locks = input.trigger === 'manual' ? manualLocks.get(agent) : proposal?.protectedSeqs
-      return canExitCapacityRange(
-        ctx,
-        agent,
-        ctx.contaxisHost.read(agent.session),
-        input.shadowedSeqs,
-        [...options.retainedReadSeqs(agent), ...(locks ?? []), ...verified],
-        proposal?.closed
+      if (
+        !canExitCapacityRange(
+          ctx,
+          agent,
+          ctx.contaxisHost.read(agent.session),
+          input.shadowedSeqs,
+          [...options.retainedReadSeqs(agent), ...(locks ?? []), ...verified],
+          proposal?.closed
+        )
       )
+        return false
+      if (includesHostContext in input) throw new ManualCompactionRefusal('host-context')
+      return true
     }
 
     const dispose = engine.bindPolicy(agent, {
@@ -682,6 +700,12 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         const locks = [...(recall?.protectedSeqs ?? []), ...verified]
         manualLocks.set(agent, locks)
         await verifyPresentedPages(ctx, agent, ctx.contaxisHost.read(input.session), new Set([...options.retainedReadSeqs(agent), ...locks]))
+        // Measure the command's before state under the same maintenance
+        // reservation as its matched candidate.
+        const commandId = input.sourceCommandId
+        if (commandId !== undefined && manualBudgets.has(commandId) && !(includesHostContext in input)) {
+          manualBudgets.set(commandId, await measureUsage(agent, input.signal))
+        }
       },
       canCommit,
       async compile(input) {
@@ -1252,29 +1276,47 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     try {
       const engine = bind(agent)
       if (!engine) return { kind: 'error', text: 'Capacity management is unavailable in this preset.' }
+      manualBudgets.set(commandId, undefined)
       const result = await engine.compactNow(agent, signal, commandId)
-      return result
-        ? {
-            kind: 'success',
-            text: 'Compacted ' + result.shadowedSeqs.length + ' history items (~' + result.shadowedTokenCount + ' tokens).',
-            sourceEventSeq: result.summarySeq,
-          }
-        : { kind: 'success', text: 'No compactable history yet.' }
+      if (!result) return { kind: 'success', text: 'No compactable history yet.' }
+      const summary = 'Compacted ' + result.shadowedSeqs.length + ' history items (~' + result.shadowedTokenCount + ' tokens).'
+      const adoption = adoptions.get(agent)
+      const before = manualBudgets.get(commandId)
+      if (!before || !adoption || adoption.compactionId !== result.compactionId) return { kind: 'success', text: summary }
+      const expected = before.measurement.nodes.map(({ seq }) => seq)
+      const start = expected.indexOf(result.shadowedSeqs[0])
+      if (start < 0 || !sameSeqs(expected.slice(start, start + result.shadowedSeqs.length), result.shadowedSeqs)) return { kind: 'success', text: summary }
+      expected.splice(start, result.shadowedSeqs.length, SessionSeq(adoption.checkpointSeq))
+      const after = await measureUsage(agent, signal)
+      const comparable =
+        after &&
+        before.pricingKey === after.pricingKey &&
+        before.B === after.B &&
+        sameSeqs(
+          after.measurement.nodes.map(({ seq }) => seq),
+          expected
+        )
+      return {
+        kind: 'success',
+        text: comparable ? summary + '\n' + formatConversationBudgetUsage({ used: after.U, limit: after.B }, { used: before.U, limit: before.B }) : summary,
+      }
     } catch (error) {
       if (signal.aborted) return { kind: 'error', text: 'Compaction cancelled.' }
-      if (error instanceof ManualCompactionError) return { kind: 'error', text: error.message }
+      if (error instanceof ManualCompactionError) return { kind: 'error', text: formatManualCompactionFailure(error) }
       throw error
+    } finally {
+      manualBudgets.delete(commandId)
     }
   }
 
-  async function usage(agent: Agent, signal: AbortSignal): Promise<{ used: number; limit: number } | undefined> {
+  async function measureUsage(agent: Agent, signal: AbortSignal): Promise<CapacityBudget | undefined> {
     try {
       if (!currentEngine(agent) || signal.aborted) return undefined
       const selection = agent.model.current()
       if (!selection) return undefined
       const budget = await measureCapacityBudget({ agent, signal, admitted: [], target: selection, systemRebuildTokens: 0 })
       if (!budget || budget.B <= 0) return undefined
-      return { used: budget.U, limit: budget.B }
+      return budget
     } catch {
       return undefined
     }
@@ -1284,7 +1326,10 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     onStep,
     canFitRecall,
     compact,
-    usage,
+    async usage(agent: Agent, signal: AbortSignal): Promise<{ used: number; limit: number } | undefined> {
+      const budget = await measureUsage(agent, signal)
+      if (budget) return { used: budget.U, limit: budget.B }
+    },
     status(agent: Agent) {
       if (!currentEngine(agent)) return 'Capacity management blocked: controlled engine unavailable.'
       const adopted = adoptions.get(agent)
