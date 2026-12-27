@@ -8,7 +8,7 @@
 
 ## 工具链与验证
 
-- Contaxis 是 TypeScript 单包，发布为 `dsh-contaxis` DSH Bundle。Node 版本以 `.node-version` 为准，支持范围和 pnpm 版本见 `package.json`。本地可通过 fnm 选择 Node，使用 Corepack 提供仓库固定版本的 pnpm。
+- Contaxis 是 TypeScript 单包仓库，发布为 `dsh-contaxis` DSH Bundle。根 `package.json` 为 private 的 workspace 根，只放聚合脚本与工具链依赖；唯一发布包在 `packages/dsh-contaxis/`。Node 版本以 `.node-version` 为准，支持范围和 pnpm 版本见根 `package.json`。本地可通过 fnm 选择 Node，使用 Corepack 提供仓库固定版本的 pnpm。依赖版本由根 `pnpm-workspace.yaml` 的 catalog 管理：默认 `catalog` 放共享工具链，`catalogs.dsh` 放 `@deepseek-ai/*`；`peerDependencies` 保持 semver 兼容范围，不换成 catalog。
 - 新检出或 worktree 执行 `pnpm ci`，按锁文件安装并由 `prepare` 初始化当前工作树的 Husky。提交时保持钩子启用。`pre-commit` 通过 lint-staged 检查暂存文件，`commit-msg` 通过 commitlint 校验提交信息。
 - 按影响选择检查。文档核对内容和格式，局部逻辑运行对应测试，涉及跨模块集成、宿主契约、打包或发布时运行 `pnpm check`，再按变更补充宿主回放。`pnpm check` 包含类型、lint、格式、Vitest 和 tarball 冒烟。Vitest 提供 `test:unit`、`test:contract` 和 `test:integration`，分别覆盖规则、依赖契约和宿主集成。
 - `test:tarball` 使用 tsdown 的构建产物验证实际包的隔离安装与宿主加载、释放。涉及入口、导出、随包文件或依赖的改动要核对打包产物。宿主实验使用隔离组合、临时数据目录和可复核夹具。操作真实桌面配置、用户会话或数据前按授权范围执行。
@@ -16,13 +16,13 @@
 ## CI 与发布
 
 - `.github/workflows/test.yml` 为 `main` 的推送和 PR 配置 Linux、Windows、macOS 验证，也支持手动触发。配置、本地验证和远端运行分别报告，远端结论以实际运行记录为准。
-- 正式版用 `pnpm run release`，预发布用 `pnpm run release --prerelease rc`，也可将 `rc` 换为 `alpha`、`beta` 或 `next`。命令更新版本和 changelog。创建标签前运行 `node scripts/validate-release.ts "dsh-contaxis@<version>"`（替换为包清单版本）和 `pnpm check`。发布工作流复核标签和打包产物，以 `latest` 或对应的预发布频道发布通过验证的 tarball，再创建 GitHub Release。
+- 正式版在根执行 `pnpm run release`，预发布用 `pnpm --filter dsh-contaxis run release --prerelease rc`，也可将 `rc` 换为 `alpha`、`beta` 或 `next`。命令在包目录更新版本和 changelog。创建标签前运行 `node packages/dsh-contaxis/scripts/validate-release.ts "dsh-contaxis@<version>"`（替换为包清单版本）和根 `pnpm check`。发布工作流复核标签和打包产物，以 `latest` 或对应的预发布频道发布通过验证的 tarball，再创建 GitHub Release。试运行用 `cd packages/dsh-contaxis && pnpm exec commit-and-tag-version --path . -t dsh-contaxis@ --dry-run`，不要用 `pnpm run release -- --dry-run`。
 - 若 npm 已发布而 GitHub Release 创建失败，先核对注册表上的包名和版本、provenance 对应的仓库及提交，以及 `dist.integrity` 与该次发布的 tarball 是否一致。确认后按授权从已有标签单独补建 GitHub Release，避免重跑 npm 发布。
 - 在授权范围内执行本地验证与发布准备。推送、触发正式发布、修改 GitHub 或 npm 发布设置分别遵循用户的明确授权。npm Trusted Publishing 需要为对应仓库和工作流配置 OIDC 信任。只读核查使用公开或已授权的元数据。
 
 ## 架构与行为边界
 
-当前宿主入口在 `src/dsh/host.ts`，提供 Bundle 加载与释放骨架。新增业务能力按设计归属逐步落地。
+当前宿主入口在 `packages/dsh-contaxis/src/dsh/host.ts`，提供 Bundle 加载与释放骨架。新增业务能力按设计归属逐步落地。
 
 - `dsh/` 管宿主注册、作用域、事件映射、命令与工具入口、宿主操作和回执。`session/` 管事件归并、来源、修订和已提交快照。
 - `context/` 协调保留、精简、预算和组装。`compaction/` 负责切点、交接与收束。`memory/` 决定记忆待遇。`recovery/` 核实证据、回访和纠偏范围。
