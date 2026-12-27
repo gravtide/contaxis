@@ -30,7 +30,7 @@ jobs:
 
       - name: Check package name, version and release channel
         id: package
-        run: node scripts/validate-release.ts "$GITHUB_REF_NAME"
+        run: node packages/dsh-contaxis/scripts/validate-release.ts "$GITHUB_REF_NAME"
 
       - name: Verify and pack release artifact
         run: pnpm run check
@@ -38,7 +38,7 @@ jobs:
       - name: Publish the tested tarball
         env:
           DIST_TAG: ${{ steps.package.outputs.channel }}
-        run: npm publish .cache/dsh-contaxis.tgz --access public --tag "$DIST_TAG" --provenance
+        run: npm publish packages/dsh-contaxis/.cache/dsh-contaxis.tgz --access public --tag "$DIST_TAG" --provenance
 
       - name: Create release for tag
         uses: softprops/action-gh-release@v3
@@ -46,4 +46,4 @@ jobs:
           name: ${{ github.ref_name }}
           prerelease: ${{ steps.package.outputs.channel != 'latest' }}
           body: |
-            Please refer to [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md) for details.
+            Please refer to [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/packages/dsh-contaxis/CHANGELOG.md) for details.
