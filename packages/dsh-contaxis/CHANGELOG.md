@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.1.0-beta.3](https://github.com/gravtide/contaxis/compare/dsh-contaxis@0.1.0-beta.2...dsh-contaxis@0.1.0-beta.3) (2026-12-27)
+
+**更新重点 Highlight**
+
+本版改进 **Contaxis Managed** 会话中 `/ctx` 与 `/compact` 的反馈，并收紧手动压缩对受保护上下文的保护。
+
+This release refines `/ctx` and `/compact` feedback in **Contaxis Managed** sessions and strengthens manual compaction's protection of host context.
+
+- `/compact` 成功时显示压缩前后的对话预算占用，失败时给出可读原因，重试时重述同一原因。
+- Manual compaction shows conversation budget usage before and after success, reports readable failure reasons, and repeats them on retry.
+- 手动压缩尊重受保护的宿主上下文：没有安全候选或选区包含宿主上下文时拒绝压缩，不改动可见历史。
+- Manual compaction respects protected host context: when no safe candidate exists or the selection includes host context, it refuses without changing visible history.
+
+---
+
+### Features
+
+- refine /ctx and /compact feedback and guard manual compaction ([3ffe7b2](https://github.com/gravtide/contaxis/commit/3ffe7b2516be7e04d65806f570474bbf607469bf))
+
+### Documentation
+
+- update architecture paths for the monorepo layout ([385811a](https://github.com/gravtide/contaxis/commit/385811a3e11e07b708838cfef7f19afe6f16aba5))
+
+### Miscellaneous Chores
+
+- centralize dependency versions with pnpm catalogs ([d049500](https://github.com/gravtide/contaxis/commit/d04950064206805a6c004ad5d25fad86c2bc932e))
+- move the plugin package to packages/dsh-contaxis ([6f0522a](https://github.com/gravtide/contaxis/commit/6f0522a291e280e4ee069e63bf8dd7a950e09f3a))
+
+### Tests
+
+- narrow the DSH surface contract to published artifacts ([9890631](https://github.com/gravtide/contaxis/commit/9890631b2cb71fe26fe3786b7b51c5121308655c))
+
 ## [0.1.0-beta.2](https://github.com/gravtide/contaxis/compare/dsh-contaxis@0.1.0-beta.1...dsh-contaxis@0.1.0-beta.2) (2026-12-22)
 
 **更新重点 Highlight**
