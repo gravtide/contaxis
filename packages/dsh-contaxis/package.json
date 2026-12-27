@@ -1,0 +1,172 @@
+{
+  "name": "dsh-contaxis",
+  "version": "0.1.0-beta.2",
+  "description": "Managed context for DeepSeek Harness with exact historical recall and local, pressure-aware compaction.",
+  "type": "module",
+  "author": "yangxu52",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/gravtide/contaxis",
+  "bugs": {
+    "url": "https://github.com/gravtide/contaxis/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gravtide/contaxis.git",
+    "directory": "packages/dsh-contaxis"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./preset": {
+      "types": "./dist/preset.d.ts",
+      "import": "./dist/preset.js",
+      "default": "./dist/preset.js"
+    },
+    "./preset/locale/*.json": "./locale/*.json",
+    "./preset/icon": "./icon.svg",
+    "./engine": {
+      "types": "./dist/engine.d.ts",
+      "import": "./dist/engine.js",
+      "default": "./dist/engine.js"
+    },
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "third_party",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "icon.svg",
+    "CHANGELOG.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.3.0-rc.1 <0.4.0"
+  },
+  "scripts": {
+    "dev": "tsdown --watch",
+    "build": "tsdown",
+    "prepack": "pnpm run build",
+    "sweep": "rimraf dist node_modules/.tmp",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "managed-preset": "node scripts/managed-preset.mjs",
+    "managed-preset:check": "node scripts/managed-preset.mjs --check",
+    "test:managed-preset": "node scripts/managed-preset-smoke.mjs",
+    "test": "vitest run",
+    "test:unit": "vitest run --project unit",
+    "test:contract": "vitest run --project contract",
+    "test:integration": "vitest run --project integration",
+    "test:tarball": "pnpm pack --out .cache/dsh-contaxis.tgz && node scripts/tarball-smoke.mjs && node scripts/capacity-smoke.mjs && node scripts/memory-smoke.mjs && node scripts/recovery-smoke.mjs --b2",
+    "release": "commit-and-tag-version --path . -t dsh-contaxis@"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.2.1",
+    "@deepseek-ai/dsh-agent": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-commands": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-compaction": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-compaction-basic": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-scope": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-session": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-storage-domain": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-token-meter": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-tool-ask-user": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-tool-fs": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-user-questions": "^0.3.0-rc.3"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-agent": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-commands": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-compaction": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-compaction-basic": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-scope": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-storage-domain": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-token-meter": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tool-ask-user": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tool-fs": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-user-questions": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "catalog:dsh",
+    "@deepseek-ai/cordis-plugin-group": "catalog:dsh",
+    "@deepseek-ai/cordis-plugin-loader": "catalog:dsh",
+    "@deepseek-ai/dsh-agent": "catalog:dsh",
+    "@deepseek-ai/dsh-agent-loop": "catalog:dsh",
+    "@deepseek-ai/dsh-agent-preset-registry": "catalog:dsh",
+    "@deepseek-ai/dsh-app-boot": "catalog:dsh",
+    "@deepseek-ai/dsh-command-compact": "catalog:dsh",
+    "@deepseek-ai/dsh-commands": "catalog:dsh",
+    "@deepseek-ai/dsh-compaction": "catalog:dsh",
+    "@deepseek-ai/dsh-compaction-basic": "catalog:dsh",
+    "@deepseek-ai/dsh-compaction-tool-result-pruner": "catalog:dsh",
+    "@deepseek-ai/dsh-fs": "catalog:dsh",
+    "@deepseek-ai/dsh-fs-local": "catalog:dsh",
+    "@deepseek-ai/dsh-llm": "catalog:dsh",
+    "@deepseek-ai/dsh-scope": "catalog:dsh",
+    "@deepseek-ai/dsh-session": "catalog:dsh",
+    "@deepseek-ai/dsh-session-checkpoint-policy": "catalog:dsh",
+    "@deepseek-ai/dsh-session-data-persisted": "catalog:dsh",
+    "@deepseek-ai/dsh-session-persistence-jsonl": "catalog:dsh",
+    "@deepseek-ai/dsh-session-projection": "catalog:dsh",
+    "@deepseek-ai/dsh-session-store": "catalog:dsh",
+    "@deepseek-ai/dsh-storage": "catalog:dsh",
+    "@deepseek-ai/dsh-storage-domain": "catalog:dsh",
+    "@deepseek-ai/dsh-storage-json": "catalog:dsh",
+    "@deepseek-ai/dsh-system-prompt": "catalog:dsh",
+    "@deepseek-ai/dsh-token-meter": "catalog:dsh",
+    "@deepseek-ai/dsh-tool-ask-user": "catalog:dsh",
+    "@deepseek-ai/dsh-tool-fs": "catalog:dsh",
+    "@deepseek-ai/dsh-tool-registry-native": "catalog:dsh",
+    "@deepseek-ai/dsh-tools": "catalog:dsh",
+    "@deepseek-ai/dsh-user-questions": "catalog:dsh",
+    "@deepseek-ai/dsh-working-directory": "catalog:dsh",
+    "@types/node": "catalog:",
+    "@types/semver": "^7.7.0",
+    "semver": "^7.8.5",
+    "tsdown": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "zod": "4.6.6"
+  }
+}

@@ -2,6 +2,9 @@
 allowBuilds:
   koffi: false
 
+packages:
+  - packages/*
+
 # Shared toolchain versions for the workspace root and packages.
 catalog:
   '@types/node': ^24.19.0

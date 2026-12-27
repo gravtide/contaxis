@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { evaluatePluginCompatibility, getDshRuntimeVersion, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
+import appBootManifest from '@deepseek-ai/dsh-app-boot/package.json' with { type: 'json' }
 import { describe, expect, it } from 'vitest'
 import manifest from '../../package.json'
 import { name } from '../../src/dsh/host'
@@ -35,7 +36,8 @@ function rows(plugins: readonly PresetRow[]): PresetRow[] {
 describe('DSH bundle contract', () => {
   it('admits the supported DSH host range and rejects releases outside it', () => {
     expect(manifest.engines.dsh).toBe('>=0.3.0-rc.1 <0.4.0')
-    expect(getDshRuntimeVersion()).toBe(manifest.devDependencies['@deepseek-ai/dsh-app-boot'])
+    expect(manifest.devDependencies['@deepseek-ai/dsh-app-boot']).toBe('catalog:dsh')
+    expect(getDshRuntimeVersion()).toBe(appBootManifest.version)
     expect(evaluatePluginCompatibility(manifest)).toBeUndefined()
     for (const runtime of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.4', '0.3.0']) {
       expect(evaluatePluginCompatibility(manifest, {}, runtime)).toBeUndefined()

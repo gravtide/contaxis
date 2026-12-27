@@ -1,3 +1,4 @@
 #!/bin/bash
 
-pnpm exec lint-staged --concurrent false
+# Chunk arguments so nested package paths stay under the Windows command-line limit.
+pnpm exec lint-staged --concurrent false --max-arg-length 4000
