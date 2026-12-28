@@ -10,6 +10,7 @@ import { extractEvidence, extractRetainedUserEvidence, readCheckpointEvidence } 
 import { localManagementAccess } from '../../../../src/dsh/ownership'
 import * as preset from '../../../../src/dsh/preset'
 import { registerHistoryTool } from '../../../../src/dsh/recall/history-tool'
+import { historyToolName, historyTransfer } from '../../../../src/recovery/evidence'
 import { capacityPresets, withCapacityFixture } from '../../../support/capacity-fixture'
 import { read } from '../../../support/contaxis-fixture'
 import { send } from '../../../support/dsh-fixture'
@@ -175,5 +176,61 @@ it('withholds checkpoint evidence and history locations when the host projection
     appendOffload(session, [{ seq: image.seq, imageIndexes: [0] }])
     await expect(readCheckpointEvidence(session, checkpoint.seq, signal())).resolves.toBeUndefined()
     expect(await history.locate(agent, { seq: east.seq, block: 0, start: 0, end: 20 })).toBeUndefined()
+    fixture.model.enqueue(agent, { outcome: 'tool', tool: { name: historyToolName, arguments: { seq: east.seq, block: 0, start: 0, end: 20 } } })
+    await send(agent, '读取历史证据')
+    const result = (await session.readEvents()).filter((event) => event.type === 'tool/result' && event.surfaceOp === 'append').at(-1)
+    assert.ok(result?.type === 'tool/result')
+    expect(result.data.message.isError).toBe(true)
+    expect(result.data.message.content).toContainEqual({ type: 'text', text: expect.stringContaining('Unavailable') })
+  })
+})
+
+it('serves the history tool after a later offload and across reopen', async () => {
+  await withHistoryFixture(async (fixture, history) => {
+    const { ctx, model, resume } = fixture
+    installImageOffloadProjection(ctx)
+    const created = await fixture.create('offload-history-tool', capacityPresets.managed, { maxTokens: 4096 })
+    const { agent } = created
+    const session = agent.session
+    const east = await recordRead(fixture, agent, 'east', '读取诊断报告', 55)
+    const block = east.data.message.content[0]
+    assert.ok(block?.type === 'text')
+    const points = Array.from(block.text)
+    const compacted = await ctx.commands.execute(agent, '/compact', [], signal())
+    expect(compacted?.result.kind).toBe('success')
+    const checkpoint = await checkpointOf(session)
+    const image = await sendImage(agent, '压缩后的附图说明')
+    appendOffload(session, [{ seq: image.seq, imageIndexes: [0] }])
+
+    const requested = { seq: east.seq, block: 0, start: 0, end: 400 }
+    expect(points.length).toBeGreaterThan(requested.end)
+    expect(await history.locate(agent, requested)).toMatchObject({ checkpointSeq: checkpoint.seq, missing: [requested], presented: [] })
+    model.enqueue(agent, { outcome: 'tool', tool: { name: historyToolName, arguments: requested } })
+    await send(agent, '读取历史证据')
+    const result = (await session.readEvents()).filter((event) => event.type === 'tool/result' && event.surfaceOp === 'append').at(-1)
+    assert.ok(result?.type === 'tool/result')
+    expect(result.data.message.isError).toBe(false)
+    const proof = historyTransfer.parse(result.data.meta)
+    assert.ok(proof)
+    expect(proof.returned).toEqual(requested)
+    expect(result.data.message.content).toContainEqual({ type: 'text', text: points.slice(proof.returned.start, proof.returned.end).join('') })
+    expect(await history.locate(agent, requested)).toMatchObject({ missing: [], presented: [proof.returned] })
+
+    await ctx.sessions.flush(session)
+    await created.dispose()
+    const reopened = await resume(session.id, capacityPresets.managed)
+    expect(await history.locate(reopened.agent, requested)).toMatchObject({ checkpointSeq: checkpoint.seq, missing: [], presented: [] })
+    const later = { seq: east.seq, block: 0, start: requested.end, end: requested.end + 200 }
+    expect(await history.locate(reopened.agent, later)).toMatchObject({ checkpointSeq: checkpoint.seq, missing: [later], presented: [] })
+    model.enqueue(reopened.agent, { outcome: 'tool', tool: { name: historyToolName, arguments: later } })
+    await send(reopened.agent, '重开后再次读取历史证据')
+    const again = (await reopened.agent.session.readEvents()).filter((event) => event.type === 'tool/result' && event.surfaceOp === 'append').at(-1)
+    assert.ok(again?.type === 'tool/result')
+    expect(again.data.message.isError).toBe(false)
+    const second = historyTransfer.parse(again.data.meta)
+    assert.ok(second)
+    expect(second).toMatchObject({ checkpointSeq: checkpoint.seq, returned: later })
+    expect(again.data.message.content).toContainEqual({ type: 'text', text: points.slice(later.start, later.end).join('') })
+    expect(ctx.contaxisHost.readVerified(reopened.agent.session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
   })
 })
