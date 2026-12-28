@@ -21,6 +21,7 @@ import {
   sendImage,
 } from '../../../support/offload-fixture'
 import { readFileThroughAgent, type ReadFixture } from '../../../support/read-fixture'
+import { record } from '../../../support/recovery-fixture'
 
 const modules = { engine: ContaxisEngine, preset }
 const outputTokens = 128
@@ -478,6 +479,32 @@ it('refuses evidence and compaction when an unknown projection rewrites a visibl
     const before = [...session.surface.nodes]
     const compacted = await ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
     expect(compacted?.result.kind).toBe('error')
+    expect(session.surface.nodes).toEqual(before)
+    expect((await session.readEvents()).some((event) => event.type === 'compaction/summary')).toBe(false)
+  }, modules)
+})
+
+it('refuses manual compaction while a verification obligation stays unresolved after an offload', async () => {
+  await withCapacityFixture(async (fixture) => {
+    const { ctx } = fixture
+    installImageOffloadProjection(ctx)
+    installImageOffloadHandler(ctx)
+    const { agent } = await fixture.create('offload-verification-gate', capacityPresets.managed, { maxTokens: outputTokens })
+    const session = agent.session
+    await writeFile(join(fixture.workspace, 'record.txt'), record(0))
+    await send(agent, '验收依据采用首次读取 record.txt 的第 16 行。')
+    await readFileThroughAgent(fixture.model, agent, { file_path: 'record.txt' }, '读取记录')
+    const east = (await session.readEvents()).filter((event) => event.type === 'tool/result' && event.surfaceOp === 'append').at(-1)
+    assert.ok(east?.type === 'tool/result')
+    await expect.poll(() => read(ctx, session).presented.get(east.seq)?.complete).toBe(true)
+    const image = await sendImage(agent, '验证附图说明')
+    appendOffload(session, [{ seq: image.seq, imageIndexes: [0] }])
+    expect(ctx.contaxisHost.readVerified(session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
+
+    const before = [...session.surface.nodes]
+    const compacted = await ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
+    expect(compacted?.result.kind).toBe('error')
+    expect(compacted?.result.text).toContain('The session changed or its protected context could not be verified')
     expect(session.surface.nodes).toEqual(before)
     expect((await session.readEvents()).some((event) => event.type === 'compaction/summary')).toBe(false)
   }, modules)
