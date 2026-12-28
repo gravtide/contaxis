@@ -262,15 +262,13 @@ export async function capacityCuts(
   await verifyPresentedPages(ctx, agent, view, locks)
   if (generation !== session.surface.contentGeneration || cursor !== session.seq) return []
   for (const seq of contexts) hostContexts?.add(seq)
-  const locked = manual
-    ? new Set<number>(events.filter((event) => inPlaceHistoryKind(session, event) === 'in-place-content').map((event) => event.seq))
-    : undefined
-  if (locked) for (const seq of locked) inPlace?.add(seq)
+  const locked = new Set<number>(events.filter((event) => inPlaceHistoryKind(session, event) === 'in-place-content').map((event) => event.seq))
+  for (const seq of locked) inPlace?.add(seq)
   const nodes: CutNode[] = visible.map((node, index) => ({
     seq: node.seq,
     boundary: userTurns.has(node.seq) ? 'user-turn' : toolEnds.has(seqs[index - 1]) ? 'tool-group' : undefined,
     unsafeBefore: !toolPairingBalancedBefore(session, seqs[index]),
-    protected: contexts.has(node.seq) || locked?.has(node.seq) === true || !mayExit(node, view, agent, boundary.openTurnStartSeq, locks, closed),
+    protected: contexts.has(node.seq) || locked.has(node.seq) || !mayExit(node, view, agent, boundary.openTurnStartSeq, locks, closed),
   }))
   // An entering first step owns a new user turn even though its ordinary input is not in the log yet.
   const incoming =
@@ -302,7 +300,7 @@ export async function capacityCuts(
         return incoming || manualTail ? cut.retained.slice(0, -1) : cut.retained
       },
     }))
-    return hard ? [...ordinary, ...isolatedHistoryCuts(session, nodes.slice(0, visible.length), events, userTurns)] : ordinary
+    return [...ordinary, ...isolatedHistoryCuts(session, nodes.slice(0, visible.length), events, userTurns)]
   }
   const candidates = enumerate()
   if (!candidates.length || !verification) return candidates
@@ -380,7 +378,8 @@ async function retainedUserEvidence(
         continue
       }
     }
-    if (kind === lateQuestionKind || checkpoint || includeCheckpoints) uncertain.push(seq)
+    // An ordinary user request stays unconfirmed when neither strict nor retained verification restores its text.
+    if (kind === lateQuestionKind || checkpoint || includeCheckpoints || (readRetained && kind === 'user')) uncertain.push(seq)
   }
   if (current()) return { sources, uncertain, byNode }
 }
@@ -860,7 +859,8 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         if (verified) verificationSeqs = verified
         return verified
       })
-    const cuts = await capacityCuts(ctx, agent, view, step, retained, pressure.hard, verify)
+    const inPlaceSeqs = new Set<number>()
+    const cuts = await capacityCuts(ctx, agent, view, step, retained, pressure.hard, verify, false, undefined, inPlaceSeqs)
     if (!cuts || !current()) return undefined
     retained = [...retained, ...verificationSeqs]
     const meter = agent.ctx.get('tokenMeter')
@@ -882,6 +882,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       sources.set(key, resolved)
       return resolved
     }
+    const readRetained = (seq: number) => extractRetainedUserEvidence(session, seq, signal)
     const history: HistoricalHandoff[] = []
     const possibleTail = ordinary.reduce((min, cut) => Math.min(min, positions.get(cut.endSeq) ?? visible.length), visible.length)
     const retainedUsers = await retainedUserEvidence(
@@ -891,7 +892,9 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         .filter(({ role }) => role === 'user')
         .map(({ seq }) => seq),
       readSources,
-      current
+      current,
+      false,
+      readRetained
     )
     if (!retainedUsers) return undefined
     const { sources: userSources, uncertain } = retainedUsers
@@ -940,11 +943,12 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       }
     }
     const first = await assemble(prefix, history)
-    if (first.kind === 'selected') return { ...first, closed, verificationSeqs }
+    const protectedSeqs = [...inPlaceSeqs]
+    if (first.kind === 'selected') return { ...first, closed, verificationSeqs, inPlaceSeqs: protectedSeqs }
     if (first.kind === 'cancelled' || !current()) return first
     const later = interior.length ? await assemble(interior) : first
-    if (later.kind === 'selected') return { ...later, closed, verificationSeqs }
-    if (!pressure.hard || later.kind === 'cancelled' || !current()) return later
+    if (later.kind === 'selected') return { ...later, closed, verificationSeqs, inPlaceSeqs: protectedSeqs }
+    if (later.kind === 'cancelled' || !current()) return later
 
     const trials = isolatedTrials(
       cuts.filter((cut) => cut.isolated),
@@ -959,7 +963,8 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       visible.filter(({ role }) => role === 'user').map(({ seq }) => seq),
       readSources,
       current,
-      true
+      true,
+      readRetained
     )
     if (!surrounding) return undefined
     const isolated = await assembleCapacityCut({
@@ -986,7 +991,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         return canIsolateHandoffSources(sourcesAt(visible.slice(0, start)), original, sourcesAt(visible.slice(end + 1)))
       },
     })
-    return isolated.kind === 'selected' ? { ...isolated, closed: undefined, verificationSeqs } : isolated
+    return isolated.kind === 'selected' ? { ...isolated, closed: undefined, verificationSeqs, inPlaceSeqs: protectedSeqs } : isolated
   }
 
   async function manageHistory(
@@ -1064,7 +1069,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       handoff: selected.candidate.value,
       step,
       closed: selected.closed,
-      protectedSeqs: [...protectedSeqs, ...selected.verificationSeqs, ...(floor?.protectedSeqs ?? [])],
+      protectedSeqs: [...protectedSeqs, ...selected.verificationSeqs, ...(floor?.protectedSeqs ?? []), ...selected.inPlaceSeqs],
     }
     pending.set(agent, proposal)
     try {

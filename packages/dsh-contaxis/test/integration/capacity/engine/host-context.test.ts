@@ -294,16 +294,28 @@ it('does not treat an unknown source kind as a host context barrier', async () =
     const events = await agent.session.readEvents()
     const unknown = events.find((event) => event.type === 'user/message' && (event.data.source.kind as string) === 'unknown-host-context')
     assert.ok(unknown?.type === 'user/message')
-    const before = [...agent.session.surface.nodes]
-    const { events: after } = await inducePressure(
+    const first = events.find((event) => event.type === 'user/message' && event.data.source.kind === 'user')
+    assert.ok(first?.type === 'user/message')
+    const { events: after, requests } = await inducePressure(
       fixture,
       agent,
       fixture.ctx.tokenMeter.estimateMessage(source.data.message),
       'Continue after unknown context.'
     )
-    expect(after.filter((event) => event.type === 'compaction/summary')).toEqual([])
-    expect(agent.session.surface.nodes).toEqual(before)
+    const adoption = after.find((event) => event.type === 'compaction/summary')
+    assert.ok(adoption?.type === 'compaction/summary', 'the later closed turn stays selectable while the unknown source message is kept in place')
+    expect(adoption.data.shadowedSeqs).toContain(source.seq)
+    expect(adoption.data.shadowedSeqs).not.toContain(unknown.seq)
+    expect(adoption.data.summary.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('\n')).not.toContain('Unknown source context.')
+    expect(agent.session.surface.nodes).toEqual(expect.arrayContaining([first.seq, unknown.seq]))
     expect(agent.session.surface.nodes).toContain(unknown.seq)
-    expect(after.at(-1)).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'error' } } })
+    expect(agent.session.surface.nodes).not.toContain(source.seq)
+    expect(fixture.model.requests).toHaveLength(requests + 1)
+    const delivered = fixture.model.requests.at(-1)
+    const kept = (await agent.session.readEvents()).find((event) => event.seq === unknown.seq)
+    assert.ok(kept?.type === 'user/message')
+    expect(delivered?.messages).toContainEqual(kept.data)
+    expect(delivered?.messages).not.toContainEqual(source.data.message)
+    expect(after.at(-1)).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
   }, modules)
 })
