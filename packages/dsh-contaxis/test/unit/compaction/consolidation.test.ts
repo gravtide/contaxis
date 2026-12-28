@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { expect, it, vi } from 'vitest'
-import { consolidateHandoffs, verifyHandoffHistory, type HistoricalHandoff } from '../../../src/compaction/consolidation'
+import { consolidateHandoffs, crossesQuestionAnchor, verifyHandoffHistory, type HistoricalHandoff } from '../../../src/compaction/consolidation'
 import { compileHandoff, parseHandoffManifest, verifyHandoff, type CompiledHandoff, type HandoffSource } from '../../../src/compaction/handoff'
 import type { SafeCut } from '../../../src/compaction/selection'
 import { assembleCapacityCut, canSeparateHandoffSources } from '../../../src/context/assembly'
@@ -247,4 +247,63 @@ it('reads only an uncached suffix when a bigger cut is needed and validates both
   expect(selected).toMatchObject({ kind: 'selected', cut: larger, savedTokens: 230 })
   expect(readSources.mock.calls.map(([cut]) => cut.removed)).toEqual([[31], [52]])
   expect(validateCut.mock.calls.map(([cut]) => cut.removed)).toEqual([[31], [17, 31], [31, 52], [17, 31, 52]])
+})
+
+const anchorQuestion = { id: 'layout', question: 'Which layout should be used for this print job?', options: [{ label: 'One' }, { label: 'Two' }] }
+const anchorArguments = JSON.stringify({ questions: [anchorQuestion] })
+
+function pendingQuestion(resultSeq: number, callId = 'layout-call'): HandoffSource {
+  return {
+    seq: resultSeq,
+    block: 0,
+    turn: 1,
+    role: 'tool',
+    toolName: 'ask_user_question',
+    isError: false,
+    text: JSON.stringify({ pending: true, callId, message: 'awaiting a reply' }),
+    question: { callSeq: resultSeq - 2, callId, arguments: anchorArguments, resultSeq, form: 'pending', questions: [anchorQuestion] },
+  }
+}
+
+function lateReply(seq: number, resultSeq: number, callId = 'layout-call'): HandoffSource {
+  return {
+    seq,
+    block: 0,
+    turn: 2,
+    role: 'user',
+    text: JSON.stringify({
+      kind: 'answer_to_pending_question',
+      tool: 'ask_user_question',
+      callId,
+      questions: [anchorQuestion],
+      answers: [{ id: 'layout', selected: ['One'] }],
+    }),
+    question: {
+      callSeq: resultSeq - 2,
+      callId,
+      arguments: anchorArguments,
+      resultSeq,
+      form: 'late',
+      questions: [{ ...anchorQuestion, answer: { state: 'answered', selected: ['One'] } }],
+    },
+  }
+}
+
+it('refuses a late reply whose verified pending anchor stays outside the exiting range', () => {
+  const reply = lateReply(40, 12)
+  const surface = new Set([12, 40])
+  // Pending and reply both exit together.
+  expect(crossesQuestionAnchor([pendingQuestion(12), reply], [], surface, new Set([12, 40]))).toBe(false)
+  // The pending result stays visible outside the cut.
+  expect(crossesQuestionAnchor([reply], [], surface, new Set([40]))).toBe(true)
+  // The pending result is gone from the surface and a retained checkpoint carries the same pending call.
+  expect(crossesQuestionAnchor([reply], [pendingQuestion(12)], new Set([40]), new Set([40]))).toBe(true)
+  // Nothing proves where the pending carrier lives: the cut stays refused.
+  expect(crossesQuestionAnchor([reply], [], new Set([40]), new Set([40]))).toBe(true)
+  // Another late record of the same call is not pending-carrier evidence.
+  expect(crossesQuestionAnchor([reply], [lateReply(30, 12)], new Set([40]), new Set([40]))).toBe(true)
+  // A reply inside the cut whose pending carrier moved into an exiting checkpoint is still together.
+  expect(crossesQuestionAnchor([pendingQuestion(12), reply], [], new Set([12, 40]), new Set([12, 40]))).toBe(false)
+  // Records without a late form never trigger the anchor check.
+  expect(crossesQuestionAnchor([pendingQuestion(12)], [user(40, 'Continue.')], surface, new Set([40]))).toBe(false)
 })

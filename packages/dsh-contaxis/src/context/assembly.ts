@@ -6,7 +6,7 @@ import { requiredToolSpans } from '../recovery/evidence'
 import type { SourceSpan } from '../session/sources'
 import { isTokenCount, type ContextBudget } from './budget'
 
-export { canSeparateHandoffSources } from '../compaction/consolidation'
+export { canSeparateHandoffSources, crossesQuestionAnchor } from '../compaction/consolidation'
 
 /** A tool failure keeps its original role and body even when its format is unknown. */
 export function compileCapacityHandoff(sources: readonly HandoffSource[], locked: readonly SourceSpan[] = []): CompiledHandoff | undefined {

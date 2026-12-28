@@ -15,7 +15,7 @@ import {
   type HandoffManifest,
   type HandoffSource,
 } from './handoff'
-import { questionTimeline } from './handoff-tool'
+import { questionTimeline, verifiedQuestion } from './handoff-tool'
 
 export interface HistoricalHandoff {
   /** Visible checkpoint node, in surface order. The host verifies its replacement lineage. */
@@ -122,6 +122,46 @@ export function canIsolateHandoffSources(earlier: readonly HandoffSource[], exit
       full.questions.filter(({ source }) => exits(source))
     )
   )
+}
+
+/**
+ * A late reply that exits while its pending question stays anchored outside the cut
+ * would split one settled question across the boundary. A pending result that is not
+ * on the surface needs retained checkpoint evidence or an exiting copy; otherwise the
+ * carrier is unknown and the cut stays refused.
+ */
+export function crossesQuestionAnchor(
+  exiting: readonly HandoffSource[],
+  retained: readonly HandoffSource[],
+  surface: ReadonlySet<number>,
+  removed: ReadonlySet<number>
+): boolean {
+  const pendingKeys = (sources: readonly HandoffSource[]) => {
+    const keys = new Set<string>()
+    for (const source of sources) {
+      if (!source.question) continue
+      const evidence = verifiedQuestion(source)
+      if (evidence?.form === 'pending') keys.add(questionCallKey(evidence))
+    }
+    return keys
+  }
+  const anchored = pendingKeys(retained)
+  const local = pendingKeys(exiting)
+  for (const source of exiting) {
+    if (!source.question) continue
+    const evidence = verifiedQuestion(source)
+    if (evidence?.form !== 'late') continue
+    const key = questionCallKey(evidence)
+    if (anchored.has(key)) return true
+    if (surface.has(evidence.resultSeq)) {
+      if (!removed.has(evidence.resultSeq) || !local.has(key)) return true
+    } else if (!local.has(key)) return true
+  }
+  return false
+}
+
+function questionCallKey(evidence: { callId: string; callSeq: number; resultSeq: number }) {
+  return `${evidence.callId}\u0000${evidence.callSeq}\u0000${evidence.resultSeq}`
 }
 
 /** Ordered choices for one newly exiting region. All content is replayed from original blocks. */

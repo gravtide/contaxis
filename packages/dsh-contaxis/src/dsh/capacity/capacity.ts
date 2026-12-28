@@ -3,7 +3,7 @@ import { captureRecallSystem } from '../recall/automatic-recall-system'
 import { assembleCapacityCut, canSeparateHandoffSources, compileCapacityHandoff } from '../../context/assembly'
 import { assessPressure, type PressureDecision } from '../../compaction/pressure'
 import type { CompiledHandoff, HandoffSource } from '../../compaction/handoff'
-import { canIsolateHandoffSources, type HistoricalHandoff } from '../../compaction/consolidation'
+import { canIsolateHandoffSources, crossesQuestionAnchor, type HistoricalHandoff } from '../../compaction/consolidation'
 import {
   measureAdmissionFloor,
   measureCapacityBudget,
@@ -420,7 +420,10 @@ async function compileManualHandoff(
   const sources = await readSources(cut.removed)
   if (!sources || !current()) return undefined
   const surrounding = (within: (seq: number) => boolean) => [...users.byNode].flatMap(([seq, values]) => (within(seq) ? values : []))
-  if (!canIsolateHandoffSources(surrounding(before), sources, surrounding(after))) return undefined
+  const earlier = surrounding(before)
+  const later = surrounding(after)
+  if (!canIsolateHandoffSources(earlier, sources, later)) return undefined
+  if (crossesQuestionAnchor(sources, [...earlier, ...later], new Set(order.keys()), new Set(cut.removed))) return undefined
   return compileCapacityHandoff(sources)
 }
 
@@ -882,7 +885,31 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       sources.set(key, resolved)
       return resolved
     }
-    const readRetained = (seq: number) => extractRetainedUserEvidence(session, seq, signal)
+    const retainedReads = new Map<number, Promise<readonly HandoffSource[] | undefined>>()
+    const readRetained = (seq: number) => {
+      const cached = retainedReads.get(seq)
+      if (cached) return cached
+      const resolved = extractRetainedUserEvidence(session, seq, signal)
+      retainedReads.set(seq, resolved)
+      return resolved
+    }
+    const surfaceSeqs = new Set(positions.keys())
+    let surrounding: NonNullable<Awaited<ReturnType<typeof retainedUserEvidence>>> | undefined
+    const around = async () => {
+      if (!surrounding) {
+        const read = await retainedUserEvidence(
+          session,
+          visible.filter(({ role }) => role === 'user').map(({ seq }) => seq),
+          readSources,
+          current,
+          true,
+          readRetained
+        )
+        if (!read) return undefined
+        surrounding = read
+      }
+      return surrounding
+    }
     const history: HistoricalHandoff[] = []
     const possibleTail = ordinary.reduce((min, cut) => Math.min(min, positions.get(cut.endSeq) ?? visible.length), visible.length)
     const retainedUsers = await retainedUserEvidence(
@@ -903,16 +930,35 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       const after = positions.get(cut.endSeq)
       if (after === undefined || uncertain.some((seq) => (positions.get(seq) ?? -1) > after)) return false
       const tail = userSources.filter(({ seq }) => (positions.get(seq) ?? -1) > after)
-      if (!tail.length) return current()
       const nodes = new Set(cut.removed)
       const prior = history.filter((segment) => nodes.has(segment.seq))
       const priorSeqs = new Set(prior.map(({ seq }) => seq))
       const suffix = cut.removed.filter((seq) => !priorSeqs.has(seq))
       const fresh = suffix.length ? await readSources(suffix) : []
       if (!fresh || !current()) return false
-      return canSeparateHandoffSources([...prior.flatMap((segment) => segment.sources), ...fresh], tail)
+      const exiting = [...prior.flatMap((segment) => segment.sources), ...fresh]
+      if (crossesQuestionAnchor(exiting, tail, surfaceSeqs, nodes)) return false
+      if (!tail.length) return current()
+      return canSeparateHandoffSources(exiting, tail)
     }
-    const assemble = (cuts: readonly CapacityCut[], history?: readonly HistoricalHandoff[]) => {
+    const validateInterior = async (cut: SafeCut) => {
+      if (!current() || !canExitCapacityRange(ctx, agent, view, cut.removed, retained, closed) || !(await preservesRepresentatives(session, cut))) return false
+      const aroundEvidence = await around()
+      if (!aroundEvidence || !current()) return false
+      const start = positions.get(cut.startSeq)!
+      const end = positions.get(cut.endSeq)!
+      const outside = (seq: number) => (positions.get(seq) ?? -1) < start || (positions.get(seq) ?? -1) > end
+      if (aroundEvidence.uncertain.some(outside)) return false
+      const nodes = new Set(cut.removed)
+      if (visible.some((node) => node.sources.some((seq) => surfaceSeqs.has(seq) && nodes.has(seq) !== nodes.has(node.seq)))) return false
+      const original = await readSources(cut.removed)
+      if (!original || !current()) return false
+      const sourcesAt = (batch: readonly CapacityNode[]) => batch.flatMap(({ seq }) => aroundEvidence.byNode.get(seq) ?? [])
+      const earlier = sourcesAt(visible.slice(0, start))
+      const later = sourcesAt(visible.slice(end + 1))
+      return canIsolateHandoffSources(earlier, original, later) && !crossesQuestionAnchor(original, [...earlier, ...later], surfaceSeqs, nodes)
+    }
+    const assemble = (cuts: readonly CapacityCut[], history?: readonly HistoricalHandoff[], validate: (cut: SafeCut) => Promise<boolean> = validateCut) => {
       const latestEnd = cuts.reduce((max, cut) => Math.max(max, positions.get(cut.endSeq) ?? visible.length), -1)
       return assembleCapacityCut({
         budget,
@@ -921,7 +967,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         history,
         prices,
         signal,
-        validateCut,
+        validateCut: validate,
         retainedSources: userSources.filter(({ seq }) => (positions.get(seq) ?? -1) > latestEnd),
         readSources: (cut) => readSources(cut.removed),
         priceHandoff: (text) => estimateCapacityHandoff(meter, text),
@@ -946,7 +992,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     const protectedSeqs = [...inPlaceSeqs]
     if (first.kind === 'selected') return { ...first, closed, verificationSeqs, inPlaceSeqs: protectedSeqs }
     if (first.kind === 'cancelled' || !current()) return first
-    const later = interior.length ? await assemble(interior) : first
+    const later = interior.length ? await assemble(interior, undefined, validateInterior) : first
     if (later.kind === 'selected') return { ...later, closed, verificationSeqs, inPlaceSeqs: protectedSeqs }
     if (later.kind === 'cancelled' || !current()) return later
 
@@ -958,15 +1004,8 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       budget.U - Math.max(...pressure.limits)
     )
     if (!trials.length) return later
-    const surrounding = await retainedUserEvidence(
-      session,
-      visible.filter(({ role }) => role === 'user').map(({ seq }) => seq),
-      readSources,
-      current,
-      true,
-      readRetained
-    )
-    if (!surrounding) return undefined
+    const surroundingEvidence = await around()
+    if (!surroundingEvidence) return undefined
     const isolated = await assembleCapacityCut({
       budget,
       pressure,
@@ -980,15 +1019,16 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         const start = positions.get(cut.startSeq)!
         const end = positions.get(cut.endSeq)!
         const outside = (seq: number) => (positions.get(seq) ?? -1) < start || (positions.get(seq) ?? -1) > end
-        if (surrounding.uncertain.some(outside) || !current() || !canExitCapacityRange(ctx, agent, view, cut.removed, retained)) return false
+        if (surroundingEvidence.uncertain.some(outside) || !current() || !canExitCapacityRange(ctx, agent, view, cut.removed, retained)) return false
         const removed = new Set(cut.removed)
-        const surface = new Set(positions.keys())
-        if (visible.some((node) => node.sources.some((seq) => surface.has(seq) && removed.has(seq) !== removed.has(node.seq)))) return false
+        if (visible.some((node) => node.sources.some((seq) => surfaceSeqs.has(seq) && removed.has(seq) !== removed.has(node.seq)))) return false
         if (!(await preservesRepresentatives(session, cut))) return false
         const original = await readSources(cut.removed)
         if (!original || !current()) return false
-        const sourcesAt = (nodes: readonly CapacityNode[]) => nodes.flatMap(({ seq }) => surrounding.byNode.get(seq) ?? [])
-        return canIsolateHandoffSources(sourcesAt(visible.slice(0, start)), original, sourcesAt(visible.slice(end + 1)))
+        const sourcesAt = (batch: readonly CapacityNode[]) => batch.flatMap(({ seq }) => surroundingEvidence.byNode.get(seq) ?? [])
+        const earlier = sourcesAt(visible.slice(0, start))
+        const later = sourcesAt(visible.slice(end + 1))
+        return canIsolateHandoffSources(earlier, original, later) && !crossesQuestionAnchor(original, [...earlier, ...later], surfaceSeqs, removed)
       },
     })
     return isolated.kind === 'selected' ? { ...isolated, closed: undefined, verificationSeqs, inPlaceSeqs: protectedSeqs } : isolated

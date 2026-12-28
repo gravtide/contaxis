@@ -266,7 +266,7 @@ it('keeps an adjacent host node outside the Basic fallback range', async () => {
   }, modules)
 })
 
-it('does not treat an unknown source kind as a host context barrier', async () => {
+it('keeps an unknown source message in place and compacts a later closed turn', async () => {
   await withCapacityFixture(async (fixture) => {
     const { agent } = await fixture.create('host-unknown', capacityPresets.managed, { maxTokens: outputTokens })
     let injected = false
