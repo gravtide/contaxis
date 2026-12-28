@@ -28,9 +28,11 @@ Contaxis Managed 沿用 Standard 的系统提示、工具和平台设置，由 `
 | `localManagement`    | 精简重复读取结果，按需补回原文                               |
 | `capacityManagement` | 评估上下文容量，生成交接记录和检查点。依赖 `localManagement` |
 
-会话空闲时可通过 `/compact` 请求压缩。结果以 `Contaxis: ` 开头，压缩成功且量测可用时显示对话预算的前后占用。同一上下文再次请求已拒绝的压缩时，命令会重述同一原因、事件号和下一步；出现新事件后可重新评估。Agent 可调用 `contaxis_request_compaction` 请求在下一步评估容量。是否执行压缩取决于当前预算、原文保护要求及工具调用的完整性。
+会话空闲时可通过 `/compact` 请求手动压缩。结果以 `Contaxis: ` 开头，压缩成功且量测可用时显示对话预算的前后占用。Agent 可调用 `contaxis_request_compaction` 请求在下一步评估容量。是否执行压缩取决于当前预算、原文保护要求及工具调用的完整性。
 
-含图片或文件附件的普通用户消息、插件注入的上下文，以及宿主上下文和其他无法编译的内容都原位保留，不进入压缩选区。可核验的文本证据照常参与修订、决定和问答的跨界检查；其余安全历史仍可压缩。无法证明来源、投影或重放一致性的内容保持未证实状态，不会改写。
+以下规则只适用于手动 `/compact`，不改变自动容量管理的触发条件与评估。手动选区内，含图片或文件附件的普通用户消息、插件注入的上下文、宿主上下文及其他无法编译的内容原位保留，不进入选区；对这些保留内容的跨界修订、决定和问答核对只使用可核验的文本证据；其余已确认安全的历史在满足预算与原文保护要求时仍可被手动选中。无法证明来源、投影或重放一致性的内容保持未证实状态，手动压缩不会改写它。
+
+同一上下文再次请求已拒绝的手动压缩时，命令会重述同一原因、同一组事件号和下一步；出现新事件后可重新评估。事件号只在拒绝匹配到具体受保护节点时列出；没有具体受保护节点可报时（例如未找到安全选区），文案只给出原因和可执行的下一步。
 
 `/ctx` 的 `Conversation budget usage` 显示对话占用和可用对话预算。DSH 的上下文监控显示模型窗口的总输入占用。
 
@@ -55,15 +57,17 @@ Contaxis Managed 沿用 Standard 的系统提示、工具和平台设置，由 `
 
 ## 故障排查
 
-| 现象                                                                         | 处理方式                                                                                                                                     |
-| ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| 找不到 `/ctx`                                                                | 确认插件已启用，并在新会话中选择 Contaxis Managed                                                                                            |
-| `Unknown agent preset: contaxis-managed`                                     | 检查当前配置是否已加载 Contaxis Managed 预设，按提示重启 DSH                                                                                 |
-| `Capacity management blocked`                                                | 查看 `/ctx` 中的阻止原因，检查压缩引擎是否已加载                                                                                             |
-| `No compactable history yet.`                                                | 当前没有可安全压缩的历史区间，可继续会话                                                                                                     |
-| `No history can be safely compacted while keeping protected context.`        | 当前历史受保护，没有可安全压缩的区间；继续一个独立的文字回合，待会话空闲后再试                                                               |
-| `The selected history includes protected host context at events #…`          | 选区包含受保护的宿主上下文，未执行压缩；继续对话后，不含该上下文的闭合回合可再压缩                                                           |
-| `The selected history includes content Contaxis keeps in place at events #…` | 选区包含图文等原位保留的内容（例如图片、文件或注入的上下文），未执行压缩；该内容保持原位，继续对话可压缩后续闭合回合，也可在新文字会话中重读 |
-| `Recall blocked`                                                             | 用 `/probe` 核对事件序号、文本块和可用区间                                                                                                   |
+| 现象                                                                         | 处理方式                                                                                                                                             |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 找不到 `/ctx`                                                                | 确认插件已启用，并在新会话中选择 Contaxis Managed                                                                                                    |
+| `Unknown agent preset: contaxis-managed`                                     | 检查当前配置是否已加载 Contaxis Managed 预设，按提示重启 DSH                                                                                         |
+| `Capacity management blocked`                                                | 查看 `/ctx` 中的阻止原因，检查压缩引擎是否已加载                                                                                                     |
+| `No compactable history yet.`                                                | 当前没有可安全压缩的历史区间，可继续会话                                                                                                             |
+| `No history can be safely compacted while keeping protected context.`        | 手动压缩未找到可安全压缩的选区；文案给出原因和下一步，可继续一个独立的文字回合，待会话空闲后再试                                                     |
+| `The selected history includes protected host context at events #…`          | 手动选区包含受保护的宿主上下文，未执行压缩；继续对话后，不含该上下文的闭合回合可再手动压缩                                                           |
+| `The selected history includes content Contaxis keeps in place at events #…` | 手动选区包含图文等原位保留的内容（例如图片、文件或注入的上下文），未执行压缩；该内容保持原位，继续对话可手动压缩后续闭合回合，也可在新文字会话中重读 |
+| `Recall blocked`                                                             | 用 `/probe` 核对事件序号、文本块和可用区间                                                                                                           |
+
+上表的选择拒绝文案在匹配到具体受保护节点时列出事件号；`No history can be safely compacted while keeping protected context.` 不列事件号，只给出原因和下一步。
 
 `/ctx` 和 `/probe` 仅读取已提交的会话状态。Contaxis 在本地生成诊断信息。提交问题时，请仅附与故障相关的脱敏输出。
