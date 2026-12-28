@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, RequestErrorAction } from '@deepseek-ai/dsh-agent'
 import { IMAGE_OFFLOAD_REQUIRED_CODE, createUserMessage, type ContentBlock, type Message } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset, SessionSeq, type Session, type SessionEvent, type SessionMessageProjection, type SessionSeq as Seq } from '@deepseek-ai/dsh-session'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 
 interface ImageOffloadTarget {
   seq: Seq
@@ -12,6 +13,8 @@ declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
     /** Mirror of the DSH 0.3.0-rc.3 durable offload decision. */
     'image/offload': { targets: ImageOffloadTarget[] }
+    /** Test-only projection that rewrites one visible node without a ledger entry. */
+    'fixture/text-rewrite': { seq: SessionSeq }
   }
 }
 
@@ -159,4 +162,22 @@ export async function sendImage(agent: Agent, prompt: string, attachment?: strin
     .at(-1)
   if (image?.type !== 'user/message') throw new Error('fixture image message was not recorded')
   return image
+}
+
+export const imageToolName = 'fixture_image'
+
+/** A real tool whose appended result carries an image block, so tool results can be offloaded in place. */
+export function registerImageTool(ctx: Context) {
+  return ctx.tools.register(
+    defineTool({
+      name: imageToolName,
+      description: 'Return a recorded image attachment',
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => imageContent(String(value)),
+      },
+      execute: async () => '代表内容的附图',
+    })
+  )
 }
