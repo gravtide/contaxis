@@ -19,8 +19,8 @@ import {
   captureSurface,
   containsRange,
   engineReplayMessages,
-  includesHostContext,
   matchCompactionRegion,
+  protectedRegion,
   sameSurface,
   type CompactionSurface,
 } from './engine-selection'
@@ -309,7 +309,7 @@ export class ContaxisEngine extends BasicCompactionEngine {
           this.fail(binding, { kind: 'not-adopted', trigger: trigger(mode), error: failure.error })
         }
       } else if (failure) {
-        if (!signal.aborted && failure.error instanceof ManualCompactionRefusal && failure.error.reason === 'no-safe-history') {
+        if (!signal.aborted && failure.error instanceof ManualCompactionRefusal) {
           state.failed.set(key, failure)
         }
         this.fail(binding, { kind: 'not-adopted', trigger: trigger(mode), error: failure.error })
@@ -385,7 +385,7 @@ export class ContaxisEngine extends BasicCompactionEngine {
           return await commitManualCompaction(this.ctx, input, operation.compiled, validate, () => policy.canCommit(input))
         } catch (cause) {
           if (agentSignal.aborted) throw new ManualCompactionError('cancelled', 'The manual compaction was cancelled', { cause })
-          if (cause instanceof ManualCompactionRefusal && cause.reason === 'no-safe-history') {
+          if (cause instanceof ManualCompactionRefusal) {
             validate()
             operation.from = session.seq
           }
@@ -490,14 +490,14 @@ export class ContaxisEngine extends BasicCompactionEngine {
       signal.throwIfAborted()
       if (operation.input || !this.owns(agent) || !sameSurface(session, surface)) throw error('changed', 'The Contaxis operation or surface changed')
       const sessionKey = sessionKeyFromHeader(session.header, session.inheritedEventCount)
-      const { shadowedSeqs, hasHostContext } = await matchCompactionRegion(
+      const { shadowedSeqs, protectedRegion: blocked } = await matchCompactionRegion(
         session,
         surface,
         input.messages,
         signal,
         mode.kind === 'planned' ? mode.selected : undefined
       )
-      const candidate: EngineInput & { readonly [includesHostContext]?: true } = {
+      const candidate: EngineInput & { readonly [protectedRegion]?: typeof blocked } = {
         agent,
         session,
         trigger: trigger(mode),
@@ -508,7 +508,7 @@ export class ContaxisEngine extends BasicCompactionEngine {
         messages: Object.freeze([...input.messages]),
         tools: input.tools && Object.freeze([...input.tools]),
         ...(mode.kind === 'manual' && mode.commandId !== undefined && { sourceCommandId: mode.commandId }),
-        ...(mode.kind === 'manual' && hasHostContext && { [includesHostContext]: true }),
+        ...(mode.kind === 'manual' && (blocked.hostContext.length > 0 || blocked.inPlace.length > 0) && { [protectedRegion]: blocked }),
       }
       operation.input = candidate
       const validateOwner = () => {

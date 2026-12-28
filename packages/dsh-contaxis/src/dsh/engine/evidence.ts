@@ -41,7 +41,7 @@ function evidenceReader(session: Session, signal?: AbortSignal): EventReader {
   }
 }
 
-function matchesSurface(session: Session, seqs: readonly number[]): boolean {
+export function matchesSurface(session: Session, seqs: readonly number[]): boolean {
   const { nodes } = session.surface
   const index = nodes.indexOf(SessionSeq(seqs[0]))
   return index >= 0 && seqs.every((seq, offset) => nodes[index + offset] === seq)
@@ -397,4 +397,38 @@ export async function extractEvidence(session: Session, seqs: readonly number[],
   } catch {
     // A changing, cancelled, or unavailable source view cannot authorize a cut.
   }
+}
+
+const retainedBlockTypes: ReadonlySet<string> = new Set(['text', 'image', 'file'])
+
+/**
+ * Read the verified text blocks of an ordinary user message whose remaining blocks cannot be compiled.
+ * The node stays in place; only its text evidence joins retained-side cross-boundary checks.
+ */
+export async function extractRetainedUserEvidence(session: Session, seq: number, signal?: AbortSignal): Promise<readonly HandoffSource[] | undefined> {
+  if (signal?.aborted || session.header.version !== SESSION_FORMAT_VERSION || session.surface.contentGeneration !== session.surface.replaceGeneration)
+    return undefined
+  const { contentGeneration } = session.surface
+  const event = await readRecallEvent(session, seq)
+  if (
+    event?.type !== 'user/message' ||
+    event.surfaceOp !== 'append' ||
+    event.data.role !== 'user' ||
+    event.data.source.kind !== 'user' ||
+    event.sourceEventSeqs ||
+    !event.data.content.some((block) => block.type !== 'text') ||
+    !event.data.content.every((block) => retainedBlockTypes.has(block.type)) ||
+    session.deriveEventMessage(event) !== deriveEventMessage(event) ||
+    !matchesSurface(session, [seq])
+  )
+    return undefined
+  const message = getLoggedMessage(event)
+  if (!message) return undefined
+  const turn = await previousStepTurn(session, seq)
+  if (turn === undefined) return undefined
+  const occurrence = await readUserOccurrence(session, event, signal)
+  if (!occurrence) return undefined
+  const { replay } = occurrence
+  if (signal?.aborted || session.surface.contentGeneration !== contentGeneration || !matchesSurface(session, [seq])) return undefined
+  return extractTextBlocks(message, { seq, turn, role: 'user', ...(replay && { userReplay: replay }) })
 }

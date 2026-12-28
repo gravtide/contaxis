@@ -13,9 +13,9 @@ import {
   type CapacityBudget,
   type CapacityRoute,
 } from './capacity-budget'
-import { extractEvidence } from '../engine/evidence'
-import { formatManualCompactionFailure, ManualCompactionRefusal } from '../engine/engine-failure'
-import { includesHostContext, isHostContext, sameSeqs } from '../engine/engine-selection'
+import { extractEvidence, extractRetainedUserEvidence, matchesSurface } from '../engine/evidence'
+import { formatManualCompactionFailure, ManualCompactionRefusal, protectedHistoryRefusal } from '../engine/engine-failure'
+import { inPlaceHistoryKind, isHostContext, protectedRegion, sameSeqs, type ProtectedRegion } from '../engine/engine-selection'
 import { formatConversationBudgetUsage } from './capacity-usage'
 import type { CapacityTrigger, EnginePolicy, EngineInput, EngineAdoption, CompactionPlan } from '../engine/engine-policy'
 import { localManagementAccess } from '../ownership'
@@ -25,7 +25,7 @@ import type { CommandId, CommandInvocation, CommandResult } from '@deepseek-ai/d
 import { ManualCompactionError, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage, LlmError, type UserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionLogOffset, SessionSeq, type EpochHeader, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { deriveEventMessage, SessionLogOffset, SessionSeq, type EpochHeader, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import type {} from '@deepseek-ai/dsh-user-questions/types'
 import { isDeepStrictEqual } from 'node:util'
@@ -231,7 +231,8 @@ export async function capacityCuts(
   hard: boolean,
   verification?: VerificationLocks,
   manual = false,
-  hostContexts?: Set<number>
+  hostContexts?: Set<number>,
+  inPlace?: Set<number>
 ): Promise<CapacityCut[] | undefined> {
   const { session } = agent
   const { snapshot } = view
@@ -261,11 +262,15 @@ export async function capacityCuts(
   await verifyPresentedPages(ctx, agent, view, locks)
   if (generation !== session.surface.contentGeneration || cursor !== session.seq) return []
   for (const seq of contexts) hostContexts?.add(seq)
+  const locked = manual
+    ? new Set<number>(events.filter((event) => inPlaceHistoryKind(session, event) === 'in-place-content').map((event) => event.seq))
+    : undefined
+  if (locked) for (const seq of locked) inPlace?.add(seq)
   const nodes: CutNode[] = visible.map((node, index) => ({
     seq: node.seq,
     boundary: userTurns.has(node.seq) ? 'user-turn' : toolEnds.has(seqs[index - 1]) ? 'tool-group' : undefined,
     unsafeBefore: !toolPairingBalancedBefore(session, seqs[index]),
-    protected: contexts.has(node.seq) || !mayExit(node, view, agent, boundary.openTurnStartSeq, locks, closed),
+    protected: contexts.has(node.seq) || locked?.has(node.seq) === true || !mayExit(node, view, agent, boundary.openTurnStartSeq, locks, closed),
   }))
   // An entering first step owns a new user turn even though its ordinary input is not in the log yet.
   const incoming =
@@ -333,7 +338,8 @@ async function retainedUserEvidence(
   seqs: readonly number[],
   readSources: (seqs: readonly number[]) => Promise<readonly HandoffSource[] | undefined>,
   current: () => boolean,
-  includeCheckpoints = false
+  includeCheckpoints = false,
+  readRetained?: (seq: number) => Promise<readonly HandoffSource[] | undefined>
 ) {
   const sources: HandoffSource[] = []
   const byNode = new Map<number, readonly HandoffSource[]>()
@@ -348,14 +354,54 @@ async function retainedUserEvidence(
     if (event.type !== 'user/message') continue
     const kind = event.data.source.kind
     const checkpoint = includeCheckpoints && event.surfaceOp !== 'append' && kind === 'compact-checkpoint'
-    if (!checkpoint && (event.surfaceOp !== 'append' || (kind !== 'user' && kind !== lateQuestionKind))) continue
+    if (!checkpoint && (event.surfaceOp !== 'append' || (kind !== 'user' && kind !== lateQuestionKind))) {
+      // A readable injected source stays in place as a lock; it is not user-request evidence.
+      if (
+        readRetained &&
+        event.surfaceOp === 'append' &&
+        kind !== lateQuestionKind &&
+        !isHostContext(event) &&
+        (event.data.role !== 'user' || session.deriveEventMessage(event) !== deriveEventMessage(event) || !matchesSurface(session, [seq]))
+      )
+        uncertain.push(seq)
+      continue
+    }
     const verified = await readSources([seq])
     if (verified?.length) {
       sources.push(...verified)
       byNode.set(seq, verified)
-    } else if (kind === lateQuestionKind || checkpoint || (includeCheckpoints && !verified)) uncertain.push(seq)
+      continue
+    }
+    if (kind === 'user' && readRetained) {
+      const retained = await readRetained(seq)
+      if (retained) {
+        sources.push(...retained)
+        byNode.set(seq, retained)
+        continue
+      }
+    }
+    if (kind === lateQuestionKind || checkpoint || includeCheckpoints) uncertain.push(seq)
   }
   if (current()) return { sources, uncertain, byNode }
+}
+
+const lockReadBatch = 32
+
+/** Every protected surface node acts as a lock for the commit re-check. */
+async function inPlaceLocks(session: Session, signal: AbortSignal): Promise<number[] | undefined> {
+  const locks: number[] = []
+  const nodes = [...session.surface.nodes]
+  for (let start = 0; start < nodes.length;) {
+    signal.throwIfAborted()
+    const first = nodes[start]
+    let end = start + 1
+    while (end < nodes.length && end - start < lockReadBatch && nodes[end] === first + (end - start)) end++
+    const events = await session.readEvents(SessionLogOffset(first), SessionLogOffset(first + end - start))
+    if (events.length !== end - start || events.some((event, index) => event.seq !== nodes[start + index])) return undefined
+    for (const event of events) if (inPlaceHistoryKind(session, event)) locks.push(event.seq)
+    start = end
+  }
+  return locks
 }
 
 async function compileManualHandoff(
@@ -607,10 +653,12 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       view = host.read(session)
     }
     const hostContexts = new Set<number>()
-    const cuts = await capacityCuts(ctx, agent, view, undefined, retained, true, undefined, true, hostContexts)
+    const inPlaceNodes = new Set<number>()
+    const cuts = await capacityCuts(ctx, agent, view, undefined, retained, true, undefined, true, hostContexts, inPlaceNodes)
     if (!cuts || !current()) return undefined
     const hostContextInPrefix = [...hostContexts].some((seq) => nativePrefix.has(seq))
-    if (!hostContextInPrefix && !verified.some((seq) => nativePrefix.has(seq))) return undefined
+    const inPlaceInPrefix = [...inPlaceNodes].some((seq) => nativePrefix.has(seq))
+    if (!hostContextInPrefix && !inPlaceInPrefix && !verified.some((seq) => nativePrefix.has(seq))) return undefined
 
     const measured = meter.measure(session)
     if (!cuts.length) {
@@ -623,7 +671,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
           surface
         )
       ) {
-        throw new ManualCompactionRefusal('no-safe-history')
+        throw new ManualCompactionRefusal({ kind: 'no-safe-history', seqs: [], count: 0 })
       }
       return undefined
     }
@@ -631,7 +679,8 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     const prefixSeq = snapshot.visible[head].seq
     const userSeqs = snapshot.visible.filter(({ role }) => role === 'user').map(({ seq }) => seq)
     const readSources = (seqs: readonly number[]) => extractEvidence(session, seqs, signal)
-    const users = await retainedUserEvidence(session, userSeqs, readSources, current, true)
+    const readRetained = (seq: number) => extractRetainedUserEvidence(session, seq, signal)
+    const users = await retainedUserEvidence(session, userSeqs, readSources, current, true, readRetained)
     if (!users) return undefined
     const order = new Map<number, number>(snapshot.visible.map(({ seq }, index) => [seq, index]))
     const ranked = cuts
@@ -674,6 +723,11 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       )
         return false
       if (options.protects(agent, input.trigger === 'manual' ? [] : proposal?.step.admitted)) return false
+      if (protectedRegion in input) {
+        const region = (input as EngineInput & { readonly [protectedRegion]?: ProtectedRegion })[protectedRegion]
+        const refusal = region && protectedHistoryRefusal(region.hostContext, region.inPlace)
+        if (refusal) throw refusal
+      }
       const locks = input.trigger === 'manual' ? manualLocks.get(agent) : proposal?.protectedSeqs
       if (
         !canExitCapacityRange(
@@ -686,7 +740,6 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         )
       )
         return false
-      if (includesHostContext in input) throw new ManualCompactionRefusal('host-context')
       return true
     }
 
@@ -698,12 +751,14 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         const verified = options.verificationReads ? await resolveVerificationLocks(agent, input.signal) : []
         if (!verified) throw new ManualCompactionError('changed', unresolvedVerification)
         const locks = [...(recall?.protectedSeqs ?? []), ...verified]
-        manualLocks.set(agent, locks)
         await verifyPresentedPages(ctx, agent, ctx.contaxisHost.read(input.session), new Set([...options.retainedReadSeqs(agent), ...locks]))
+        const inPlace = await inPlaceLocks(input.session, input.signal)
+        if (!inPlace) throw new ManualCompactionError('changed', 'Contaxis could not verify the in-place history locks')
+        manualLocks.set(agent, [...locks, ...inPlace])
         // Measure the command's before state under the same maintenance
         // reservation as its matched candidate.
         const commandId = input.sourceCommandId
-        if (commandId !== undefined && manualBudgets.has(commandId) && !(includesHostContext in input)) {
+        if (commandId !== undefined && manualBudgets.has(commandId) && !(protectedRegion in input)) {
           manualBudgets.set(commandId, await measureUsage(agent, input.signal))
         }
       },
@@ -718,7 +773,8 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
           const cut = surfaceCut(input.surfaceSeqs, start, end + 1, 'user-turn')
           const readSources = (seqs: readonly number[]) => extractEvidence(input.session, seqs, input.signal)
           const isCurrent = () => canCommit(input)
-          const users = await retainedUserEvidence(input.session, cut.retained, readSources, isCurrent, true)
+          const readRetained = (seq: number) => extractRetainedUserEvidence(input.session, seq, input.signal)
+          const users = await retainedUserEvidence(input.session, cut.retained, readSources, isCurrent, true, readRetained)
           if (!users) return undefined
           handoff = await compileManualHandoff(input.session, cut, users, order, readSources, isCurrent)
         }

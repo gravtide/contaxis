@@ -232,7 +232,10 @@ it('rejects protected context in the matched Basic fallback and reuses the failu
     const from = agent.session.seq
     const compact = () => fixture.ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
     const first = await compact()
-    expect(first?.result).toMatchObject({ kind: 'error', text: 'Contaxis: The selected history includes protected host context.' })
+    expect(first?.result.kind).toBe('error')
+    expect(first?.result.text).toMatch(
+      /^Contaxis: The selected history includes protected host context at events #\d+(, #\d+)*\. Continue the conversation so a later closed turn can be compacted without it\.$/
+    )
     expect((await compact())?.result).toEqual(first?.result)
     const events = await agent.session.readEvents(from)
     expect(events.map(({ type }) => type)).toEqual(['command/run', 'compaction/start', 'compaction/end', 'command/done', 'command/run', 'command/done'])
