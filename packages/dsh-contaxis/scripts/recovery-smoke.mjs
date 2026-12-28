@@ -100,6 +100,7 @@ async function worker(root, phase, baseline) {
         const output = (await toolResults(subject)).find((event) => visible.has(event.seq) && event.data.message.id === result.id)
         assert.ok(output, 'Expected a visible persisted result for the original message')
         assert.deepEqual(result, output.data.message, 'The adapter input must match the persisted result')
+        await ctx.contaxisHost.waitForPresentation(subject.session, new AbortController().signal)
         const receipt = ctx.contaxisHost.read(subject.session).presented.get(output.seq)
         assert.ok(receipt, 'The normally returned request must confirm presentation of the persisted result')
         const [reply] = await subject.session.readEvents(receipt.replySeq, receipt.replySeq + 1)

@@ -134,6 +134,7 @@ export async function runContinuitySmoke(root, phase, baseline, compose) {
         const output = (await toolResults(agent)).find((event) => visible.has(event.seq) && event.data.message.id === result.id)
         assert.ok(output)
         assert.deepEqual(result, output.data.message)
+        await ctx.contaxisHost.waitForPresentation(session, new AbortController().signal)
         const receipt = ctx.contaxisHost.read(session).presented.get(output.seq)
         assert.ok(receipt)
         assert.equal((await session.readEvents(receipt.replySeq, receipt.replySeq + 1))[0]?.type, 'assistant/message')
