@@ -210,7 +210,10 @@ it('skips Basic when protected host context leaves no safe cut', async () => {
     const from = agent.session.seq
     const compact = () => fixture.ctx.commands.execute(agent, '/compact', [], new AbortController().signal)
     const first = await compact()
-    expect(first?.result).toMatchObject({ kind: 'error', text: 'Contaxis: No history can be safely compacted while keeping protected context.' })
+    expect(first?.result).toMatchObject({
+      kind: 'error',
+      text: 'Contaxis: No history can be safely compacted while keeping protected context. Continue with one independent text turn, then try again when the session is idle.',
+    })
     expect((await compact())?.result).toEqual(first?.result)
     expect((await agent.session.readEvents(from)).map(({ type }) => type)).toEqual(['command/run', 'command/done', 'command/run', 'command/done'])
     expect(agent.session.surface.nodes).toEqual(before)

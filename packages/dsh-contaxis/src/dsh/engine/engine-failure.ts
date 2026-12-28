@@ -6,6 +6,8 @@ const refusalSeqLimit = 8
 
 const continueNext = 'Continue the conversation so a later closed turn can be compacted without it.'
 
+const noSafeHistoryNext = 'Continue with one independent text turn, then try again when the session is idle.'
+
 export interface ManualCompactionRefusalReason {
   readonly kind: ManualCompactionRefusalKind
   /** Confirmed blocker events in ascending order, bounded for display. */
@@ -76,6 +78,11 @@ export function protectedHistoryRefusal(hostContext: readonly number[], inPlace:
       next: continueNext + ' Images and files are never summarized; start a text-only session to read them again.',
     })
   return undefined
+}
+
+/** No safe manual candidate exists in the present view; name the step that can open one. */
+export function noSafeHistoryRefusal(): ManualCompactionRefusal {
+  return new ManualCompactionRefusal({ kind: 'no-safe-history', seqs: [], count: 0, next: noSafeHistoryNext })
 }
 
 export class RepeatedCompactionFailure extends ManualCompactionError {

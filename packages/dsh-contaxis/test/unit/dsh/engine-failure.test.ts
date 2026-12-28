@@ -1,11 +1,6 @@
 import { ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import { expect, it } from 'vitest'
-import {
-  formatManualCompactionFailure,
-  ManualCompactionRefusal,
-  protectedHistoryRefusal,
-  RepeatedCompactionFailure,
-} from '../../../src/dsh/engine/engine-failure'
+import { formatManualCompactionFailure, noSafeHistoryRefusal, protectedHistoryRefusal, RepeatedCompactionFailure } from '../../../src/dsh/engine/engine-failure'
 
 it('names confirmed host context and in-place blockers with a next step', () => {
   const host = protectedHistoryRefusal([9, 10], [360])
@@ -32,9 +27,17 @@ it('bounds the reported blocker events and keeps the total', () => {
   expect(formatManualCompactionFailure(refusal!)).toContain('at events #1, #2, #3, #4, #5, #6, #7, #8 (+2 more).')
 })
 
-it('keeps the generic no-safe-history refusal', () => {
-  const refusal = new ManualCompactionRefusal({ kind: 'no-safe-history', seqs: [], count: 0 })
-  expect(formatManualCompactionFailure(refusal)).toBe('No history can be safely compacted while keeping protected context.')
+it('keeps the generic no-safe-history refusal and names the step that can open a candidate', () => {
+  const refusal = noSafeHistoryRefusal()
+  expect(refusal.reason).toMatchObject({
+    kind: 'no-safe-history',
+    seqs: [],
+    count: 0,
+    next: 'Continue with one independent text turn, then try again when the session is idle.',
+  })
+  expect(formatManualCompactionFailure(refusal)).toBe(
+    'No history can be safely compacted while keeping protected context. Continue with one independent text turn, then try again when the session is idle.'
+  )
 })
 
 it('reuses the original failure code and message for a repeated compaction failure', () => {

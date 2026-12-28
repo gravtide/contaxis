@@ -14,7 +14,7 @@ import {
   type CapacityRoute,
 } from './capacity-budget'
 import { extractEvidence, extractRetainedUserEvidence, matchesSurface } from '../engine/evidence'
-import { formatManualCompactionFailure, ManualCompactionRefusal, protectedHistoryRefusal } from '../engine/engine-failure'
+import { formatManualCompactionFailure, noSafeHistoryRefusal, protectedHistoryRefusal } from '../engine/engine-failure'
 import { inPlaceHistoryKind, isHostContext, protectedRegion, sameSeqs, type ProtectedRegion } from '../engine/engine-selection'
 import { formatConversationBudgetUsage } from './capacity-usage'
 import type { CapacityTrigger, EnginePolicy, EngineInput, EngineAdoption, CompactionPlan } from '../engine/engine-policy'
@@ -671,7 +671,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
           surface
         )
       ) {
-        throw new ManualCompactionRefusal({ kind: 'no-safe-history', seqs: [], count: 0 })
+        throw noSafeHistoryRefusal()
       }
       return undefined
     }

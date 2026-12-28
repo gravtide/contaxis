@@ -61,7 +61,7 @@ Contaxis Managed 沿用 Standard 的系统提示、工具和平台设置，由 `
 | `Unknown agent preset: contaxis-managed`                                     | 检查当前配置是否已加载 Contaxis Managed 预设，按提示重启 DSH                                                                                 |
 | `Capacity management blocked`                                                | 查看 `/ctx` 中的阻止原因，检查压缩引擎是否已加载                                                                                             |
 | `No compactable history yet.`                                                | 当前没有可安全压缩的历史区间，可继续会话                                                                                                     |
-| `No history can be safely compacted while keeping protected context.`        | 当前历史受保护，没有可安全压缩的区间，可继续会话                                                                                             |
+| `No history can be safely compacted while keeping protected context.`        | 当前历史受保护，没有可安全压缩的区间；继续一个独立的文字回合，待会话空闲后再试                                                               |
 | `The selected history includes protected host context at events #…`          | 选区包含受保护的宿主上下文，未执行压缩；继续对话后，不含该上下文的闭合回合可再压缩                                                           |
 | `The selected history includes content Contaxis keeps in place at events #…` | 选区包含图文等原位保留的内容（例如图片、文件或注入的上下文），未执行压缩；该内容保持原位，继续对话可压缩后续闭合回合，也可在新文字会话中重读 |
 | `Recall blocked`                                                             | 用 `/probe` 核对事件序号、文本块和可用区间                                                                                                   |
