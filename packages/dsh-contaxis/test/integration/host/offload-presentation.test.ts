@@ -1,10 +1,33 @@
 import assert from 'node:assert/strict'
 import { createUserMessage, type GenerateOptions } from '@deepseek-ai/dsh-llm'
-import { expect, it } from 'vitest'
+import { SessionLogOffset, type Session } from '@deepseek-ai/dsh-session'
+import { expect, it, vi } from 'vitest'
 import { matchRequest, type VisibleMessage } from '../../../src/dsh/observe/presentation'
 import { loadContaxis, managedDefinition, read } from '../../support/contaxis-fixture'
 import { send, withDshFixture } from '../../support/dsh-fixture'
 import { appendOffload, imageContent, installImageOffloadProjection } from '../../support/offload-fixture'
+
+function gate() {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => (resolve = done))
+  return { promise, resolve }
+}
+
+function delayNodeRead(session: Session, target: number) {
+  const base = session.readEvents.bind(session)
+  const entered = gate()
+  const release = gate()
+  let armed = true
+  const spy = vi.spyOn(session, 'readEvents').mockImplementation(async (from, to) => {
+    if (armed && from === SessionLogOffset(target) && to === SessionLogOffset(target + 1)) {
+      armed = false
+      entered.resolve()
+      await release.promise
+    }
+    return base(from, to)
+  })
+  return { entered: entered.promise, release: release.resolve, spy }
+}
 
 async function offloadedImageSession(fixture: Parameters<Parameters<typeof withDshFixture>[0]>[0], id: string, text: string) {
   await loadContaxis(fixture.ctx)
@@ -152,5 +175,135 @@ it('records no presentation for failed or cancelled requests and drops it on reo
     const restored = (await resume(session.id)).agent.session
     expect(read(ctx, restored).presented.size).toBe(0)
     expect(ctx.contaxisHost.readProjected(restored).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
+  })
+})
+
+it('holds a matched presentation internal until its proof finishes after the return', async () => {
+  await withDshFixture(async (fixture) => {
+    const { ctx } = fixture
+    const { agent, session, image } = await offloadedImageSession(fixture, 'offload-return-first', '退后证明的附图')
+    const delayed = delayNodeRead(session, image.seq)
+    const sent = send(agent, '继续文本')
+    await delayed.entered
+    await sent
+    // The reply committed while the proof still reads an original: nothing is published, not even a placeholder.
+    expect(read(ctx, session).presented.has(image.seq)).toBe(false)
+    expect(read(ctx, session).returned).toBeGreaterThanOrEqual(1)
+    delayed.release()
+    await expect.poll(() => read(ctx, session).presented.get(image.seq)?.complete).toBe(false)
+    const reply = (await session.readEvents())
+      .filter((event) => event.type === 'assistant/message' && event.data.message.content.some((block) => block.type === 'text'))
+      .at(-1)
+    assert.ok(reply)
+    expect(read(ctx, session).presented.get(image.seq)).toMatchObject({
+      complete: false,
+      replySeq: reply.seq,
+      original: [{ replySeq: reply.seq, span: { seq: image.seq, block: 0, start: 0, end: 7 } }],
+    })
+    delayed.spy.mockRestore()
+  })
+})
+
+it('holds a finished proof internal until the reply commits', async () => {
+  await withDshFixture(async (fixture) => {
+    const { ctx, model } = fixture
+    const { agent, session, image } = await offloadedImageSession(fixture, 'offload-proof-first', '先证明后返回的附图')
+    const reply = gate()
+    model.enqueue(agent, {
+      outcome: 'answer',
+      async beforeReply() {
+        await reply.promise
+      },
+    })
+    const reads = vi.spyOn(session, 'readEvents')
+    const sent = send(agent, '继续文本')
+    await expect.poll(() => reads.mock.calls.some(([from, to]) => from === SessionLogOffset(image.seq) && to === SessionLogOffset(image.seq + 1))).toBe(true)
+    await new Promise((done) => setTimeout(done, 20))
+    expect(read(ctx, session).presented.has(image.seq)).toBe(false)
+    reply.resolve()
+    await sent
+    await expect.poll(() => read(ctx, session).presented.get(image.seq)?.complete).toBe(false)
+    expect(read(ctx, session).presented.get(image.seq)?.original).toHaveLength(1)
+    reads.mockRestore()
+  })
+})
+
+it('drops a pending presentation when the log gains an event it cannot attribute', async () => {
+  await withDshFixture(async (fixture) => {
+    const { ctx } = fixture
+    const { agent, session, image } = await offloadedImageSession(fixture, 'offload-foreign-suffix', '后缀未知时的附图')
+    const delayed = delayNodeRead(session, image.seq)
+    const sent = send(agent, '继续文本')
+    await delayed.entered
+    await sent
+    session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '外部插入的文本' }] }), {
+      surfaceOp: 'append',
+    })
+    delayed.release()
+    await new Promise((done) => setTimeout(done, 50))
+    expect(read(ctx, session).presented.has(image.seq)).toBe(false)
+    await send(agent, '后续正常请求')
+    await expect.poll(() => read(ctx, session).presented.get(image.seq)?.complete).toBe(false)
+    delayed.spy.mockRestore()
+  })
+})
+
+it('keeps the earlier published record when later requests fail or cancel and drops cancelled ones', async () => {
+  await withDshFixture(async (fixture) => {
+    const { ctx, model } = fixture
+    const { agent, session, image } = await offloadedImageSession(fixture, 'offload-keep-old', '已有记录的附图')
+    await send(agent, '正常呈现')
+    await expect.poll(() => read(ctx, session).presented.get(image.seq)?.complete).toBe(false)
+    const published = read(ctx, session).presented.get(image.seq)
+    expect(published?.original).toHaveLength(1)
+
+    model.enqueue(agent, { outcome: 'overflow' })
+    await send(agent, '失败请求')
+    expect(read(ctx, session).presented.get(image.seq)).toEqual(published)
+
+    model.enqueue(agent, {
+      outcome: 'answer',
+      async beforeReply() {
+        agent.cancel({ kind: 'user' })
+      },
+    })
+    await send(agent, '取消请求')
+    await new Promise((done) => setTimeout(done, 50))
+    expect(read(ctx, session).presented.get(image.seq)).toEqual(published)
+
+    const second = session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: imageContent('第二张附图') }), { surfaceOp: 'append' })
+    appendOffload(session, [{ seq: second.seq, imageIndexes: [0] }])
+    const delayed = delayNodeRead(session, second.seq)
+    const sent = send(agent, '再次正常请求')
+    await delayed.entered
+    await sent
+    expect(read(ctx, session).presented.get(second.seq)).toBeUndefined()
+    delayed.release()
+    await expect.poll(() => read(ctx, session).presented.get(second.seq)?.complete).toBe(false)
+    expect(read(ctx, session).presented.get(image.seq)).toEqual(published)
+    delayed.spy.mockRestore()
+  })
+})
+
+it('publishes no presentation when a same-name projection rewrites the offloaded text', async () => {
+  await withDshFixture(async (fixture) => {
+    const { ctx } = fixture
+    await loadContaxis(ctx)
+    await ctx.agentPresets.register(managedDefinition)
+    installImageOffloadProjection(ctx, 'rewrite')
+    const created = await fixture.create('offload-present-rewrite')
+    const { agent } = created
+    const session = agent.session
+    await send(agent, '开场文本')
+    const image = session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: imageContent('同名改写的附图') }), {
+      surfaceOp: 'append',
+    })
+    appendOffload(session, [{ seq: image.seq, imageIndexes: [0] }])
+    expect(ctx.contaxisHost.readProjected(session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
+    await send(agent, '继续文本')
+    await new Promise((done) => setTimeout(done, 100))
+    expect(read(ctx, session).presented.has(image.seq)).toBe(false)
+    expect(read(ctx, session).returned).toBeGreaterThanOrEqual(2)
+    expect(ctx.contaxisHost.readProjected(session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
   })
 })

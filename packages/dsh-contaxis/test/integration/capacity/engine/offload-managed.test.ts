@@ -201,3 +201,37 @@ async function checkpointOf(session: Agent['session']) {
   assert.ok(checkpoint?.type === 'user/message')
   return checkpoint
 }
+
+it('compacts earlier history on a model switch while keeping an offloaded image in place', async () => {
+  await withCapacityFixture(async (fixture) => {
+    const { ctx, model } = fixture
+    installImageOffloadProjection(ctx)
+    const { agent } = await fixture.create('offload-managed-switch', capacityPresets.managed, { maxTokens: outputTokens })
+    const session = agent.session
+    const image = await sendImage(agent, 'An image before the switch.')
+    const east = await recordRead(fixture, agent, 'east', 'Review the eastern runner.', 55)
+    appendOffload(session, [{ seq: image.seq, imageIndexes: [0] }])
+
+    const window = model.requests.at(-1)!.estimatedInputTokens + 80
+    model.setRoute('small', { contextWindow: window, maxInputTokens: window - outputTokens })
+    agent.model.select({ provider: 'fixture', model: 'small' })
+    const requests = model.requests.length
+    await send(agent, 'Continue after switching routes.')
+
+    expect(model.requests).toHaveLength(requests + 1)
+    expect(model.requests.at(-1)).toMatchObject({ model: 'small', outcome: 'answer' })
+    const events = await session.readEvents()
+    const summary = events.find((event) => event.type === 'compaction/summary')
+    assert.ok(summary?.type === 'compaction/summary')
+    expect(summary.data.shadowedSeqs).toContain(east.seq)
+    expect(summary.data.shadowedSeqs).not.toContain(image.seq)
+    expect(session.surface.nodes).toContain(image.seq)
+    const view = ctx.contaxisHost.readProjected(session)
+    assert.ok(view.snapshot)
+    expect(view.snapshot).toMatchObject({ uncertain: false, offloads: 1 })
+    expect(view.snapshot.visible.find(({ seq }) => seq === image.seq)).toMatchObject({ role: 'user', images: 1, offloaded: [0] })
+    const checkpoint = await checkpointOf(session)
+    expect((await extractEvidence(session, [checkpoint.seq]))?.some(({ seq }) => seq === east.seq)).toBe(true)
+    await expect.poll(() => read(ctx, session).presented.get(image.seq)?.complete).toBe(false)
+  }, modules)
+})

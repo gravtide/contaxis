@@ -140,64 +140,81 @@ function proofOf(session: Session, ledger: ProjectionLedger): SurfaceProof {
 /**
  * Verify the current surface against the folded log ledger. Without offloads the structural
  * check is the complete proof; with offloads every visible node must be readable by this
- * caller and its live projection must equal its original plus the verified marks.
+ * caller and its live projection must equal its original plus the verified marks. Evidence
+ * callers pin one basis: any growth during the round refuses. The observer may follow a
+ * growing log, and then checks the attributed suffix itself before publishing.
  */
-export async function verifySurface(session: Session, access: ProofReader, signal?: AbortSignal): Promise<SurfaceProof | undefined> {
-  if (signal?.aborted) return undefined
-  let ledger: ProjectionLedger | undefined
-  try {
-    ledger = await readProjectionLedger(session, signal)
-  } catch {
-    return undefined
-  }
-  if (!ledger || signal?.aborted || !basisHolds(session, ledger)) return undefined
-  const visible = ledger.state.visible
-  const cache = cacheOf(session)
-  if (!cache.key || !sameSessionKey(cache.key, ledger.state.key)) {
-    cache.nodes.clear()
-    cache.key = ledger.state.key
-  }
-  const live = new Set(visible.map(({ seq }) => seq))
-  for (const seq of [...cache.nodes.keys()]) if (!live.has(seq)) cache.nodes.delete(seq)
-  if (ledger.offloads > 0) {
-    for (const node of visible) if (!access.allows(node.seq)) return undefined
-    const derived = derivedBySeq(session, visible)
-    if (!derived) return undefined
-    const pending: VisibleNode[] = []
-    for (const node of visible) {
-      const record = cache.nodes.get(node.seq)
-      if (
-        record &&
-        record.messageId === node.messageId &&
-        isDeepStrictEqual(record.indexes, node.offloaded) &&
-        sameMessage(record.derived, derived.get(node.seq) ?? null)
-      )
-        continue
-      pending.push(node)
+export async function verifySurface(session: Session, access: ProofReader, signal?: AbortSignal, follow = false): Promise<SurfaceProof | undefined> {
+  for (let round = 0; round < 4; round++) {
+    if (signal?.aborted) return undefined
+    let ledger: ProjectionLedger | undefined
+    try {
+      ledger = await readProjectionLedger(session, signal)
+    } catch {
+      return undefined
     }
-    if (pending.length) {
-      const events = await readNodes(access, pending, signal)
-      if (!events || signal?.aborted) return undefined
-      for (const node of pending) {
-        const event = events.get(node.seq)
-        if (!event || !projectionExplained(session, event, node.offloaded)) return undefined
-        cache.nodes.set(node.seq, {
-          indexes: [...node.offloaded],
-          messageId: node.messageId,
-          derived: cloneMessage(derived.get(node.seq) ?? null),
-        })
-      }
-      if (signal?.aborted || !basisHolds(session, ledger)) return undefined
-      const after = derivedBySeq(session, visible)
-      if (!after) return undefined
+    if (!ledger || signal?.aborted) return undefined
+    if (!basisHolds(session, ledger)) {
+      if (follow) continue
+      return undefined
+    }
+    const visible = ledger.state.visible
+    const cache = cacheOf(session)
+    if (!cache.key || !sameSessionKey(cache.key, ledger.state.key)) {
+      cache.nodes.clear()
+      cache.key = ledger.state.key
+    }
+    const live = new Set(visible.map(({ seq }) => seq))
+    for (const seq of [...cache.nodes.keys()]) if (!live.has(seq)) cache.nodes.delete(seq)
+    if (ledger.offloads > 0) {
+      for (const node of visible) if (!access.allows(node.seq)) return undefined
+      const derived = derivedBySeq(session, visible)
+      if (!derived) return undefined
+      const pending: VisibleNode[] = []
       for (const node of visible) {
         const record = cache.nodes.get(node.seq)
-        if (!record || !sameNodeProof(record, node, after.get(node.seq) ?? null)) return undefined
+        if (
+          record &&
+          record.messageId === node.messageId &&
+          isDeepStrictEqual(record.indexes, node.offloaded) &&
+          sameMessage(record.derived, derived.get(node.seq) ?? null)
+        )
+          continue
+        pending.push(node)
+      }
+      if (pending.length) {
+        const events = await readNodes(access, pending, signal)
+        if (!events || signal?.aborted) return undefined
+        for (const node of pending) {
+          const event = events.get(node.seq)
+          if (!event || !projectionExplained(session, event, node.offloaded)) return undefined
+          cache.nodes.set(node.seq, {
+            indexes: [...node.offloaded],
+            messageId: node.messageId,
+            derived: cloneMessage(derived.get(node.seq) ?? null),
+          })
+        }
+        if (signal?.aborted) return undefined
+        if (!basisHolds(session, ledger)) {
+          if (follow) continue
+          return undefined
+        }
+        const after = derivedBySeq(session, visible)
+        if (!after) return undefined
+        for (const node of visible) {
+          const record = cache.nodes.get(node.seq)
+          if (!record || !sameNodeProof(record, node, after.get(node.seq) ?? null)) return undefined
+        }
       }
     }
+    if (signal?.aborted) return undefined
+    if (!basisHolds(session, ledger)) {
+      if (follow) continue
+      return undefined
+    }
+    return proofOf(session, ledger)
   }
-  if (signal?.aborted || !basisHolds(session, ledger)) return undefined
-  return proofOf(session, ledger)
+  return undefined
 }
 
 /**

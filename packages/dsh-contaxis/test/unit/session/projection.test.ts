@@ -313,6 +313,19 @@ describe('image offload projection', () => {
     expect(sessionSnapshotSchemaVersion).toBe(2)
   })
 
+  it('rejects a v1 checkpoint row at the current schema version so the log replay supplies the state', () => {
+    const current = [imageUser(0, '旧版文本', 1)].reduce(applyEvent, initSnapshot(header, 0))
+    const legacy = {
+      key: current.key,
+      revision: current.revision,
+      visible: current.visible.map(({ offloaded: _offloaded, ...node }) => node),
+      replacements: current.replacements,
+      uncertain: false,
+    }
+    expect(snapshotSchema.safeParse(current).success).toBe(true)
+    expect(snapshotSchema.safeParse(legacy).success).toBe(false)
+  })
+
   it('explains a live projection only when exactly the verified image indexes gained the offload mark', () => {
     const event = imageUser(0, '图片说明', 2)
     const original = event.data

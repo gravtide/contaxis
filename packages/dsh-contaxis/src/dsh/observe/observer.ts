@@ -309,7 +309,7 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
         if (!capturedIntact(session, captured)) return drop(activity, record)
         const signal = activity.release.signal
         const access = observerAccess(session, signal)
-        const proof = await verifySurface(session, access, signal)
+        const proof = await verifySurface(session, access, signal, true)
         if (!proof || record.state !== 'pending' || !active || disposed.has(session) || signal.aborted || !captured.preset.active) return drop(activity, record)
         if (!capturedIntact(session, captured)) return drop(activity, record)
         if (!capturedFitsProof(captured, proof)) return drop(activity, record)
@@ -514,8 +514,6 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
           const messages = matchRequest(session, snapshot, request, true)
           if (messages) {
             const activity = activityOf(session)
-            for (const record of [...activity.pending]) drop(activity, record)
-            activity.attributed.clear()
             const record: PendingRecord = {
               request,
               captured: {

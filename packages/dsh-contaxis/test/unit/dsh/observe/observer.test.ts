@@ -343,3 +343,91 @@ it('requires the real step boundary and a live preset registration', () => {
   second.end()
   expect(f.read()).toMatchObject({ requests: 1, attempts: 1, returned: 0, unknown: 1, latest: { outcome: 'unknown' }, presented: new Map() })
 })
+
+function blockedRead(f: ReturnType<typeof fixture>, seq: number) {
+  const base = f.readEvents.getMockImplementation()!
+  let release: (() => void) | undefined
+  let held = false
+  const reached = new Promise<void>((resolve) => {
+    f.readEvents.mockImplementation(async (start: number, end: number) => {
+      if (!held && start === seq && end === seq + 1) {
+        held = true
+        resolve()
+        await new Promise<void>((done) => (release = done))
+      }
+      return base(start, end)
+    })
+  })
+  return { reached, release: () => release?.() }
+}
+
+it('keeps a pending presentation across step/end and the next step, publishing it once', async () => {
+  const f = fixture()
+  const input = f.append('user/message', createUserMessage({ content: [text('original')], source: { kind: 'user' } }), 'append')
+  const blocked = blockedRead(f, input.seq)
+  const step = f.begin(1)
+  const attempt = step.start()
+  attempt.finish()
+  const reply = step.reply()
+  attempt.end(reply)
+  await blocked.reached
+  step.end()
+  expect(f.read().presented.has(input.seq)).toBe(false)
+
+  const second = f.begin(2)
+  const next = second.start()
+  next.finish()
+  const nextReply = second.reply()
+  next.end(nextReply)
+  second.end()
+  expect(f.read().presented.has(input.seq)).toBe(false)
+
+  blocked.release()
+  await vi.waitFor(() =>
+    expect(f.read().presented.get(input.seq)).toEqual({
+      key: { turn: 1, step: 1, attempt: 1 },
+      replySeq: reply.seq,
+      complete: true,
+      original: [{ key: { turn: 1, step: 1, attempt: 1 }, replySeq: reply.seq, span: { seq: input.seq, block: 0, start: 0, end: 8 } }],
+    })
+  )
+  await vi.waitFor(() => expect(f.read().returned).toBe(2))
+  expect(f.read().presented.get(input.seq)?.replySeq).toBe(reply.seq)
+})
+
+it('drops a pending presentation when the session releases', async () => {
+  const f = fixture()
+  const input = f.append('user/message', createUserMessage({ content: [text('original')], source: { kind: 'user' } }), 'append')
+  const blocked = blockedRead(f, input.seq)
+  const step = f.begin(1)
+  const attempt = step.start()
+  attempt.finish()
+  attempt.end(step.reply())
+  await blocked.reached
+  f.observer.release(f.session)
+  blocked.release()
+  await new Promise((done) => setTimeout(done, 10))
+  expect(f.read().presented.has(input.seq)).toBe(false)
+})
+
+it('drops a pending presentation when an unknown envelope loses correlation', async () => {
+  const f = fixture()
+  const input = f.append('user/message', createUserMessage({ content: [text('original')], source: { kind: 'user' } }), 'append')
+  const blocked = blockedRead(f, input.seq)
+  const step = f.begin(1)
+  const attempt = step.start()
+  attempt.finish()
+  attempt.end(step.reply())
+  await blocked.reached
+  f.observer.onFrame(f.agent, {
+    type: 'chunk',
+    attemptId: 'unknown' as AssistantStreamFrame['attemptId'],
+    revision: 1_000_000,
+    time: 0,
+    index: 0,
+    chunk: { type: 'finish', reason: { kind: 'stop' } },
+  })
+  blocked.release()
+  await new Promise((done) => setTimeout(done, 10))
+  expect(f.read().presented.has(input.seq)).toBe(false)
+})
