@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest'
 import { matchRequest, type VisibleMessage } from '../../../src/dsh/observe/presentation'
 import { loadContaxis, managedDefinition, read } from '../../support/contaxis-fixture'
 import { send, withDshFixture } from '../../support/dsh-fixture'
-import { appendOffload, imageContent, installImageOffloadProjection } from '../../support/offload-fixture'
+import { appendOffload, imageContent, imageToolName, installImageOffloadProjection, registerImageTool } from '../../support/offload-fixture'
 
 function gate() {
   let resolve!: () => void
@@ -305,5 +305,167 @@ it('publishes no presentation when a same-name projection rewrites the offloaded
     expect(read(ctx, session).presented.has(image.seq)).toBe(false)
     expect(read(ctx, session).returned).toBeGreaterThanOrEqual(2)
     expect(ctx.contaxisHost.readProjected(session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
+  })
+})
+
+type HostFixture = Parameters<Parameters<typeof withDshFixture>[0]>[0]
+
+/** One turn with two real steps: a fixture_image tool call in step 1 and the answer in step 2. */
+async function toolTurnSession(fixture: HostFixture, id: string) {
+  const { ctx } = fixture
+  await loadContaxis(ctx)
+  await ctx.agentPresets.register(managedDefinition)
+  installImageOffloadProjection(ctx)
+  registerImageTool(ctx)
+  const created = await fixture.create(id)
+  const { agent } = created
+  const session = agent.session
+  await send(agent, '开场文本')
+  const image = session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: imageContent('门闩附图') }), { surfaceOp: 'append' })
+  appendOffload(session, [{ seq: image.seq, imageIndexes: [0] }])
+  return { agent, session, image }
+}
+
+function replyAt(events: readonly { type: string; seq: number; data: unknown }[], turn: number, step: number) {
+  const reply = events.find(
+    (event) =>
+      event.type === 'assistant/message' &&
+      (event.data as { turn: number; step: number }).turn === turn &&
+      (event.data as { turn: number; step: number }).step === step
+  )
+  assert.ok(reply)
+  return { seq: reply.seq, key: { turn, step, attempt: 1 } }
+}
+
+it('publishes the first receipt when its proof finishes after its own step ended and before the next step starts', async () => {
+  await withDshFixture(async (fixture) => {
+    const { ctx, model } = fixture
+    const { agent, session, image } = await toolTurnSession(fixture, 'offload-latch-own-end')
+    const delayed = delayNodeRead(session, image.seq)
+    const stepTwo = gate()
+    const stepTwoHold = gate()
+    ctx.on('agent/pre-step', async (input, next) => {
+      const decision = await next()
+      if (input.agent === agent && input.step === 2) {
+        stepTwo.resolve()
+        await stepTwoHold.promise
+      }
+      return decision
+    })
+    model.enqueue(agent, { outcome: 'tool', tool: { name: imageToolName, arguments: {}, callId: 'latch-own' } }, { outcome: 'answer' })
+    const sending = send(agent, '读取一个值')
+    await delayed.entered
+    await stepTwo.promise
+    const boundary = session.seq
+    const tail = await session.readEvents(SessionLogOffset(boundary - 1), SessionLogOffset(boundary))
+    expect(tail.map(({ type }) => type)).toEqual(['step/end'])
+    expect(tail[0]).toMatchObject({ data: { turn: 2, step: 1 } })
+    expect(read(ctx, session).presented.has(image.seq)).toBe(false)
+
+    delayed.release()
+    const events = await session.readEvents()
+    const firstReply = replyAt(events, 2, 1)
+    await expect.poll(() => read(ctx, session).presented.get(image.seq)?.replySeq).toBe(firstReply.seq)
+    const published = {
+      key: firstReply.key,
+      replySeq: firstReply.seq,
+      complete: false,
+      original: [{ key: firstReply.key, replySeq: firstReply.seq, span: { seq: image.seq, block: 0, start: 0, end: 4 } }],
+    }
+    expect(read(ctx, session).presented.get(image.seq)).toEqual(published)
+    stepTwoHold.resolve()
+    await sending
+    expect(session.seq).toBeGreaterThan(boundary)
+    expect(read(ctx, session).presented.get(image.seq)).toMatchObject({ key: firstReply.key, replySeq: firstReply.seq })
+    delayed.spy.mockRestore()
+  })
+})
+
+it('does not let the next step start vouch for the first pending receipt before its request exists', async () => {
+  await withDshFixture(async (fixture) => {
+    const { ctx, model } = fixture
+    const { agent, session, image } = await toolTurnSession(fixture, 'offload-latch-step-start')
+    const delayed = delayNodeRead(session, image.seq)
+    const atRequest = gate()
+    const stepTwoHold = gate()
+    let boundary = 0
+    ctx.on('session/event', (subject, event) => {
+      if (boundary === 0 && subject === session && event.type === 'step/start' && event.data.turn === 2 && event.data.step === 2) {
+        // Released inside the step/start append itself: the log tail is step/start and agent/request is not dispatched yet.
+        boundary = session.seq
+        delayed.release()
+      }
+    })
+    ctx.on('agent/request', async ({ agent: target, step }, next) => {
+      const config = await next()
+      if (target.session === session && step === 2) {
+        atRequest.resolve()
+        await stepTwoHold.promise
+      }
+      return config
+    })
+    model.enqueue(agent, { outcome: 'tool', tool: { name: imageToolName, arguments: {}, callId: 'latch-start' } }, { outcome: 'answer' })
+    const sending = send(agent, '读取一个值')
+    await delayed.entered
+    await atRequest.promise
+    expect(boundary).toBe(session.seq)
+    const tail = await session.readEvents(SessionLogOffset(boundary - 1), SessionLogOffset(boundary))
+    expect(tail.map(({ type }) => type)).toEqual(['step/start'])
+    expect(tail[0]).toMatchObject({ data: { turn: 2, step: 2 } })
+    expect(read(ctx, session)).toMatchObject({ requests: 2, returned: 2 })
+
+    expect(await ctx.contaxisHost.waitForPresentation(session, new AbortController().signal)).toBe(true)
+    expect(read(ctx, session).presented.has(image.seq)).toBe(false)
+    expect(read(ctx, session)).toMatchObject({ requests: 2, returned: 2 })
+    expect(ctx.contaxisHost.presenting(session)).toEqual([])
+
+    stepTwoHold.resolve()
+    await sending
+    const events = await session.readEvents()
+    const secondReply = replyAt(events, 2, 2)
+    await expect.poll(() => read(ctx, session).presented.get(image.seq)?.replySeq).toBe(secondReply.seq)
+    expect(read(ctx, session).presented.get(image.seq)?.key).toEqual(secondReply.key)
+    delayed.spy.mockRestore()
+  })
+})
+
+it('drops the first pending receipt when the next request entered the adapter and has not returned', async () => {
+  await withDshFixture(async (fixture) => {
+    const { ctx, model } = fixture
+    const { agent, session, image } = await toolTurnSession(fixture, 'offload-latch-entered')
+    const delayed = delayNodeRead(session, image.seq)
+    const entered = gate()
+    const replyGate = gate()
+    model.enqueue(
+      agent,
+      { outcome: 'tool', tool: { name: imageToolName, arguments: {}, callId: 'latch-entered' } },
+      {
+        outcome: 'answer',
+        async beforeReply() {
+          entered.resolve()
+          await replyGate.promise
+        },
+      }
+    )
+    const sending = send(agent, '读取一个值')
+    await delayed.entered
+    await entered.promise
+    // The log can still end at step/start: entering the adapter is shown by the observed request.
+    const tail = await session.readEvents(SessionLogOffset(session.seq - 1), SessionLogOffset(session.seq))
+    expect(tail.map(({ type }) => type)).toEqual(['step/start'])
+    expect(read(ctx, session).requests).toBe(3)
+    expect(read(ctx, session).presented.has(image.seq)).toBe(false)
+
+    delayed.release()
+    expect(await ctx.contaxisHost.waitForPresentation(session, new AbortController().signal)).toBe(true)
+    expect(read(ctx, session).presented.has(image.seq)).toBe(false)
+
+    replyGate.resolve()
+    await sending
+    const events = await session.readEvents()
+    const secondReply = replyAt(events, 2, 2)
+    await expect.poll(() => read(ctx, session).presented.get(image.seq)?.replySeq).toBe(secondReply.seq)
+    expect(read(ctx, session).presented.get(image.seq)?.key).toEqual(secondReply.key)
+    delayed.spy.mockRestore()
   })
 })

@@ -26,6 +26,7 @@ interface CapturedRequest {
   readonly turn: number
   readonly step: number
   readonly preset: PresetLifetime
+  readonly origin: Step
 }
 
 interface MainRequest {
@@ -78,7 +79,7 @@ interface Observations {
   latest?: AttemptKey & { readonly outcome: Outcome | 'running' }
   readonly presented: Map<number, Presentation>
   readonly pending: PendingRecord[]
-  readonly attributed: Set<number>
+  readonly attributed: Map<number, Attribution>
   readonly release: AbortController
   verification: Promise<void>
 }
@@ -110,6 +111,13 @@ interface Step extends RequestKey {
   attempt?: Attempt
 }
 
+/** Log events owned by one bound step, its attempt settlement, its turn end, or a command. */
+type Attribution =
+  | { readonly kind: 'step'; readonly step: Step }
+  | { readonly kind: 'turn'; readonly step: Step }
+  | { readonly kind: 'attempt'; readonly step: Step; readonly key: AttemptKey }
+  | { readonly kind: 'command' }
+
 function sameStep(left: RequestKey, right: RequestKey): boolean {
   return left.turn === right.turn && left.step === right.step
 }
@@ -131,21 +139,22 @@ function attemptOutcome(step: Step, attempt: Attempt, frame: Extract<AssistantSt
   return 'unknown'
 }
 
-/** Events the observer can attribute to the live step by the existing step/turn correlation. */
-function attributedToStep(step: Step, event: SessionEvent): boolean {
+/** Owner of one event under the existing step/turn correlation; only the live step's items are owned here. */
+function attributionOf(step: Step, event: SessionEvent): Attribution | undefined {
   switch (event.type) {
     case 'step/start':
     case 'step/end':
+      return sameStep(step, event.data) ? { kind: 'step', step } : undefined
     case 'assistant/message':
     case 'assistant/attempt':
-      return sameStep(step, event.data)
+      return sameStep(step, event.data) && step.attempt ? { kind: 'attempt', step, key: step.attempt.key } : undefined
     case 'turn/end':
-      return step.turn === event.data.turn
+      return step.turn === event.data.turn ? { kind: 'turn', step } : undefined
     case 'tool/call':
     case 'tool/result':
-      return event.data.turn === step.turn && event.data.step === step.step
+      return event.data.turn === step.turn && event.data.step === step.step ? { kind: 'step', step } : undefined
     default:
-      return false
+      return undefined
   }
 }
 
@@ -171,7 +180,7 @@ function observerAccess(session: Session, signal?: AbortSignal): ProofReader {
 
 export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
   const steps = new WeakMap<Session, Step>()
-  const closedTurns = new WeakMap<Session, number>()
+  const closedTurns = new WeakMap<Session, Step>()
   const coverages = new WeakMap<Session, Map<number, CoverageRecord>>()
   const observations = new WeakMap<Session, Observations>()
   const activities = new Set<Observations>()
@@ -213,7 +222,7 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
         unmapped: 0,
         presented: new Map(),
         pending: [],
-        attributed: new Set(),
+        attributed: new Map(),
         release: new AbortController(),
         verification: Promise.resolve(),
       }
@@ -283,16 +292,31 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
     return captured.visible.every((node, index) => isDeepStrictEqual(visible[index], node))
   }
 
-  function suffixAttributed(session: Session, activity: Observations, from: number): boolean {
-    for (let seq = from; seq < session.seq; seq++) if (!activity.attributed.has(seq)) return false
+  function admits(owner: Attribution | undefined, record: PendingRecord): boolean {
+    if (!owner) return false
+    if (owner.kind === 'command') return true
+    if (owner.step !== record.captured.origin) return false
+    if (owner.kind === 'step' || owner.kind === 'turn') return true
+    const key = record.receipt?.key ?? record.attempt
+    return key !== undefined && owner.key.turn === key.turn && owner.key.step === key.step && owner.key.attempt === key.attempt
+  }
+
+  function recordAttribution(session: Session, event: SessionEvent, owner: Attribution): void {
+    const activity = observations.get(session)
+    if (!activity?.pending.some((record) => event.seq >= record.captured.seq)) return
+    activity.attributed.set(event.seq, owner)
+  }
+
+  function suffixAttributed(session: Session, activity: Observations, record: PendingRecord, from: number): boolean {
+    for (let seq = from; seq < session.seq; seq++) if (!admits(activity.attributed.get(seq), record)) return false
     return true
   }
 
   /** The exact attributed events a captured request's proof may span up to the current cursor. */
-  function attributedAdvance(session: Session, activity: Observations, proof: SurfaceProof): OwnedAdvance | undefined {
+  function attributedAdvance(session: Session, activity: Observations, record: PendingRecord, proof: SurfaceProof): OwnedAdvance | undefined {
     const events: { seq: number; type: string }[] = []
     for (let seq = proof.through; seq < session.seq; seq++) {
-      if (!activity.attributed.has(seq)) return undefined
+      if (!admits(activity.attributed.get(seq), record)) return undefined
       const event = session.eventAt(SessionSeq(seq))
       if (!event || event.seq !== seq) return undefined
       events.push({ seq, type: String(event.type) })
@@ -343,8 +367,13 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
           coverage.push({ item, coverage: text })
         }
         if (record.state !== 'pending' || !active || disposed.has(session) || signal.aborted || !captured.preset.active) return drop(activity, record)
-        const advance = attributedAdvance(session, activity, proof)
-        if (!advance || !suffixAttributed(session, activity, captured.seq) || !stillCurrent(proof, session, advance) || !capturedIntact(session, captured))
+        const advance = attributedAdvance(session, activity, record, proof)
+        if (
+          !advance ||
+          !suffixAttributed(session, activity, record, captured.seq) ||
+          !stillCurrent(proof, session, advance) ||
+          !capturedIntact(session, captured)
+        )
           return drop(activity, record)
         record.proof = proof
         record.coverage = coverage
@@ -360,8 +389,9 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
     if (!active || disposed.has(session) || activity.release.signal.aborted || !record.captured.preset.active) return drop(activity, record)
     if (record.captured.session !== session || !capturedIntact(session, record.captured)) return drop(activity, record)
     if (!capturedFitsProof(record.captured, record.proof)) return drop(activity, record)
-    const advance = attributedAdvance(session, activity, record.proof)
-    if (!advance || !suffixAttributed(session, activity, record.captured.seq) || !stillCurrent(record.proof, session, advance)) return drop(activity, record)
+    const advance = attributedAdvance(session, activity, record, record.proof)
+    if (!advance || !suffixAttributed(session, activity, record, record.captured.seq) || !stillCurrent(record.proof, session, advance))
+      return drop(activity, record)
     const { key, replySeq } = record.receipt
     for (const { item, coverage } of record.coverage) {
       const previous = activity.presented.get(item.node.seq)
@@ -415,7 +445,7 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
       const activity = observations.get(session)
       if (activity) dropStepPending(activity, step)
     }
-    closedTurns.set(session, step.turn)
+    closedTurns.set(session, step)
     steps.delete(session)
   }
 
@@ -454,14 +484,21 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
       const step = steps.get(session)
       const activity = observations.get(session)
       if (!active) return
-      // Command lifecycle events carry no surface effect and belong to their own transaction.
-      if (activity?.pending.length && (event.type === 'command/run' || event.type === 'command/done')) activity.attributed.add(event.seq)
+      if (activity?.pending.length) {
+        // Command lifecycle events carry no surface effect and belong to their own transaction.
+        if (event.type === 'command/run' || event.type === 'command/done') recordAttribution(session, event, { kind: 'command' })
+        else if (step) {
+          const owner = attributionOf(step, event)
+          if (owner) recordAttribution(session, event, owner)
+        } else if (event.type === 'turn/end') {
+          // A turn ends right after its final step closed; only that closed step's turn is owned.
+          const closed = closedTurns.get(session)
+          if (closed && event.data.turn === closed.turn) recordAttribution(session, event, { kind: 'turn', step: closed })
+        }
+      }
       if (!step) {
-        // A turn ends right after its final step closed; the observer can still attribute it.
-        if (event.type === 'turn/end' && event.data.turn === closedTurns.get(session) && activity?.pending.length) activity.attributed.add(event.seq)
         return
       }
-      if (activity?.pending.length && attributedToStep(step, event)) activity.attributed.add(event.seq)
       if (event.type === 'step/end' && sameStep(step, event.data)) {
         closeStep(session, step)
         return
@@ -490,16 +527,11 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
     onRequest(agent: Agent, request: GenerateOptions) {
       const session = agent.session
       const step = currentStep(session)
-      if (
-        !step?.open ||
-        step.agent !== agent ||
-        request.sessionId !== session.id ||
-        step.signal !== request.signal ||
-        step.signal.aborted ||
-        step.ambiguous ||
-        step.requests.has(request)
-      )
-        return
+      if (!step || step.agent !== agent || request.sessionId !== session.id || step.signal !== request.signal || step.requests.has(request)) return
+      // A new main request, matched or not, supersedes every earlier unpublished presentation.
+      const pending = observations.get(session)
+      if (pending) for (const record of [...pending.pending]) drop(pending, record)
+      if (!step.open || step.signal.aborted || step.ambiguous) return
       step.requests.add(request)
       const attempt = step.attempt
       if (attempt?.finish || attempt?.settlement) return
@@ -527,6 +559,7 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
                 turn: step.turn,
                 step: step.step,
                 preset: step.preset,
+                origin: step,
               },
               state: 'pending',
             }

@@ -121,6 +121,32 @@ function basisHolds(session: Session, ledger: ProjectionLedger): boolean {
   return ledger.through === session.seq && !reconcileStructuralSnapshot(ledger.state, session).uncertain
 }
 
+/** The live basis at one entry; proof rounds never cross it without refusing or re-pinning. */
+interface SessionBasis {
+  readonly session: Session
+  readonly seq: number
+  readonly replaceGeneration: number
+  readonly contentGeneration: number
+  readonly nodes: readonly SessionSeq[]
+}
+
+function entryBasis(session: Session): SessionBasis {
+  const { nodes, replaceGeneration, contentGeneration } = session.surface
+  return { session, seq: session.seq, replaceGeneration, contentGeneration, nodes: [...nodes] }
+}
+
+function sameBasis(session: Session, basis: SessionBasis): boolean {
+  const { nodes, replaceGeneration, contentGeneration } = session.surface
+  return (
+    basis.session === session &&
+    session.seq === basis.seq &&
+    replaceGeneration === basis.replaceGeneration &&
+    contentGeneration === basis.contentGeneration &&
+    nodes.length === basis.nodes.length &&
+    basis.nodes.every((seq, index) => seq === nodes[index])
+  )
+}
+
 function proofOf(session: Session, ledger: ProjectionLedger): SurfaceProof {
   const { nodes, replaceGeneration, contentGeneration } = session.surface
   return {
@@ -141,20 +167,26 @@ function proofOf(session: Session, ledger: ProjectionLedger): SurfaceProof {
  * Verify the current surface against the folded log ledger. Without offloads the structural
  * check is the complete proof; with offloads every visible node must be readable by this
  * caller and its live projection must equal its original plus the verified marks. Evidence
- * callers pin one basis: any growth during the round refuses. The observer may follow a
- * growing log, and then checks the attributed suffix itself before publishing.
+ * callers pin the entry basis: any growth or basis change while the ledger or a node is read
+ * refuses. The observer may follow a growing log, and then checks the attributed suffix itself
+ * before publishing.
  */
 export async function verifySurface(session: Session, access: ProofReader, signal?: AbortSignal, follow = false): Promise<SurfaceProof | undefined> {
   for (let round = 0; round < 4; round++) {
     if (signal?.aborted) return undefined
+    const basis = entryBasis(session)
     let ledger: ProjectionLedger | undefined
     try {
-      ledger = await readProjectionLedger(session, signal)
+      ledger = await readProjectionLedger(session, signal, basis.seq)
     } catch {
       return undefined
     }
-    if (!ledger || signal?.aborted) return undefined
-    if (!basisHolds(session, ledger)) {
+    if (signal?.aborted) return undefined
+    if (!ledger) {
+      if (follow && session.seq !== basis.seq) continue
+      return undefined
+    }
+    if (!sameBasis(session, basis) || ledger.through !== basis.seq || !basisHolds(session, ledger)) {
       if (follow) continue
       return undefined
     }
@@ -195,7 +227,7 @@ export async function verifySurface(session: Session, access: ProofReader, signa
           })
         }
         if (signal?.aborted) return undefined
-        if (!basisHolds(session, ledger)) {
+        if (!sameBasis(session, basis) || !basisHolds(session, ledger)) {
           if (follow) continue
           return undefined
         }
@@ -208,7 +240,7 @@ export async function verifySurface(session: Session, access: ProofReader, signa
       }
     }
     if (signal?.aborted) return undefined
-    if (!basisHolds(session, ledger)) {
+    if (!sameBasis(session, basis) || !basisHolds(session, ledger)) {
       if (follow) continue
       return undefined
     }

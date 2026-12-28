@@ -1,6 +1,5 @@
 import { SessionLogOffset, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
-import { isDeepStrictEqual } from 'node:util'
-import { applyEvent, initSnapshot, offloadTargets, projectionExplained, type SessionSnapshot } from './projection'
+import { applyEvent, initSnapshot, offloadTargets, type SessionSnapshot } from './projection'
 
 /** Verified offloaded image indexes of a visible node, from the caller's validated projection proof. */
 export type OffloadIndexes = (seq: number) => readonly number[]
@@ -18,7 +17,6 @@ export function offloadLookup(snapshot: SessionSnapshot | undefined): OffloadInd
  * plus the offloaded occurrence indexes of every targeted node, including retired ones.
  */
 export interface ProjectionLedger {
-  readonly replacements: number
   readonly offloads: number
   /** Folded through this log cursor. */
   readonly through: number
@@ -49,9 +47,12 @@ function agrees(session: Session, state: SessionSnapshot, offset: number): boole
 
 /**
  * Replay the session log once per session, then only its new suffix. A missing, uncertain or
- * disagreeing replay is never cached and reports no proof.
+ * disagreeing replay is never cached and reports no proof. A pinned `through` cursor limits the
+ * fold to that basis: growth or a concurrent fold past it reports no proof without dropping
+ * the verified prefix cache.
  */
-export async function readProjectionLedger(session: Session, signal?: AbortSignal): Promise<ProjectionLedger | undefined> {
+export async function readProjectionLedger(session: Session, signal?: AbortSignal, through: number = session.seq): Promise<ProjectionLedger | undefined> {
+  if (through > session.seq) return undefined
   let cache = caches.get(session)
   if (!cache) {
     cache = { offset: 0, state: initSnapshot(session.header, session.inheritedEventCount), bySeq: new Map() }
@@ -59,9 +60,9 @@ export async function readProjectionLedger(session: Session, signal?: AbortSigna
   }
   for (;;) {
     if (signal?.aborted) return undefined
-    if (cache.offset < session.seq) {
+    if (cache.offset < through) {
       const start = cache.offset
-      const end = Math.min(session.seq, start + ledgerStep)
+      const end = Math.min(through, start + ledgerStep)
       let events: readonly SessionEvent[]
       try {
         events = await session.readEvents(SessionLogOffset(start), SessionLogOffset(end))
@@ -90,10 +91,11 @@ export async function readProjectionLedger(session: Session, signal?: AbortSigna
           }
         }
         cache.state = next
-        cache.offset = event.seq + 1
+        cache.offset = Math.max(cache.offset, event.seq + 1)
       }
       continue
     }
+    if (cache.offset !== through || session.seq !== through) return undefined
     if (!agrees(session, cache.state, cache.offset)) {
       caches.delete(session)
       return undefined
@@ -101,31 +103,10 @@ export async function readProjectionLedger(session: Session, signal?: AbortSigna
     const state = cache.state
     const bySeq = cache.bySeq
     return {
-      replacements: state.replacements,
       offloads: state.offloads,
       through: cache.offset,
       state,
       indexes: (seq) => bySeq.get(seq) ?? [],
     }
   }
-}
-
-/** Whether the live projection of one logged event equals the ledger's verified expectation. */
-export function ledgerExplains(session: Pick<Session, 'deriveEventMessage'>, event: SessionEvent, ledger: ProjectionLedger): boolean {
-  return projectionExplained(session, event, ledger.indexes(event.seq))
-}
-
-/** Whether a ledger completed at the current session cursor still matches its live generations and node order. */
-export function ledgerCurrent(session: Session, ledger: ProjectionLedger): boolean {
-  const { nodes, replaceGeneration, contentGeneration } = session.surface
-  return (
-    ledger.through === session.seq &&
-    replaceGeneration === ledger.replacements &&
-    contentGeneration === replaceGeneration + ledger.offloads &&
-    nodes.length === ledger.state.visible.length &&
-    isDeepStrictEqual(
-      ledger.state.visible.map(({ seq }) => seq),
-      [...nodes]
-    )
-  )
 }

@@ -81,6 +81,29 @@ function armRewriteOnNodeRead(session: Session, target: number, rewriteNode: num
   return { state, arm: () => (state.armed = true), stop: () => spy.mockRestore() }
 }
 
+function gate() {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => (resolve = done))
+  return { promise, resolve }
+}
+
+/** Append a second legal offload while the first ledger suffix read of that event is in flight. */
+function armOffloadOnLedgerRead(session: Session, target: number, secondNode: number) {
+  const base = session.readEvents.bind(session)
+  const state = { armed: false, fired: false, calls: [] as [number, number][] }
+  const spy = vi.spyOn(session, 'readEvents').mockImplementation(async (from, to) => {
+    state.calls.push([Number(from), Number(to)])
+    const events = await base(from, to)
+    if (state.armed && from === SessionLogOffset(target) && to === SessionLogOffset(target + 1)) {
+      state.armed = false
+      state.fired = true
+      appendOffload(session, [{ seq: secondNode, imageIndexes: [0] }])
+    }
+    return events
+  })
+  return { state, arm: () => (state.armed = true), reset: () => (state.calls.length = 0), stop: () => spy.mockRestore() }
+}
+
 it.each(['extract', 'retained'] as const)('refuses the first %s evidence call when an unknown projection lands during its proof reads', async (entry) => {
   await withCapacityFixture(async (fixture) => {
     const { ctx } = fixture
@@ -278,6 +301,102 @@ it('reads proofs in batches when cold and only re-verifies new or changed nodes 
     expect(single().some(([from]) => from === replaced.seq)).toBe(true)
     expect(calls.some(([from]) => from === untouched.seq)).toBe(false)
     expect(calls.length).toBeLessThanOrEqual(8)
+    spy.mockRestore()
+  }, modules)
+})
+
+it.each(['extract', 'retained'] as const)(
+  'refuses the first %s evidence call when a legal offload lands during the initial ledger read, then recovers without replay',
+  async (entry) => {
+    await withCapacityFixture(async (fixture) => {
+      const { ctx } = fixture
+      installImageOffloadProjection(ctx)
+      const { agent } = await fixture.create('offload-ledger-race-' + entry, capacityPresets.managed, { maxTokens: 4096 })
+      const session = agent.session
+      const text = await sendText(agent, '第一轮文本请求')
+      const firstImage = await sendImage(agent, '第一张附图')
+      const secondImage = await sendImage(agent, '第二张附图')
+      await ctx.contaxisHost.verify(session)
+      const firstOffload = appendOffload(session, [{ seq: firstImage.seq, imageIndexes: [0] }])
+      const target = Number(firstOffload.seq)
+      const ledger = armOffloadOnLedgerRead(session, target, secondImage.seq)
+      ledger.arm()
+      const run = () => (entry === 'extract' ? extractEvidence(session, [text.seq], signal()) : extractRetainedUserEvidence(session, firstImage.seq, signal()))
+      await expect(run()).resolves.toBeUndefined()
+      expect(ledger.state.fired).toBe(true)
+      ledger.reset()
+      if (entry === 'extract') await expect(run()).resolves.toEqual([expect.objectContaining({ seq: text.seq, text: '第一轮文本请求' })])
+      else await expect(run()).resolves.toEqual([expect.objectContaining({ seq: firstImage.seq, block: 0, role: 'user', text: '第一张附图' })])
+      expect(ledger.state.calls.some(([from, to]) => from === target + 1 && to === target + 2)).toBe(true)
+      // No ledger replay from the log start: every read reaching past the offload comes from the pinned suffix.
+      expect(ledger.state.calls.some(([from, to]) => from === 0 && to > target)).toBe(false)
+      ledger.stop()
+    }, modules)
+  }
+)
+
+it('refuses the first checkpoint recall when a legal offload lands during the initial ledger read, then recovers without replay', async () => {
+  await withCapacityFixture(async (fixture) => {
+    const { ctx } = fixture
+    installImageOffloadProjection(ctx)
+    const { agent } = await fixture.create('offload-ledger-race-checkpoint', capacityPresets.managed, { maxTokens: 4096 })
+    const session = agent.session
+    const east = await recordRead(fixture, agent, 'east', '读取诊断报告', 55)
+    const compacted = await ctx.commands.execute(agent, '/compact', [], signal())
+    expect(compacted?.result.kind).toBe('success')
+    const checkpoint = await checkpointOf(session)
+    const firstImage = await sendImage(agent, '压缩后的第一张附图')
+    const secondImage = await sendImage(agent, '压缩后的第二张附图')
+    await ctx.contaxisHost.verify(session)
+    const firstOffload = appendOffload(session, [{ seq: firstImage.seq, imageIndexes: [0] }])
+    const target = Number(firstOffload.seq)
+    const ledger = armOffloadOnLedgerRead(session, target, secondImage.seq)
+    ledger.arm()
+    await expect(readCheckpointEvidence(session, checkpoint.seq, signal())).resolves.toBeUndefined()
+    expect(ledger.state.fired).toBe(true)
+    ledger.reset()
+    const sources = await readCheckpointEvidence(session, checkpoint.seq, signal())
+    expect(sources?.some(({ seq, role }) => role === 'tool' && seq === east.seq)).toBe(true)
+    expect(ledger.state.calls.some(([from, to]) => from === target + 1 && to === target + 2)).toBe(true)
+    expect(ledger.state.calls.some(([from, to]) => from === 0 && to > target)).toBe(false)
+    ledger.stop()
+  }, modules)
+})
+
+it('keeps the verified ledger prefix when concurrent evidence calls pin different cursors', async () => {
+  await withCapacityFixture(async (fixture) => {
+    const { ctx } = fixture
+    installImageOffloadProjection(ctx)
+    const { agent } = await fixture.create('offload-ledger-concurrent', capacityPresets.managed, { maxTokens: 4096 })
+    const session = agent.session
+    const text = await sendText(agent, '并发文本请求')
+    const firstImage = await sendImage(agent, '并发第一张附图')
+    const secondImage = await sendImage(agent, '并发第二张附图')
+    await ctx.contaxisHost.verify(session)
+    const firstOffload = appendOffload(session, [{ seq: firstImage.seq, imageIndexes: [0] }])
+    const target = Number(firstOffload.seq)
+    const base = session.readEvents.bind(session)
+    const hold = gate()
+    const calls: [number, number][] = []
+    let held = true
+    const spy = vi.spyOn(session, 'readEvents').mockImplementation(async (from, to) => {
+      calls.push([Number(from), Number(to)])
+      if (held && from === SessionLogOffset(target) && to === SessionLogOffset(target + 1)) {
+        held = false
+        await hold.promise
+      }
+      return base(from, to)
+    })
+    const first = extractEvidence(session, [text.seq], signal())
+    appendOffload(session, [{ seq: secondImage.seq, imageIndexes: [0] }])
+    const second = extractEvidence(session, [text.seq], signal())
+    await expect(second).resolves.toEqual([expect.objectContaining({ seq: text.seq, text: '并发文本请求' })])
+
+    hold.resolve()
+    await expect(first).resolves.toBeUndefined()
+    calls.length = 0
+    await expect(extractEvidence(session, [text.seq], signal())).resolves.toEqual([expect.objectContaining({ seq: text.seq, text: '并发文本请求' })])
+    expect(calls.some(([from, to]) => from === 0 && to > target)).toBe(false)
     spy.mockRestore()
   }, modules)
 })

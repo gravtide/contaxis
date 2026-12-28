@@ -197,6 +197,77 @@ it('attributes a replacement only to its visible version, even when it retains t
   expect(f.read().presented.has(original.seq)).toBe(false)
 })
 
+it('publishes a same-step retry under the retry attempt and never under the failed first attempt', async () => {
+  const f = fixture()
+  const input = f.append('user/message', createUserMessage({ content: [text('original')], source: { kind: 'user' } }), 'append')
+  const blocked = blockedRead(f, input.seq)
+  const step = f.begin(1)
+  const failed = step.attempt()
+  failed.announce()
+  failed.stream()
+  await blocked.reached
+  const failure = step.fail()
+  failed.end(failure)
+  const retry = step.attempt()
+  retry.stream()
+  retry.announce()
+  retry.finish()
+  const reply = step.reply()
+  expect(f.read().presented.size).toBe(0)
+  retry.end(reply)
+  step.end()
+  blocked.release()
+  await vi.waitFor(() =>
+    expect(f.read().presented.get(input.seq)).toEqual({
+      key: { turn: 1, step: 1, attempt: 2 },
+      replySeq: reply.seq,
+      complete: true,
+      original: [{ key: { turn: 1, step: 1, attempt: 2 }, replySeq: reply.seq, span: { seq: input.seq, block: 0, start: 0, end: 8 } }],
+    })
+  )
+  expect(f.read().presented.size).toBe(1)
+  expect(f.read()).toMatchObject({ requests: 1, attempts: 2, failed: 1, returned: 1 })
+})
+
+it('lets a pending presentation cross command lifecycle events', async () => {
+  const f = fixture()
+  const input = f.append('user/message', createUserMessage({ content: [text('original')], source: { kind: 'user' } }), 'append')
+  const blocked = blockedRead(f, input.seq)
+  const step = f.begin(1)
+  const attempt = step.start()
+  attempt.finish()
+  const reply = step.reply()
+  attempt.end(reply)
+  await blocked.reached
+  f.append('command/run' as never, { commandId: 'cmd-cross', name: 'fixture', source: { kind: 'user' } } as never)
+  f.append('command/done' as never, { commandId: 'cmd-cross', kind: 'success' } as never)
+  step.end()
+  expect(f.read().presented.size).toBe(0)
+  blocked.release()
+  await vi.waitFor(() =>
+    expect(f.read().presented.get(input.seq)).toMatchObject({ key: { turn: 1, step: 1, attempt: 1 }, replySeq: reply.seq, complete: true })
+  )
+})
+
+it('fails closed when a command is accompanied by an unowned surface append', async () => {
+  const f = fixture()
+  const input = f.append('user/message', createUserMessage({ content: [text('original')], source: { kind: 'user' } }), 'append')
+  const blocked = blockedRead(f, input.seq)
+  const step = f.begin(1)
+  const attempt = step.start()
+  attempt.finish()
+  attempt.end(step.reply())
+  await blocked.reached
+  f.append('command/run' as never, { commandId: 'cmd-append', name: 'fixture', source: { kind: 'user' } } as never)
+  f.append('user/message', createUserMessage({ content: [text('injected')], source: { kind: 'user' } }), 'append')
+  f.append('command/done' as never, { commandId: 'cmd-append', kind: 'success' } as never)
+  step.end()
+  blocked.release()
+  await new Promise((done) => setTimeout(done, 10))
+  expect(f.read().presented.has(input.seq)).toBe(false)
+  expect(f.read().presented.size).toBe(0)
+})
+
 it.each([true, false])('keeps cancellation separate from presentation when interrupted is %s', (interruptedMessage) => {
   const f = fixture()
   const user = createUserMessage({ content: [text('committed')], source: { kind: 'user' } })
@@ -361,7 +432,7 @@ function blockedRead(f: ReturnType<typeof fixture>, seq: number) {
   return { reached, release: () => release?.() }
 }
 
-it('keeps a pending presentation across step/end and the next step, publishing it once', async () => {
+it('publishes a pending presentation after its own step ends and tool events', async () => {
   const f = fixture()
   const input = f.append('user/message', createUserMessage({ content: [text('original')], source: { kind: 'user' } }), 'append')
   const blocked = blockedRead(f, input.seq)
@@ -371,17 +442,11 @@ it('keeps a pending presentation across step/end and the next step, publishing i
   const reply = step.reply()
   attempt.end(reply)
   await blocked.reached
+  const callId = ToolCallId('call-latch')
+  const call = f.append('tool/call', { turn: 1, step: 1, callId, name: 'fixture', arguments: '{}' })
+  f.append('tool/result', { turn: 1, step: 1, message: createToolResultMessage({ callId, isError: false, content: [text('tool')] }) }, 'append', [call.seq])
   step.end()
   expect(f.read().presented.has(input.seq)).toBe(false)
-
-  const second = f.begin(2)
-  const next = second.start()
-  next.finish()
-  const nextReply = second.reply()
-  next.end(nextReply)
-  second.end()
-  expect(f.read().presented.has(input.seq)).toBe(false)
-
   blocked.release()
   await vi.waitFor(() =>
     expect(f.read().presented.get(input.seq)).toEqual({
@@ -391,8 +456,75 @@ it('keeps a pending presentation across step/end and the next step, publishing i
       original: [{ key: { turn: 1, step: 1, attempt: 1 }, replySeq: reply.seq, span: { seq: input.seq, block: 0, start: 0, end: 8 } }],
     })
   )
+})
+
+it('does not let the next step start vouch for an earlier pending presentation', async () => {
+  const f = fixture()
+  const input = f.append('user/message', createUserMessage({ content: [text('original')], source: { kind: 'user' } }), 'append')
+  const blocked = blockedRead(f, input.seq)
+  const step = f.begin(1)
+  const attempt = step.start()
+  attempt.finish()
+  attempt.end(step.reply())
+  await blocked.reached
+  step.end()
+  f.begin(2)
+  blocked.release()
+  await new Promise((done) => setTimeout(done, 10))
+  expect(f.read().presented.has(input.seq)).toBe(false)
+  expect(f.read().presented.size).toBe(0)
+})
+
+it('drops a pending presentation when the next matched request enters', async () => {
+  const f = fixture()
+  const input = f.append('user/message', createUserMessage({ content: [text('original')], source: { kind: 'user' } }), 'append')
+  const blocked = blockedRead(f, input.seq)
+  const step = f.begin(1)
+  const attempt = step.start()
+  attempt.finish()
+  attempt.end(step.reply())
+  await blocked.reached
+  step.end()
+
+  const second = f.begin(2)
+  const next = second.start()
+  next.finish()
+  const nextReply = second.reply()
+  next.end(nextReply)
+  second.end()
+  blocked.release()
+  await vi.waitFor(() =>
+    expect(f.read().presented.get(input.seq)).toEqual({
+      key: { turn: 2, step: 1, attempt: 1 },
+      replySeq: nextReply.seq,
+      complete: true,
+      original: [{ key: { turn: 2, step: 1, attempt: 1 }, replySeq: nextReply.seq, span: { seq: input.seq, block: 0, start: 0, end: 8 } }],
+    })
+  )
   await vi.waitFor(() => expect(f.read().returned).toBe(2))
-  expect(f.read().presented.get(input.seq)?.replySeq).toBe(reply.seq)
+})
+
+it('drops a pending presentation when an unmatched request enters the next step', async () => {
+  const f = fixture()
+  const user = createUserMessage({ content: [text('original')], source: { kind: 'user' } })
+  const input = f.append('user/message', user, 'append')
+  const blocked = blockedRead(f, input.seq)
+  const step = f.begin(1)
+  const attempt = step.start()
+  attempt.finish()
+  attempt.end(step.reply())
+  await blocked.reached
+  step.end()
+
+  const second = f.begin(2)
+  const next = second.start([{ ...user, content: [text('different body')] }])
+  next.finish()
+  next.end(second.reply())
+  second.end()
+  blocked.release()
+  await vi.waitFor(() => expect(f.read().returned).toBe(2))
+  expect(f.read().unmapped).toBe(1)
+  expect(f.read().presented.size).toBe(0)
 })
 
 it('drops a pending presentation when the session releases', async () => {
