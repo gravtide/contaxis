@@ -1,7 +1,7 @@
 import type { GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { isDeepStrictEqual } from 'node:util'
-import { reconcileSnapshot, reconcileVerifiedSnapshot } from '../../session/projection'
+import { reconcileSnapshot, reconcileStructuralSnapshot } from '../../session/projection'
 import type { SessionSnapshot, VisibleNode } from '../../session/projection'
 import { getLoggedMessage, sessionKeyFromHeader } from '../../session/session-log'
 import { sameSessionKey } from '../../session/sources'
@@ -12,8 +12,9 @@ export interface VisibleMessage {
   readonly message: Message
 }
 
-export function matchRequest(session: Session, snapshot: SessionSnapshot, request: GenerateOptions, verified = false): readonly VisibleMessage[] | undefined {
-  const reconciled = verified ? reconcileVerifiedSnapshot(snapshot, session) : reconcileSnapshot(snapshot, session)
+/** Structural matching against the host-derived request; it proves nothing about originals. */
+export function matchRequest(session: Session, snapshot: SessionSnapshot, request: GenerateOptions, structural = false): readonly VisibleMessage[] | undefined {
+  const reconciled = structural ? reconcileStructuralSnapshot(snapshot, session) : reconcileSnapshot(snapshot, session)
   if (reconciled.uncertain) return undefined
   const messages = session.deriveMessages()
   if (messages.length !== request.messages.length) return undefined
@@ -41,12 +42,14 @@ export interface TextCoverage {
   readonly complete: boolean
 }
 
-/** Read one immutable event. Matching a derivative never verifies its cited source text. */
-export async function verifyText(session: Session, key: SessionKey, { node, message }: VisibleMessage): Promise<TextCoverage | undefined> {
+/**
+ * Compare one delivered message with its logged original. The caller must already hold a
+ * complete proof that the node's live projection is its original plus the verified marks.
+ */
+export function coverageOf(session: Session, key: SessionKey, { node, message }: VisibleMessage, event: SessionEvent): TextCoverage | undefined {
   if (!sameSessionKey(key, sessionKeyFromHeader(session.header, session.inheritedEventCount))) return undefined
   if (node.replaced.length) return { spans: [], complete: false }
-  const [event] = await session.readEvents(node.seq as SessionLogOffset, (node.seq + 1) as SessionLogOffset)
-  if (!event || event.seq !== node.seq || event.surfaceOp !== 'append') return undefined
+  if (event.seq !== node.seq || event.surfaceOp !== 'append') return undefined
   if (event.type === 'user/message' && String(event.data.source.kind) === 'compact-checkpoint') return { spans: [], complete: false }
   const original = getLoggedMessage(event)
   if (!original || original.id !== message.id || original.role !== message.role) return undefined

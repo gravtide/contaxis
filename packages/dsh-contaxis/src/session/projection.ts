@@ -260,10 +260,11 @@ function derivedMarksMatch(state: SessionSnapshot, session: Pick<Session, 'deriv
 }
 
 /**
- * Check the verified view used only by callers that consume the validated `image/offload` proof.
- * Both generations, the node order and the derived image marks must agree with the folded ledger.
+ * Structural view of the folded ledger: session key, both generations, node order and derived
+ * image marks agree. It is only an early rejection or request-matching check; it does not prove
+ * that each visible node's live projection equals its original plus the verified offload marks.
  */
-export function reconcileVerifiedSnapshot(
+export function reconcileStructuralSnapshot(
   state: SessionSnapshot,
   session: Pick<Session, 'header' | 'inheritedEventCount' | 'surface' | 'deriveMessages'>
 ): SessionSnapshot {

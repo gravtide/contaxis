@@ -66,7 +66,7 @@ it('matches only the exact derived request at the observation point', async () =
     } = {}
     ctx.on('llm/stream', (request, next) => {
       if (request.sessionId !== session.id) return next()
-      const snapshot = ctx.contaxisHost.readVerified(session).snapshot
+      const snapshot = ctx.contaxisHost.readProjected(session).snapshot
       if (!snapshot) return next()
       const strict = ctx.contaxisHost.read(session).snapshot
       seen.exact = matchRequest(session, snapshot, request, true)
@@ -151,6 +151,6 @@ it('records no presentation for failed or cancelled requests and drops it on reo
     await created.dispose()
     const restored = (await resume(session.id)).agent.session
     expect(read(ctx, restored).presented.size).toBe(0)
-    expect(ctx.contaxisHost.readVerified(restored).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
+    expect(ctx.contaxisHost.readProjected(restored).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
   })
 })

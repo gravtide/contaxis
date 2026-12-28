@@ -29,6 +29,15 @@ function fixture() {
     id: header.id,
     header,
     inheritedEventCount: SessionLogOffset(0),
+    get seq() {
+      return events.length
+    },
+    eventAt(seq: number) {
+      return events[seq]
+    },
+    deriveEventMessage(event: SessionEvent) {
+      return deriveEventMessage(event)
+    },
     get surface() {
       const { nodes, replacements } = foldSurface(events)
       return { nodes, contentGeneration: replacements.length, replaceGeneration: replacements.length }
@@ -172,7 +181,7 @@ it('settles only the successful retry and verifies a tool result that cites its 
   expect(f.readEvents).toHaveBeenCalledTimes(reads)
 })
 
-it('attributes a replacement only to its visible version, even when it retains the message ID', () => {
+it('attributes a replacement only to its visible version, even when it retains the message ID', async () => {
   const f = fixture()
   const user = createUserMessage({ content: [text('original')], source: { kind: 'user' } })
   const original = f.append('user/message', user, 'append')
@@ -184,7 +193,7 @@ it('attributes a replacement only to its visible version, even when it retains t
   attempt.finish()
   attempt.end(step.reply())
   step.end()
-  expect(f.read().presented.get(replacement.seq)).toMatchObject({ original: [], complete: false })
+  await vi.waitFor(() => expect(f.read().presented.get(replacement.seq)).toMatchObject({ original: [], complete: false }))
   expect(f.read().presented.has(original.seq)).toBe(false)
 })
 
@@ -210,7 +219,7 @@ it.each([true, false])('keeps cancellation separate from presentation when inter
   expect(f.readEvents).not.toHaveBeenCalled()
 })
 
-it.each(['start', 'stream'])('blocks pairing for the step after an unpaired %s settles', (firstHalf) => {
+it.each(['start', 'stream'])('blocks pairing for the step after an unpaired %s settles', async (firstHalf) => {
   const f = fixture()
   const user = createUserMessage({ content: [text('original')], source: { kind: 'user' } })
   const input = f.append('user/message', user, 'append')
@@ -239,7 +248,7 @@ it.each(['start', 'stream'])('blocks pairing for the step after an unpaired %s s
   current.end(currentReply)
   newStep.end()
   expect(f.read()).toMatchObject({ requests: 1, attempts: 1, returned: 1 })
-  expect(f.read().presented.get(input.seq)?.replySeq).toBe(currentReply.seq)
+  await vi.waitFor(() => expect(f.read().presented.get(input.seq)?.replySeq).toBe(currentReply.seq))
 })
 
 it('keeps route-dependent nodes visible while only recording known text coverage', async () => {
@@ -274,10 +283,10 @@ it('keeps route-dependent nodes visible while only recording known text coverage
       original: [{ span: { seq: mixed.seq, block: 1, start: 0, end: 2 } }],
     })
   )
-  expect(f.readEvents.mock.calls).toEqual([[mixed.seq, mixed.seq + 1]])
+  expect(f.readEvents.mock.calls.filter(([start, end]) => end - start === 1)).toEqual([[mixed.seq, mixed.seq + 1]])
 })
 
-it.each(['implicit-stop', 'max-tokens'])('counts a normal committed reply with %s', (finish) => {
+it.each(['implicit-stop', 'max-tokens'])('counts a normal committed reply with %s', async (finish) => {
   const f = fixture()
   const input = f.append('user/message', createUserMessage({ content: [text('input')], source: { kind: 'user' } }), 'append')
   const step = f.begin(1)
@@ -287,7 +296,7 @@ it.each(['implicit-stop', 'max-tokens'])('counts a normal committed reply with %
   attempt.end(reply)
   step.end()
   expect(f.read()).toMatchObject({ requests: 1, attempts: 1, returned: 1, unknown: 0, latest: { outcome: 'returned' } })
-  expect(f.read().presented.get(input.seq)?.replySeq).toBe(reply.seq)
+  await vi.waitFor(() => expect(f.read().presented.get(input.seq)?.replySeq).toBe(reply.seq))
 })
 
 it.each(['step/end', 'turn/end'] as const)('closes an attempt exactly once when %s arrives without a stream end', (boundary) => {

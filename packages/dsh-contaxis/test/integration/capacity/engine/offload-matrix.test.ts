@@ -74,7 +74,7 @@ it('offloads the oldest retained image through the real request-error handler an
     expect(offloads).toHaveLength(1)
     expect(offloads[0].data).toEqual({ targets: [{ seq: first.seq, imageIndexes: [0] }] })
     expect(session.surface).toMatchObject({ replaceGeneration: 0, contentGeneration: 1 })
-    const view = ctx.contaxisHost.readVerified(session)
+    const view = ctx.contaxisHost.readProjected(session)
     assert.ok(view.snapshot)
     expect(view.snapshot).toMatchObject({ uncertain: false, offloads: 1 })
     expect(view.snapshot.visible.find(({ seq }) => seq === first.seq)).toMatchObject({ images: 1, offloaded: [0] })
@@ -121,7 +121,7 @@ it('keeps multi-index, batch, repeated and reattached offload facts consistent t
     expect(session.surface).toMatchObject({ replaceGeneration: 0, contentGeneration: 1 })
     appendOffload(session, [{ seq: both.seq, imageIndexes: [0] }])
     expect(session.surface).toMatchObject({ replaceGeneration: 0, contentGeneration: 2 })
-    const mid = ctx.contaxisHost.readVerified(session)
+    const mid = ctx.contaxisHost.readProjected(session)
     assert.ok(mid.snapshot)
     expect(mid.snapshot.visible.find(({ seq }) => seq === both.seq)).toMatchObject({ images: 2, offloaded: [0, 1] })
     expect(mid.snapshot.visible.find(({ seq }) => seq === reattach.seq)).toMatchObject({ images: 1, offloaded: [] })
@@ -132,7 +132,7 @@ it('keeps multi-index, batch, repeated and reattached offload facts consistent t
     ])
     expect(session.surface).toMatchObject({ replaceGeneration: 0, contentGeneration: 3 })
 
-    const view = ctx.contaxisHost.readVerified(session)
+    const view = ctx.contaxisHost.readProjected(session)
     assert.ok(view.snapshot)
     expect(view.snapshot).toMatchObject({ uncertain: false, replacements: 0, offloads: 3 })
     expect(session.surface.contentGeneration).toBe(session.surface.replaceGeneration + view.snapshot.offloads)
@@ -153,7 +153,7 @@ it('keeps multi-index, batch, repeated and reattached offload facts consistent t
     await created.dispose()
     const reopened = await fixture.resume(session.id, capacityPresets.managed)
     const restored = reopened.agent.session
-    const reView = ctx.contaxisHost.readVerified(restored)
+    const reView = ctx.contaxisHost.readProjected(restored)
     assert.ok(reView.snapshot)
     expect(reView.snapshot).toMatchObject({ uncertain: false, replacements: 0, offloads: 3 })
     const shape = (
@@ -191,7 +191,7 @@ it('interleaves two replacements and two offloads without losing the verified ma
     appendOffload(session, [{ seq: replaced2.seq, imageIndexes: [0] }])
     expect(session.surface).toMatchObject({ replaceGeneration: 2, contentGeneration: 4 })
 
-    const view = ctx.contaxisHost.readVerified(session)
+    const view = ctx.contaxisHost.readProjected(session)
     assert.ok(view.snapshot)
     expect(view.snapshot).toMatchObject({ uncertain: false, replacements: 2, offloads: 2 })
     const node = (seq: number) => view.snapshot!.visible.find((item) => item.seq === seq)
@@ -224,7 +224,7 @@ it('keeps an offloaded image-bearing tool replacement locked while /compact remo
     expect(compacted?.result.kind, compacted?.result.text).toBe('success')
     expect(session.surface.nodes).not.toContain(east.seq)
     expect(session.surface.nodes).toContain(result.seq)
-    const view = ctx.contaxisHost.readVerified(session)
+    const view = ctx.contaxisHost.readProjected(session)
     assert.ok(view.snapshot)
     expect(view.snapshot).toMatchObject({ uncertain: false, offloads: 1 })
     expect(view.snapshot.visible.find(({ seq }) => seq === result.seq)).toMatchObject({
@@ -273,7 +273,7 @@ it.each(['offloaded', 'plain'] as const)('refuses a cut that would summarize an 
     expect(session.surface.nodes).toEqual(before)
     expect((await session.readEvents()).some((event) => event.type === 'compaction/summary')).toBe(false)
     if (mode === 'offloaded') {
-      const view = ctx.contaxisHost.readVerified(session)
+      const view = ctx.contaxisHost.readProjected(session)
       assert.ok(view.snapshot)
       expect(view.snapshot).toMatchObject({ uncertain: false, offloads: 1 })
       expect(await extractRetainedUserEvidence(session, image.seq, new AbortController().signal)).toEqual([
@@ -312,7 +312,7 @@ it('compacts past a retained image message whose caption does not revise summari
     const checkpoint = await checkpointOf(session)
     expect((await extractEvidence(session, [checkpoint.seq]))?.some(({ seq }) => seq === east.seq)).toBe(true)
     expect((await extractEvidence(session, [checkpoint.seq]))?.some(({ seq }) => seq === opening.seq)).toBe(true)
-    expect(ctx.contaxisHost.readVerified(session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
+    expect(ctx.contaxisHost.readProjected(session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
   }, modules)
 })
 
@@ -335,7 +335,7 @@ it('keeps a concurrent offload appended during the commit flush and does not ado
     expect(done).toBe(true)
     expect(compacted?.result.kind).toBe('error')
     expect((await session.readEvents()).some((event) => event.type === 'compaction/summary')).toBe(false)
-    const view = ctx.contaxisHost.readVerified(session)
+    const view = ctx.contaxisHost.readProjected(session)
     assert.ok(view.snapshot)
     expect(view.snapshot).toMatchObject({ uncertain: false, offloads: 1 })
     expect(session.surface).toMatchObject({ replaceGeneration: 0, contentGeneration: 1 })
@@ -348,7 +348,7 @@ it('keeps a concurrent offload appended during the commit flush and does not ado
     expect(session.surface.nodes).toContain(image.seq)
     expect((await session.readEvents()).filter((event) => event.type === 'image/offload')).toHaveLength(1)
     expect(session.surface.contentGeneration).toBe(session.surface.replaceGeneration + 1)
-    expect(ctx.contaxisHost.readVerified(session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
+    expect(ctx.contaxisHost.readProjected(session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
   }, modules)
 })
 
@@ -390,7 +390,7 @@ it('reconciles an offload appended after adoption without replaying the compacti
     assert.ok(offloadEvent)
     const summaryEvent = events.find((event) => event.type === 'compaction/summary')
     assert.ok(summaryEvent && offloadEvent.seq > summaryEvent.seq)
-    const view = ctx.contaxisHost.readVerified(session)
+    const view = ctx.contaxisHost.readProjected(session)
     assert.ok(view.snapshot)
     expect(view.snapshot).toMatchObject({ uncertain: false, offloads: 1 })
     expect(session.surface.contentGeneration).toBe(session.surface.replaceGeneration + view.snapshot.offloads)
@@ -430,7 +430,7 @@ it('refuses to summarize an offloaded image tool result once no presentation rec
     expect(compacted?.result.text).toMatch(new RegExp(`^Contaxis: The selected history includes content Contaxis keeps in place at events #${result.seq}\\b`))
     expect(restored.surface.nodes).toEqual(before)
     expect((await restored.readEvents()).some((event) => event.type === 'compaction/summary')).toBe(false)
-    expect(ctx.contaxisHost.readVerified(restored).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
+    expect(ctx.contaxisHost.readProjected(restored).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
   }, modules)
 })
 
@@ -471,7 +471,7 @@ it('refuses evidence and compaction when an unknown projection rewrites a visibl
     // The host counts the unknown projected change in contentGeneration; this ledger cannot.
     expect(session.surface).toMatchObject({ replaceGeneration: 0, contentGeneration: 1 })
     expect(session.deriveMessages().some((message) => message.content.some((block) => block.type === 'text' && block.text.endsWith(' (改写)')))).toBe(true)
-    expect(ctx.contaxisHost.readVerified(session).snapshot).toMatchObject({ uncertain: true })
+    expect(ctx.contaxisHost.readProjected(session).snapshot).toMatchObject({ uncertain: true })
     expect(ctx.contaxisHost.read(session).snapshot).toMatchObject({ uncertain: true })
 
     await expect(extractEvidence(session, [opening.seq], new AbortController().signal)).resolves.toBeUndefined()
@@ -499,7 +499,7 @@ it('refuses manual compaction while a verification obligation stays unresolved a
     await expect.poll(() => read(ctx, session).presented.get(east.seq)?.complete).toBe(true)
     const image = await sendImage(agent, '验证附图说明')
     appendOffload(session, [{ seq: image.seq, imageIndexes: [0] }])
-    expect(ctx.contaxisHost.readVerified(session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
+    expect(ctx.contaxisHost.readProjected(session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
 
     const before = [...session.surface.nodes]
     const compacted = await ctx.commands.execute(agent, '/compact', [], new AbortController().signal)

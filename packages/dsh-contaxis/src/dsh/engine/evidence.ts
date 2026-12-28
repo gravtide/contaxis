@@ -4,10 +4,10 @@ import { handoffModel, handoffProvider, parseHandoffManifest, verifyHandoff, typ
 import { extractTextBlocks, historyToolName } from '../../recovery/evidence'
 import { readRecallEvent } from '../../recovery/recall'
 import { readUserOccurrence } from '../../session/decisions'
-import { ledgerCurrent, readProjectionLedger, type ProjectionLedger } from '../../session/offloads'
-import { applyEvent, initSnapshot, projectionExplained, reconcileVerifiedSnapshot, type SessionSnapshot } from '../../session/projection'
+import { applyEvent, initSnapshot, projectionExplained, type SessionSnapshot } from '../../session/projection'
 import { getLoggedMessage } from '../../session/session-log'
 import type { SourceSpan } from '../../session/sources'
+import { stillCurrent, verifySurface, type ProofReader, type SurfaceProof } from '../verified-ledger'
 import { checkpointClosing, checkpointOpening } from './engine-checkpoint'
 import { readToolReplacement } from '../local/tool-replacement'
 import { lateQuestionKind, questionToolName } from '../questions/question-data'
@@ -48,45 +48,31 @@ export function matchesSurface(session: Session, seqs: readonly number[]): boole
   return index >= 0 && seqs.every((seq, offset) => nodes[index + offset] === seq)
 }
 
-interface VerifiedNodes {
-  readonly through: number
-  readonly replacements: number
-  readonly offloads: number
-  readonly count: number
+/**
+ * Evidence entries keep their own original-access authorization: inherited events stay
+ * unreadable here even though the observer may verify them for presentation.
+ */
+function evidenceAccess(session: Session, signal?: AbortSignal): ProofReader {
+  const read = evidenceReader(session, signal)
+  return {
+    allows: (seq) => seq >= session.inheritedEventCount,
+    read,
+    async readRange(from, count) {
+      signal?.throwIfAborted()
+      if (from < session.inheritedEventCount || count <= 0) return undefined
+      try {
+        const events = await session.readEvents(SessionLogOffset(from), SessionLogOffset(from + count))
+        if (events.length === count && events.every((event, index) => event.seq === from + index)) return events
+      } catch {
+        // An unavailable or unauthorized slice proves nothing.
+      }
+    },
+  }
 }
 
-const verifiedSurfaceNodes = new WeakMap<Session, VerifiedNodes>()
-
-/**
- * The current log ledger, only when its offloaded indexes explain the live surface, the derived
- * image marks agree with them, and every visible node's live projection is exactly its original
- * plus those marks.
- */
-async function verifiedLedger(session: Session, signal?: AbortSignal): Promise<ProjectionLedger | undefined> {
-  const ledger = await readProjectionLedger(session, signal)
-  if (!ledger || !ledgerCurrent(session, ledger) || reconcileVerifiedSnapshot(ledger.state, session).uncertain) return undefined
-  const mark = verifiedSurfaceNodes.get(session)
-  if (
-    mark?.through === ledger.through &&
-    mark.replacements === ledger.replacements &&
-    mark.offloads === ledger.offloads &&
-    mark.count === ledger.state.visible.length
-  ) {
-    return ledger
-  }
-  const read = evidenceReader(session, signal)
-  for (const node of ledger.state.visible) {
-    const event = await read(node.seq)
-    if (!event || !projectionExplained(session, event, node.offloaded)) return undefined
-  }
-  if (signal?.aborted) return undefined
-  verifiedSurfaceNodes.set(session, {
-    through: ledger.through,
-    replacements: ledger.replacements,
-    offloads: ledger.offloads,
-    count: ledger.state.visible.length,
-  })
-  return ledger
+async function verifiedProof(session: Session, signal?: AbortSignal): Promise<SurfaceProof | undefined> {
+  if (signal?.aborted || session.header.version !== SESSION_FORMAT_VERSION) return undefined
+  return verifySurface(session, evidenceAccess(session, signal), signal)
 }
 
 function sameOrder(left: readonly number[], right: readonly number[]): boolean {
@@ -397,15 +383,14 @@ export async function readCheckpointEvidence(
   signal?: AbortSignal,
   target?: Pick<SourceSpan, 'seq' | 'block'>
 ): Promise<readonly HandoffSource[] | undefined> {
-  if (signal?.aborted || session.header.version !== SESSION_FORMAT_VERSION || !(await verifiedLedger(session, signal)) || !matchesSurface(session, [seq]))
-    return undefined
-  const { contentGeneration } = session.surface
+  const proof = await verifiedProof(session, signal)
+  if (!proof || !matchesSurface(session, [seq])) return undefined
   const read = evidenceReader(session, signal)
   try {
     const event = await read(seq)
     if (event?.type !== 'user/message' || event.data.source.kind !== 'compact-checkpoint') return undefined
     const expanded = await expandCheckpoint(session, event, read, signal, 1, target)
-    if (!signal?.aborted && session.surface.contentGeneration === contentGeneration && matchesSurface(session, [seq])) return expanded?.sources
+    if (!signal?.aborted && stillCurrent(proof, session) && matchesSurface(session, [seq])) return expanded?.sources
   } catch {
     // An incomplete checkpoint does not authorize historical retrieval.
   }
@@ -418,19 +403,19 @@ export async function extractEvidence(session: Session, seqs: readonly number[],
     signal?.aborted ||
     !selection.length ||
     session.header.version !== SESSION_FORMAT_VERSION ||
-    !(await verifiedLedger(session, signal)) ||
     selection.some((seq) => !Number.isSafeInteger(seq) || Object.is(seq, -0) || seq < session.inheritedEventCount) ||
     !matchesSurface(session, selection)
   )
     return undefined
-  const { contentGeneration } = session.surface
+  const proof = await verifiedProof(session, signal)
+  if (!proof || !matchesSurface(session, selection)) return undefined
   const read = evidenceReader(session, signal)
   try {
     const verifiedLegacy = new Set<number>()
     const events = await expandOriginals(session, selection, read, signal, 0, verifiedLegacy)
     if (!events) return undefined
     const sources = await extractSources(session, events, read, signal, true, verifiedLegacy)
-    if (!signal?.aborted && session.surface.contentGeneration === contentGeneration && matchesSurface(session, selection)) return sources
+    if (!signal?.aborted && stillCurrent(proof, session) && matchesSurface(session, selection)) return sources
   } catch {
     // A changing, cancelled, or unavailable source view cannot authorize a cut.
   }
@@ -443,10 +428,8 @@ const retainedBlockTypes: ReadonlySet<string> = new Set(['text', 'image', 'file'
  * The node stays in place; only its text evidence joins retained-side cross-boundary checks.
  */
 export async function extractRetainedUserEvidence(session: Session, seq: number, signal?: AbortSignal): Promise<readonly HandoffSource[] | undefined> {
-  if (signal?.aborted || session.header.version !== SESSION_FORMAT_VERSION) return undefined
-  const ledger = await verifiedLedger(session, signal)
-  if (!ledger) return undefined
-  const { contentGeneration } = session.surface
+  const proof = await verifiedProof(session, signal)
+  if (!proof) return undefined
   const event = await readRecallEvent(session, seq)
   if (
     event?.type !== 'user/message' ||
@@ -456,7 +439,7 @@ export async function extractRetainedUserEvidence(session: Session, seq: number,
     event.sourceEventSeqs ||
     !event.data.content.some((block) => block.type !== 'text') ||
     !event.data.content.every((block) => retainedBlockTypes.has(block.type)) ||
-    !projectionExplained(session, event, ledger.indexes(seq)) ||
+    !projectionExplained(session, event, proof.indexes(seq)) ||
     !matchesSurface(session, [seq])
   )
     return undefined
@@ -467,6 +450,6 @@ export async function extractRetainedUserEvidence(session: Session, seq: number,
   const occurrence = await readUserOccurrence(session, event, signal)
   if (!occurrence) return undefined
   const { replay } = occurrence
-  if (signal?.aborted || session.surface.contentGeneration !== contentGeneration || !matchesSurface(session, [seq])) return undefined
+  if (signal?.aborted || !stillCurrent(proof, session) || !matchesSurface(session, [seq])) return undefined
   return extractTextBlocks(message, { seq, turn, role: 'user', ...(replay && { userReplay: replay }) })
 }

@@ -119,7 +119,7 @@ it('refuses every evidence gate when the host projection disagrees with the ledg
       const image = await sendImage(agent, '被宿主改写的图片文字')
       appendOffload(session, [{ seq: image.seq, imageIndexes: [0] }])
       expect(session.surface).toMatchObject({ replaceGeneration: 0, contentGeneration: 1 })
-      expect(ctx.contaxisHost.readVerified(session).snapshot).toMatchObject({ uncertain: mode === 'empty' })
+      expect(ctx.contaxisHost.readProjected(session).snapshot).toMatchObject({ uncertain: mode === 'empty' })
       await expect(extractEvidence(session, [text.seq], signal())).resolves.toBeUndefined()
       await expect(extractRetainedUserEvidence(session, image.seq, signal())).resolves.toBeUndefined()
     }, modules)
@@ -137,7 +137,7 @@ it('reads a checkpoint and the history tool locations after a later offload', as
     expect(compacted?.result.kind).toBe('success')
     expect(session.surface.nodes).not.toContain(east.seq)
     const checkpoint = await checkpointOf(session)
-    expect(ctx.contaxisHost.readVerified(session).snapshot).toMatchObject({ uncertain: false, offloads: 0 })
+    expect(ctx.contaxisHost.readProjected(session).snapshot).toMatchObject({ uncertain: false, offloads: 0 })
 
     const image = await sendImage(agent, '压缩后的附图说明')
     const base = { replace: session.surface.replaceGeneration, content: session.surface.contentGeneration }
@@ -231,6 +231,6 @@ it('serves the history tool after a later offload and across reopen', async () =
     assert.ok(second)
     expect(second).toMatchObject({ checkpointSeq: checkpoint.seq, returned: later })
     expect(again.data.message.content).toContainEqual({ type: 'text', text: points.slice(later.start, later.end).join('') })
-    expect(ctx.contaxisHost.readVerified(reopened.agent.session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
+    expect(ctx.contaxisHost.readProjected(reopened.agent.session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
   })
 })

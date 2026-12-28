@@ -25,7 +25,7 @@ import {
   initSnapshot,
   projectionExplained,
   reconcileSnapshot,
-  reconcileVerifiedSnapshot,
+  reconcileStructuralSnapshot,
   sessionSnapshotSchemaVersion,
   snapshotSchema,
 } from '../../../src/session/projection'
@@ -305,11 +305,11 @@ describe('image offload projection', () => {
       deriveMessages: () => [marked(image, [1])],
     }
     expect(reconcileSnapshot(state, session)).toMatchObject({ uncertain: true })
-    expect(reconcileVerifiedSnapshot(state, session)).toBe(state)
-    expect(reconcileVerifiedSnapshot(state, { ...session, deriveMessages: () => [image] })).toMatchObject({ uncertain: true })
-    expect(reconcileVerifiedSnapshot(state, { ...session, surface: { ...session.surface, contentGeneration: 2 } })).toMatchObject({ uncertain: true })
-    expect(reconcileVerifiedSnapshot(state, { ...session, surface: { ...session.surface, replaceGeneration: 1 } })).toMatchObject({ uncertain: true })
-    expect(reconcileVerifiedSnapshot(state, { ...session, surface: { ...session.surface, nodes: [] } })).toMatchObject({ uncertain: true })
+    expect(reconcileStructuralSnapshot(state, session)).toBe(state)
+    expect(reconcileStructuralSnapshot(state, { ...session, deriveMessages: () => [image] })).toMatchObject({ uncertain: true })
+    expect(reconcileStructuralSnapshot(state, { ...session, surface: { ...session.surface, contentGeneration: 2 } })).toMatchObject({ uncertain: true })
+    expect(reconcileStructuralSnapshot(state, { ...session, surface: { ...session.surface, replaceGeneration: 1 } })).toMatchObject({ uncertain: true })
+    expect(reconcileStructuralSnapshot(state, { ...session, surface: { ...session.surface, nodes: [] } })).toMatchObject({ uncertain: true })
     expect(sessionSnapshotSchemaVersion).toBe(2)
   })
 

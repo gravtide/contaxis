@@ -1,18 +1,36 @@
 import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { FinishReason, GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import { reconcileSnapshot, reconcileVerifiedSnapshot } from '../../session/projection'
-import type { SessionSnapshot } from '../../session/projection'
+import { SessionLogOffset, SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { isDeepStrictEqual } from 'node:util'
+import { readRecallEvent } from '../../recovery/recall'
+import { reconcileSnapshot, reconcileStructuralSnapshot, projectionExplained } from '../../session/projection'
+import type { SessionSnapshot, VisibleNode } from '../../session/projection'
 import type { AttemptKey, RequestKey } from '../../session/requests'
-import type { SessionKey, SourceSpan } from '../../session/sources'
-import { matchRequest, verifyText } from './presentation'
+import { sessionKeyFromHeader } from '../../session/session-log'
+import { sameSessionKey, type SessionKey, type SourceSpan } from '../../session/sources'
+import { stillCurrent, verifySurface } from '../verified-ledger'
+import type { OwnedAdvance, ProofReader, SurfaceProof } from '../verified-ledger'
+import { coverageOf, matchRequest } from './presentation'
 import type { TextCoverage, VisibleMessage } from './presentation'
 
 type Outcome = 'returned' | 'failed' | 'cancelled' | 'unknown'
 
-interface MatchedRequest {
-  readonly session: SessionKey
+interface CapturedRequest {
+  readonly session: Session
+  readonly key: SessionKey
+  readonly visible: readonly VisibleNode[]
   readonly messages: readonly VisibleMessage[]
+  readonly replaceGeneration: number
+  readonly contentGeneration: number
+  readonly seq: number
+  readonly turn: number
+  readonly step: number
+  readonly preset: PresetLifetime
+}
+
+interface MainRequest {
+  readonly matched?: CapturedRequest
+  readonly record?: PendingRecord
 }
 
 interface Receipt {
@@ -25,6 +43,30 @@ interface Presentation extends Receipt {
   readonly complete: boolean
 }
 
+interface ProofItem {
+  readonly item: VisibleMessage
+  readonly coverage: TextCoverage
+}
+
+/** A matched node's text coverage, valid while its original, marks and derived message stay equal. */
+interface CoverageRecord {
+  readonly messageId: string
+  readonly replaced: boolean
+  readonly indexes: readonly number[]
+  readonly derived: Message
+  readonly coverage: TextCoverage
+}
+
+interface PendingRecord {
+  readonly request: GenerateOptions
+  readonly captured: CapturedRequest
+  attempt?: AttemptKey
+  receipt?: Receipt
+  proof?: SurfaceProof
+  coverage?: readonly ProofItem[]
+  state: 'pending' | 'settled' | 'dropped'
+}
+
 interface Observations {
   requests: number
   attempts: number
@@ -35,17 +77,14 @@ interface Observations {
   unmapped: number
   latest?: AttemptKey & { readonly outcome: Outcome | 'running' }
   readonly presented: Map<number, Presentation>
+  readonly pending: PendingRecord[]
+  readonly attributed: Set<number>
   readonly release: AbortController
-  readonly verified: WeakMap<Message, { seq: number; coverage: TextCoverage }>
   verification: Promise<void>
 }
 
 interface PresetLifetime {
   active: boolean
-}
-
-interface MainRequest {
-  readonly matched?: MatchedRequest
 }
 
 interface Attempt {
@@ -92,9 +131,50 @@ function attemptOutcome(step: Step, attempt: Attempt, frame: Extract<AssistantSt
   return 'unknown'
 }
 
+/** Events the observer can attribute to the live step by the existing step/turn correlation. */
+function attributedToStep(step: Step, event: SessionEvent): boolean {
+  switch (event.type) {
+    case 'step/start':
+    case 'step/end':
+    case 'assistant/message':
+    case 'assistant/attempt':
+      return sameStep(step, event.data)
+    case 'turn/end':
+      return step.turn === event.data.turn
+    case 'tool/call':
+    case 'tool/result':
+      return event.data.turn === step.turn && event.data.step === step.step
+    default:
+      return false
+  }
+}
+
+function observerAccess(session: Session, signal?: AbortSignal): ProofReader {
+  return {
+    allows: () => true,
+    read: (seq) => {
+      signal?.throwIfAborted()
+      return readRecallEvent(session, seq)
+    },
+    async readRange(from, count) {
+      signal?.throwIfAborted()
+      if (count <= 0) return undefined
+      try {
+        const events = await session.readEvents(SessionLogOffset(from), SessionLogOffset(from + count))
+        if (events.length === count && events.every((event, index) => event.seq === from + index)) return events
+      } catch {
+        // An unavailable log slice proves nothing.
+      }
+    },
+  }
+}
+
 export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
   const steps = new WeakMap<Session, Step>()
+  const closedTurns = new WeakMap<Session, number>()
+  const coverages = new WeakMap<Session, Map<number, CoverageRecord>>()
   const observations = new WeakMap<Session, Observations>()
+  const activities = new Set<Observations>()
   const disposed = new WeakSet<Session>()
   const lifetime = new AbortController()
   let active = true
@@ -112,9 +192,9 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
     }
   }
 
-  function verifiedSnapshotOf(session: Session): SessionSnapshot | undefined {
+  function structuralSnapshotOf(session: Session): SessionSnapshot | undefined {
     try {
-      return reconcileVerifiedSnapshot(stateOf(session), session)
+      return reconcileStructuralSnapshot(stateOf(session), session)
     } catch {
       return undefined
     }
@@ -132,17 +212,180 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
         unknown: 0,
         unmapped: 0,
         presented: new Map(),
+        pending: [],
+        attributed: new Set(),
         release: new AbortController(),
-        verified: new WeakMap(),
         verification: Promise.resolve(),
       }
       observations.set(session, activity)
+      activities.add(activity)
     }
     return activity
   }
 
+  function removePending(activity: Observations, record: PendingRecord): void {
+    const index = activity.pending.indexOf(record)
+    if (index >= 0) activity.pending.splice(index, 1)
+    if (!activity.pending.length) activity.attributed.clear()
+  }
+
+  function drop(activity: Observations, record: PendingRecord): void {
+    if (record.state !== 'pending') return
+    record.state = 'dropped'
+    removePending(activity, record)
+  }
+
+  function dropStepPending(activity: Observations, step: Step): void {
+    for (const record of [...activity.pending]) {
+      const { captured } = record
+      if (captured.preset === step.preset && captured.turn === step.turn && captured.step === step.step) drop(activity, record)
+    }
+  }
+
+  function derivedFor(session: Session, visible: readonly VisibleNode[]): Map<number, Message | null> | undefined {
+    try {
+      const messages = session.deriveMessages()
+      const current = new Map<number, Message | null>()
+      let index = 0
+      for (const node of visible) current.set(node.seq, node.empty ? null : (messages[index++] ?? null))
+      if (index > messages.length) return undefined
+      return current
+    } catch {
+      return undefined
+    }
+  }
+
+  function capturedIntact(session: Session, captured: CapturedRequest): boolean {
+    if (captured.session !== session) return false
+    if (!sameSessionKey(captured.key, sessionKeyFromHeader(session.header, session.inheritedEventCount))) return false
+    const { nodes, replaceGeneration, contentGeneration } = session.surface
+    if (replaceGeneration !== captured.replaceGeneration || contentGeneration !== captured.contentGeneration) return false
+    if (nodes.length < captured.visible.length) return false
+    for (let index = 0; index < captured.visible.length; index++) if (nodes[index] !== captured.visible[index].seq) return false
+    const current = derivedFor(session, captured.visible)
+    if (!current) return false
+    return captured.messages.every(({ node, message }) => isDeepStrictEqual(current.get(node.seq), message))
+  }
+
+  function coverageCache(session: Session): Map<number, CoverageRecord> {
+    let cache = coverages.get(session)
+    if (!cache) {
+      cache = new Map()
+      coverages.set(session, cache)
+    }
+    return cache
+  }
+
+  function capturedFitsProof(captured: CapturedRequest, proof: SurfaceProof): boolean {
+    if (captured.replaceGeneration !== proof.replaceGeneration || captured.contentGeneration !== proof.contentGeneration) return false
+    const visible = proof.snapshot.visible
+    if (visible.length < captured.visible.length) return false
+    return captured.visible.every((node, index) => isDeepStrictEqual(visible[index], node))
+  }
+
+  function suffixAttributed(session: Session, activity: Observations, from: number): boolean {
+    for (let seq = from; seq < session.seq; seq++) if (!activity.attributed.has(seq)) return false
+    return true
+  }
+
+  /** The exact attributed events a captured request's proof may span up to the current cursor. */
+  function attributedAdvance(session: Session, activity: Observations, proof: SurfaceProof): OwnedAdvance | undefined {
+    const events: { seq: number; type: string }[] = []
+    for (let seq = proof.through; seq < session.seq; seq++) {
+      if (!activity.attributed.has(seq)) return undefined
+      const event = session.eventAt(SessionSeq(seq))
+      if (!event || event.seq !== seq) return undefined
+      events.push({ seq, type: String(event.type) })
+    }
+    return { from: proof.through, events }
+  }
+
+  function queueProof(session: Session, activity: Observations, record: PendingRecord): void {
+    activity.verification = activity.verification.then(async () => {
+      try {
+        if (record.state !== 'pending') return
+        const captured = record.captured
+        if (!active || disposed.has(session) || activity.release.signal.aborted || !captured.preset.active) return drop(activity, record)
+        if (!capturedIntact(session, captured)) return drop(activity, record)
+        const signal = activity.release.signal
+        const access = observerAccess(session, signal)
+        const proof = await verifySurface(session, access, signal)
+        if (!proof || record.state !== 'pending' || !active || disposed.has(session) || signal.aborted || !captured.preset.active) return drop(activity, record)
+        if (!capturedIntact(session, captured)) return drop(activity, record)
+        if (!capturedFitsProof(captured, proof)) return drop(activity, record)
+        const cache = coverageCache(session)
+        const coverage: ProofItem[] = []
+        for (const item of captured.messages) {
+          const indexes = proof.indexes(item.node.seq)
+          const cached = cache.get(item.node.seq)
+          if (
+            cached &&
+            cached.messageId === item.node.messageId &&
+            cached.replaced === item.node.replaced.length > 0 &&
+            isDeepStrictEqual(cached.indexes, indexes) &&
+            isDeepStrictEqual(cached.derived, item.message)
+          ) {
+            coverage.push({ item, coverage: cached.coverage })
+            continue
+          }
+          const event = await access.read(item.node.seq)
+          if (!event || event.seq !== item.node.seq || record.state !== 'pending') return drop(activity, record)
+          if (!projectionExplained(session, event, indexes)) return drop(activity, record)
+          const text = coverageOf(session, captured.key, item, event)
+          if (!text) return drop(activity, record)
+          cache.set(item.node.seq, {
+            messageId: item.node.messageId,
+            replaced: item.node.replaced.length > 0,
+            indexes: [...indexes],
+            derived: structuredClone(item.message),
+            coverage: text,
+          })
+          coverage.push({ item, coverage: text })
+        }
+        if (record.state !== 'pending' || !active || disposed.has(session) || signal.aborted || !captured.preset.active) return drop(activity, record)
+        const advance = attributedAdvance(session, activity, proof)
+        if (!advance || !suffixAttributed(session, activity, captured.seq) || !stillCurrent(proof, session, advance) || !capturedIntact(session, captured))
+          return drop(activity, record)
+        record.proof = proof
+        record.coverage = coverage
+        tryPublish(session, activity, record)
+      } catch {
+        drop(activity, record)
+      }
+    })
+  }
+
+  function tryPublish(session: Session, activity: Observations, record: PendingRecord): void {
+    if (record.state !== 'pending' || !record.receipt || !record.proof || !record.coverage) return
+    if (!active || disposed.has(session) || activity.release.signal.aborted || !record.captured.preset.active) return drop(activity, record)
+    if (record.captured.session !== session || !capturedIntact(session, record.captured)) return drop(activity, record)
+    if (!capturedFitsProof(record.captured, record.proof)) return drop(activity, record)
+    const advance = attributedAdvance(session, activity, record.proof)
+    if (!advance || !suffixAttributed(session, activity, record.captured.seq) || !stillCurrent(record.proof, session, advance)) return drop(activity, record)
+    const { key, replySeq } = record.receipt
+    for (const { item, coverage } of record.coverage) {
+      const previous = activity.presented.get(item.node.seq)
+      const known = new Set((previous?.original ?? []).map(({ span }) => span.block))
+      const added = coverage.spans.filter(({ block }) => !known.has(block))
+      activity.presented.set(item.node.seq, {
+        ...(previous ?? { key, replySeq }),
+        original: [...(previous?.original ?? []), ...added.map((span) => ({ key, replySeq, span }))],
+        complete: Boolean(previous?.complete) || coverage.complete,
+      })
+    }
+    record.state = 'settled'
+    removePending(activity, record)
+  }
+
+  function settlePresentation(session: Session, activity: Observations, record: PendingRecord, receipt: Receipt): void {
+    if (record.state !== 'pending') return
+    record.receipt = receipt
+    tryPublish(session, activity, record)
+  }
+
   function pair(session: Session, step: Step, attempt: Attempt, request: MainRequest): void {
     attempt.request = request
+    if (request.record) request.record.attempt = attempt.key
     const activity = activityOf(session)
     if (!step.countedRequest) {
       step.countedRequest = true
@@ -156,6 +399,8 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
     step.pending = undefined
     // A later envelope has no attempt ID. Even after a new start it could belong to the closed attempt.
     step.ambiguous = true
+    const activity = observations.get(step.agent.session)
+    if (activity) dropStepPending(activity, step)
   }
 
   function recordOutcome(activity: Observations, attempt: Attempt, outcome: Outcome): void {
@@ -166,47 +411,12 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
   function closeStep(session: Session, step: Step, aborted = false): void {
     const attempt = step.attempt
     if (attempt?.request) recordOutcome(activityOf(session), attempt, aborted || wasCancelled(step, attempt) ? 'cancelled' : 'unknown')
-    steps.delete(session)
-  }
-
-  function settlePresentation(session: Session, step: Step, activity: Observations, receipt: Receipt, matched: MatchedRequest): void {
-    const unverified: VisibleMessage[] = []
-    for (const item of matched.messages) {
-      const { node, message } = item
-      if (!activity.presented.has(node.seq)) activity.presented.set(node.seq, { ...receipt, original: [], complete: false })
-      if (activity.verified.get(message)?.seq !== node.seq) unverified.push(item)
+    if (aborted) {
+      const activity = observations.get(session)
+      if (activity) dropStepPending(activity, step)
     }
-    if (unverified.length === 0) return
-    // One bounded reader per session; neither the model stream nor a query waits for source verification.
-    const stillAttached = () => active && step.preset.active && step.agent.session === session && !disposed.has(session)
-    activity.verification = activity.verification.then(async () => {
-      for (const item of unverified) {
-        if (!stillAttached()) break
-        const { node, message } = item
-        let cached = activity.verified.get(message)
-        try {
-          if (cached?.seq !== node.seq) {
-            const coverage = await verifyText(session, matched.session, item)
-            if (coverage && stillAttached()) {
-              cached = { seq: node.seq, coverage }
-              activity.verified.set(message, cached)
-            }
-          }
-        } catch {
-          continue
-        }
-        if (!stillAttached() || cached?.seq !== node.seq) continue
-        const previous = activity.presented.get(node.seq)
-        if (!previous) continue
-        const knownBlocks = new Set(previous.original.map(({ span }) => span.block))
-        const added = cached.coverage.spans.filter((span) => !knownBlocks.has(span.block))
-        activity.presented.set(node.seq, {
-          ...previous,
-          original: [...previous.original, ...added.map((span) => ({ ...receipt, span }))],
-          complete: previous.complete || cached.coverage.complete,
-        })
-      }
-    })
+    closedTurns.set(session, step.turn)
+    steps.delete(session)
   }
 
   return {
@@ -242,7 +452,16 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
 
     onEvent(session: Session, event: SessionEvent) {
       const step = steps.get(session)
-      if (!active || !step) return
+      const activity = observations.get(session)
+      if (!active) return
+      // Command lifecycle events carry no surface effect and belong to their own transaction.
+      if (activity?.pending.length && (event.type === 'command/run' || event.type === 'command/done')) activity.attributed.add(event.seq)
+      if (!step) {
+        // A turn ends right after its final step closed; the observer can still attribute it.
+        if (event.type === 'turn/end' && event.data.turn === closedTurns.get(session) && activity?.pending.length) activity.attributed.add(event.seq)
+        return
+      }
+      if (activity?.pending.length && attributedToStep(step, event)) activity.attributed.add(event.seq)
       if (event.type === 'step/end' && sameStep(step, event.data)) {
         closeStep(session, step)
         return
@@ -288,16 +507,41 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
         loseCorrelation(step)
         return
       }
-      let matched: MatchedRequest | undefined
+      let main: MainRequest = {}
       try {
-        const snapshot = stateOf(session)
-        const messages = matchRequest(session, snapshot, request, true)
-        if (messages) matched = { session: snapshot.key, messages }
+        const snapshot = structuralSnapshotOf(session)
+        if (snapshot && !snapshot.uncertain) {
+          const messages = matchRequest(session, snapshot, request, true)
+          if (messages) {
+            const activity = activityOf(session)
+            for (const record of [...activity.pending]) drop(activity, record)
+            activity.attributed.clear()
+            const record: PendingRecord = {
+              request,
+              captured: {
+                session,
+                key: snapshot.key,
+                visible: snapshot.visible,
+                messages,
+                replaceGeneration: session.surface.replaceGeneration,
+                contentGeneration: session.surface.contentGeneration,
+                seq: session.seq,
+                turn: step.turn,
+                step: step.step,
+                preset: step.preset,
+              },
+              state: 'pending',
+            }
+            activity.pending.push(record)
+            queueProof(session, activity, record)
+            main = { matched: record.captured, record }
+          }
+        }
       } catch {
         // A failed projection or surface read leaves the range unknown for this attempt.
       }
-      if (attempt) pair(session, step, attempt, { matched })
-      else step.pending = { matched }
+      if (attempt) pair(session, step, attempt, main)
+      else step.pending = main
     },
 
     onFrame(agent: Agent, frame: AssistantStreamFrame) {
@@ -351,8 +595,11 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
       recordOutcome(activity, attempt, outcome)
       if (outcome === 'unknown') loseCorrelation(step)
       if (outcome === 'returned' && frame.outcome.kind === 'committed') {
-        if (attempt.request.matched) settlePresentation(session, step, activity, { key: attempt.key, replySeq: frame.outcome.seq }, attempt.request.matched)
+        const record = attempt.request.record
+        if (attempt.request.matched && record) settlePresentation(session, activity, record, { key: attempt.key, replySeq: frame.outcome.seq })
         else activity.unmapped++
+      } else if (attempt.request.record) {
+        drop(activity, attempt.request.record)
       }
     },
 
@@ -361,7 +608,6 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
       const activity = observations.get(session)
       if (!activity || !active) return false
       const generation = session.surface.contentGeneration
-      const pending = activity.verification
       const cancelled = AbortSignal.any([signal, lifetime.signal, activity.release.signal])
       if (cancelled.aborted) return false
       let stop!: () => void
@@ -369,39 +615,81 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
         stop = () => resolve(false)
         cancelled.addEventListener('abort', stop, { once: true })
       })
+      const awaitingReceipt = () => activity.pending.some((record) => record.receipt !== undefined && record.state === 'pending')
       try {
-        const verified = await Promise.race([
-          pending.then(
-            () => true,
-            () => false
-          ),
-          aborted,
-        ])
-        return verified && !cancelled.aborted && observations.get(session) === activity && session.surface.contentGeneration === generation
+        for (let round = 0; round < 4; round++) {
+          const pending = activity.verification
+          const verified = await Promise.race([
+            pending.then(
+              () => true,
+              () => false
+            ),
+            aborted,
+          ])
+          if (!verified || cancelled.aborted) return false
+          if (!awaitingReceipt() || activity.verification === pending) break
+        }
+        return !cancelled.aborted && observations.get(session) === activity && session.surface.contentGeneration === generation && !awaitingReceipt()
       } finally {
         cancelled.removeEventListener('abort', stop)
       }
+    },
+
+    /** Visible node seqs of matched presentations that are still internal (not yet published). */
+    presenting(session: Session): readonly number[] {
+      const activity = observations.get(session)
+      if (!activity || !active) return []
+      const seqs: number[] = []
+      for (const record of activity.pending) {
+        if (record.state !== 'pending') continue
+        for (const { node } of record.captured.messages) seqs.push(node.seq)
+      }
+      return seqs
     },
 
     read(session: Session) {
       return readWith(session, snapshotOf(session))
     },
 
-    /** Verified offloaded-image view for consumers that hold the validated projection proof. */
-    readVerified(session: Session) {
-      return readWith(session, verifiedSnapshotOf(session))
+    /** Structural view for early rejection and request matching; not a complete proof. */
+    readProjected(session: Session) {
+      return readWith(session, structuralSnapshotOf(session))
+    },
+
+    /** Complete proof of the current surface, shared with the evidence gates. */
+    verify(session: Session, signal?: AbortSignal): Promise<SurfaceProof | undefined> {
+      if (!active || disposed.has(session)) return Promise.resolve(undefined)
+      const combined = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal
+      if (combined.aborted) return Promise.resolve(undefined)
+      const activity = observations.get(session)
+      const scope = activity ? AbortSignal.any([combined, activity.release.signal]) : combined
+      if (scope.aborted) return Promise.resolve(undefined)
+      return verifySurface(session, observerAccess(session, scope), scope)
     },
 
     release(session: Session) {
       disposed.add(session)
-      observations.get(session)?.release.abort()
+      const activity = observations.get(session)
+      if (activity) {
+        for (const record of activity.pending) record.state = 'dropped'
+        activity.pending.length = 0
+        activity.attributed.clear()
+        activity.release.abort()
+        activities.delete(activity)
+      }
       steps.delete(session)
+      coverages.delete(session)
       observations.delete(session)
     },
 
     dispose() {
       active = false
       lifetime.abort()
+      for (const activity of activities) {
+        for (const record of activity.pending) record.state = 'dropped'
+        activity.pending.length = 0
+        activity.attributed.clear()
+      }
     },
   }
 

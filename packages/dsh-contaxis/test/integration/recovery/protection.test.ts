@@ -245,7 +245,8 @@ it.each(['wait', 'cancel'] as const)('can %s for pending presentation during a c
     try {
       await send(agent, 'Continue the previous verification.')
       await entered.promise
-      expect(read(ctx, session).presented.get(archive.seq)?.complete).toBe(false)
+      // The pending presentation stays internal until its originals and basis are proven.
+      expect(read(ctx, session).presented.get(archive.seq)).toBeUndefined()
       obligations.set(agent, async () => [chosen.seq])
       const host = ctx.contaxisHost
       const waitForPresentation = host.waitForPresentation.bind(host)
@@ -260,7 +261,7 @@ it.each(['wait', 'cancel'] as const)('can %s for pending presentation during a c
       try {
         await Promise.race([waiting.promise, compacting])
         expect(wait).toHaveBeenCalledExactlyOnceWith(session, expect.any(AbortSignal))
-        expect(read(ctx, session).presented.get(archive.seq)?.complete).toBe(false)
+        expect(read(ctx, session).presented.get(archive.seq)).toBeUndefined()
         expect((await session.readEvents(from)).some(({ type }) => type === 'compaction/start')).toBe(false)
         if (mode === 'cancel') {
           agent.cancel({ kind: 'user' })

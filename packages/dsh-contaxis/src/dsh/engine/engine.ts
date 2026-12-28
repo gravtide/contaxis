@@ -13,6 +13,7 @@ import { handoffModel, handoffProvider } from '../../compaction/handoff'
 import { offloadLookup } from '../../session/offloads'
 import { sessionKeyFromHeader } from '../../session/session-log'
 import { sameSessionKey } from '../../session/sources'
+import { stillCurrent, type OwnedAdvance, type SurfaceProof } from '../verified-ledger'
 import { ManualCompactionRefusal, RepeatedCompactionFailure } from './engine-failure'
 import type { CompactionPlan, EngineAdoption, EngineFailure, EngineInput, EnginePolicy, LocalSummary } from './engine-policy'
 import { checkCompactionAdoption, type CompactionAdoption } from './engine-receipt'
@@ -58,6 +59,8 @@ interface Operation {
   compiled?: LocalSummary
   selectedManual?: boolean
   from: number
+  /** Log boundary bound by this owner immediately before calling the host compaction entry. */
+  hostBoundary?: { readonly seq: number; readonly turn: number | null; readonly commandId?: CommandId }
 }
 
 function error(code: 'busy' | 'cancelled' | 'changed' | 'summary' | 'commit' | 'persistence', message: string): ManualCompactionError {
@@ -263,8 +266,17 @@ export class ContaxisEngine extends BasicCompactionEngine {
       try {
         if (mode.kind === 'manual') {
           const selected = binding.policy.selectManual ? await this.compactSelectedManual(operation, operationSignal, ownsBinding) : undefined
-          result = selected ?? (await super.compactNow(agent, operationSignal, mode.commandId))
+          if (selected) result = selected
+          else {
+            operation.hostBoundary = { seq: session.seq, turn: null, ...(mode.commandId !== undefined && { commandId: mode.commandId }) }
+            operationSignal.throwIfAborted()
+            if (!ownsBinding() || !sameSurface(session, surface)) throw error('changed', 'The Contaxis compaction basis changed before the host transaction')
+            result = await super.compactNow(agent, operationSignal, mode.commandId)
+          }
         } else {
+          operation.hostBoundary = { seq: session.seq, turn: turn ?? null }
+          operationSignal.throwIfAborted()
+          if (!ownsBinding() || !sameSurface(session, surface)) throw error('changed', 'The Contaxis compaction basis changed before the host transaction')
           result = await super.compactRegion(mode.selected[0], mode.selected.at(-1)!, agent, operationSignal)
         }
       } catch (error) {
@@ -332,11 +344,21 @@ export class ContaxisEngine extends BasicCompactionEngine {
         const combined = AbortSignal.any([signal, agentSignal])
         let at: number = session.seq
         let changed = false
+        const owned: { seq: number; type: string }[] = []
+        let proof: SurfaceProof | undefined
         const stop = this.ctx.on('session/event', (subject, event) => {
           if (subject !== session) return
-          if (event.seq !== at || (event.type !== 'command/run' && event.type !== 'command/done')) changed = true
+          if (event.seq !== at) changed = true
+          else if (event.type === 'command/run' || event.type === 'command/done') owned.push({ seq: event.seq, type: event.type })
+          else changed = true
           at = event.seq + 1
         })
+        const ownerAdvance = (): OwnedAdvance | undefined =>
+          proof && {
+            from: proof.through,
+            events: owned.filter(({ seq }) => seq >= proof!.through),
+          }
+        const ownerCurrent = () => proof !== undefined && stillCurrent(proof, session, ownerAdvance())
         const validate = () => {
           if (agentSignal.aborted) throw error('cancelled', 'The manual compaction was cancelled')
           combined.throwIfAborted()
@@ -345,7 +367,8 @@ export class ContaxisEngine extends BasicCompactionEngine {
             this.ctx.get('agents')?.turnBoundaryOf(session).openTurnStartSeq !== null ||
             changed ||
             at !== session.seq ||
-            !sameSurface(session, surface)
+            !sameSurface(session, surface) ||
+            (proof !== undefined && !ownerCurrent())
           )
             throw error('changed', 'The manual compaction basis changed before commit')
         }
@@ -359,31 +382,41 @@ export class ContaxisEngine extends BasicCompactionEngine {
           }
           operation.selectedManual = true
           if (!containsRange(surface.nodes, selected)) throw error('changed', 'The manual compaction selection is stale')
+          proof = await this.ctx.get('contaxisHost')?.verify(session, combined)
+          if (!proof || proof.through !== session.seq) throw error('changed', 'The manual compaction surface could not be proven')
           const input: EngineInput = {
             agent,
             session,
             trigger: 'manual',
             sourceCommandId: mode.commandId,
             shadowedSeqs: Object.freeze([...selected]),
-            surfaceSeqs: Object.freeze([...surface.nodes]),
-            contentGeneration: surface.contentGeneration,
+            surfaceSeqs: proof.nodes,
+            contentGeneration: proof.contentGeneration,
+            proof,
             messages: engineReplayMessages(session, selected),
             tools: session.requestHeader()?.tools,
             signal: combined,
           }
           operation.input = input
-          await policy.prepareManual?.(input)
+          await policy.prepareManual?.(input, ownerAdvance)
           validate()
-          if (!policy.canCommit(input)) throw error('changed', 'The manual compaction range is no longer eligible')
-          const compiled = await policy.compile(input)
+          if (!policy.canCommit(input, [], ownerAdvance())) throw error('changed', 'The manual compaction range is no longer eligible')
+          const compiled = await policy.compile(input, ownerAdvance)
           validate()
-          if (!compiled || !policy.canCommit(input)) throw error('changed', 'The manual compaction handoff could not be verified')
+          if (!compiled || !policy.canCommit(input, [], ownerAdvance())) throw error('changed', 'The manual compaction handoff could not be verified')
           const summary = cloneText(compiled.summary)
           const rawOutput = cloneText(compiled.rawOutput)
           if (!summary.some(({ text }) => text.trim()) || !rawOutput.length) throw error('summary', 'The Contaxis policy produced an empty handoff')
           operation.compiled = { summary, rawOutput }
           operation.from = session.seq
-          return await commitManualCompaction(this.ctx, input, operation.compiled, validate, () => policy.canCommit(input))
+          return await commitManualCompaction(this.ctx, input, operation.compiled, validate, (start) => {
+            const prior = ownerAdvance()
+            const advance: OwnedAdvance = {
+              from: input.proof.through,
+              events: [...(prior?.events ?? []), { seq: start.seq, type: 'compaction/start', compactionId: start.compactionId }],
+            }
+            return policy.canCommit(input, [], advance)
+          })
         } catch (cause) {
           if (agentSignal.aborted) throw new ManualCompactionError('cancelled', 'The manual compaction was cancelled', { cause })
           if (cause instanceof ManualCompactionRefusal) {
@@ -480,18 +513,41 @@ export class ContaxisEngine extends BasicCompactionEngine {
     const { session } = binding
     let nextSeq: number = session.seq
     let changed = false
+    const owned: { seq: number; type: string }[] = []
+    let proof: SurfaceProof | undefined
     const stop = this.ctx.on('session/event', (subject, event) => {
       if (subject !== session) return
       // Concurrent commands write a handler-free lifecycle even when they lose the
       // maintenance window. Any separately committed effect still invalidates the plan.
-      if (event.seq !== nextSeq || (event.type !== 'command/run' && event.type !== 'command/done')) changed = true
+      if (event.seq !== nextSeq) changed = true
+      else if (event.type === 'command/run' || event.type === 'command/done') owned.push({ seq: event.seq, type: event.type })
+      else changed = true
       nextSeq = event.seq + 1
     })
+    const ownerAdvance = (): OwnedAdvance | undefined =>
+      proof && {
+        from: proof.through,
+        events: owned.filter(({ seq }) => seq >= proof!.through),
+      }
+    const ownerCurrent = () => proof !== undefined && stillCurrent(proof, session, ownerAdvance())
     try {
       signal.throwIfAborted()
       if (operation.input || !this.owns(agent) || !sameSurface(session, surface)) throw error('changed', 'The Contaxis operation or surface changed')
-      const sessionKey = sessionKeyFromHeader(session.header, session.inheritedEventCount)
-      const offloaded = offloadLookup(this.ctx.get('contaxisHost')?.readVerified(session).snapshot)
+      const boundary = operation.hostBoundary
+      const startEvent = boundary ? session.eventAt(SessionSeq(boundary.seq)) : undefined
+      if (
+        !boundary ||
+        session.seq !== boundary.seq + 1 ||
+        !startEvent ||
+        startEvent.type !== 'compaction/start' ||
+        startEvent.data.turn !== boundary.turn ||
+        startEvent.data.sourceCommandId !== boundary.commandId
+      )
+        throw error('changed', 'The host compaction start could not be attributed to this operation')
+      proof = await this.ctx.get('contaxisHost')?.verify(session, signal)
+      if (!proof || proof.through !== session.seq) throw error('changed', 'The Contaxis compaction surface could not be proven')
+      const sessionKey = proof.key
+      const offloaded = offloadLookup(proof.snapshot)
       const { shadowedSeqs, protectedRegion: blocked } = await matchCompactionRegion(
         session,
         surface,
@@ -506,8 +562,9 @@ export class ContaxisEngine extends BasicCompactionEngine {
         trigger: trigger(mode),
         signal,
         shadowedSeqs: Object.freeze([...shadowedSeqs]),
-        surfaceSeqs: Object.freeze([...surface.nodes]),
-        contentGeneration: surface.contentGeneration,
+        surfaceSeqs: proof.nodes,
+        contentGeneration: proof.contentGeneration,
+        proof,
         messages: Object.freeze([...input.messages]),
         tools: input.tools && Object.freeze([...input.tools]),
         ...(mode.kind === 'manual' && mode.commandId !== undefined && { sourceCommandId: mode.commandId }),
@@ -523,21 +580,22 @@ export class ContaxisEngine extends BasicCompactionEngine {
           !sameSessionKey(sessionKey, sessionKeyFromHeader(session.header, session.inheritedEventCount)) ||
           !sameSurface(session, surface) ||
           changed ||
-          session.seq !== nextSeq
+          session.seq !== nextSeq ||
+          !ownerCurrent()
         ) {
           throw error('changed', 'The Contaxis compaction basis changed before commit')
         }
       }
       const validate = () => {
         validateOwner()
-        if (!binding.policy.canCommit(candidate)) throw error('summary', 'The Contaxis policy rejected the selected history')
+        if (!binding.policy.canCommit(candidate, [], ownerAdvance())) throw error('summary', 'The Contaxis policy rejected the selected history')
       }
       if (mode.kind === 'manual' && binding.policy.prepareManual) {
         validateOwner()
-        await binding.policy.prepareManual(candidate)
+        await binding.policy.prepareManual(candidate, ownerAdvance)
       }
       validate()
-      const compiled = await binding.policy.compile(candidate)
+      const compiled = await binding.policy.compile(candidate, ownerAdvance)
       if (!compiled) throw error('summary', 'The Contaxis policy declined to compile the selected history')
       const summary = cloneText(compiled.summary)
       const rawOutput = cloneText(compiled.rawOutput)

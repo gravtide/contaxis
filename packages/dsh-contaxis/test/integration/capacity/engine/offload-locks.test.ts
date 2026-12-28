@@ -39,7 +39,7 @@ it('locks verified offloaded nodes in place and enumerates independent earlier c
     await expect(capacityCuts(ctx, agent, strict, undefined, [], true, undefined, true, new Set(), strictInPlace)).resolves.toEqual([])
     expect(strictInPlace.size).toBe(0)
 
-    const view = ctx.contaxisHost.readVerified(session)
+    const view = ctx.contaxisHost.readProjected(session)
     assert.ok(view.snapshot)
     expect(view.snapshot).toMatchObject({ uncertain: false, offloads: 1 })
     const hostContexts = new Set<number>()
@@ -105,7 +105,7 @@ it('locks an offloaded replacement tool result by its verified target sequence a
     appendOffload(session, [{ seq: replacement.seq, imageIndexes: [0] }])
     expect(session.surface).toMatchObject({ replaceGeneration: 1, contentGeneration: 2 })
 
-    const view = ctx.contaxisHost.readVerified(session)
+    const view = ctx.contaxisHost.readProjected(session)
     assert.ok(view.snapshot)
     expect(view.snapshot).toMatchObject({ uncertain: false, offloads: 1, replacements: 1 })
     expect(view.snapshot.visible.find(({ seq }) => seq === replacement.seq)).toMatchObject({
@@ -132,7 +132,7 @@ it('locks an offloaded replacement tool result by its verified target sequence a
       }
     )
     expect(session.surface).toMatchObject({ replaceGeneration: 2, contentGeneration: 3 })
-    const next = ctx.contaxisHost.readVerified(session)
+    const next = ctx.contaxisHost.readProjected(session)
     assert.ok(next.snapshot)
     expect(next.snapshot).toMatchObject({ uncertain: false, offloads: 1, replacements: 2 })
     expect(next.snapshot.visible.some(({ seq }) => seq === replacement.seq)).toBe(false)
@@ -152,7 +152,7 @@ it('keeps local management strict for an offloaded session', async () => {
     await send(agent, '继续一轮文本')
     expect(session.surface).toMatchObject({ replaceGeneration: 0, contentGeneration: 1 })
     expect(ctx.contaxisHost.read(session).snapshot).toMatchObject({ uncertain: true })
-    expect(ctx.contaxisHost.readVerified(session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
+    expect(ctx.contaxisHost.readProjected(session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
     expect(read(ctx, session).snapshot.visible.some(({ seq }) => seq === image.seq)).toBe(true)
     const events = await session.readEvents()
     expect(events.some((event) => event.type === 'compaction/summary')).toBe(false)

@@ -217,7 +217,7 @@ export function availableHistoryTool(agent: Agent): ToolDefinition | undefined {
 export function registerHistoryTool(ctx: Context, canManage: (agent: Agent) => boolean) {
   const registry = ctx.get('tools')
   if (!registry) return undefined
-  const viewFor = (agent: Agent) => ctx.get('contaxisHost')?.readVerified(agent.session)
+  const viewFor = (agent: Agent) => ctx.get('contaxisHost')?.readProjected(agent.session)
   const pendingOutput = new WeakMap<Agent, { callId: ToolCallId; allowed: () => boolean }>()
   const available = (agent: Agent) =>
     ctx.get('agents')?.get(agent.id) === agent && canManage(agent) && agent.ctx.get('tools')?.get(historyToolName, agent) === tool

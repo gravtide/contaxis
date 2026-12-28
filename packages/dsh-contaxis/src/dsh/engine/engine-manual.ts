@@ -27,7 +27,13 @@ function hasOpenCompaction(input: EngineInput) {
 }
 
 /** The selected idle range has no native adjustable entry in the supported DSH version. */
-export async function commitManualCompaction(ctx: Context, input: EngineInput, compiled: LocalSummary, validate: () => void, canCommit: () => boolean) {
+export async function commitManualCompaction(
+  ctx: Context,
+  input: EngineInput,
+  compiled: LocalSummary,
+  validate: () => void,
+  canCommit: (start: { readonly seq: SessionSeq; readonly compactionId: CompactionId }) => boolean
+) {
   const { session, shadowedSeqs, sourceCommandId, signal } = input
   const start = shadowedSeqs[0]
   const end = shadowedSeqs[shadowedSeqs.length - 1]
@@ -64,7 +70,11 @@ export async function commitManualCompaction(ctx: Context, input: EngineInput, c
   let failure: { cause: unknown } | undefined
   try {
     signal.throwIfAborted()
-    if (session.seq !== startEvent.seq + 1 || session.surface.contentGeneration !== input.contentGeneration || !canCommit()) {
+    if (
+      session.seq !== startEvent.seq + 1 ||
+      session.surface.contentGeneration !== input.contentGeneration ||
+      !canCommit({ seq: startEvent.seq, compactionId })
+    ) {
       throw new ManualCompactionError('changed', 'The manual compaction surface changed at commit')
     }
     const summary = {

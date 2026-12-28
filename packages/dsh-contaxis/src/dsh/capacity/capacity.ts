@@ -45,8 +45,14 @@ import type { FirstPageFloor, FirstResultPaging, PageFirstResultsInput } from '.
 import { hasPresentedPage, verifyPresentedPages } from './page-coverage'
 import type { SourceSpan } from '../../session/sources'
 import { lateQuestionKind, questionToolName } from '../questions/question-data'
+import { stillCurrent, type OwnedAdvance } from '../verified-ledger'
 
 type View = ReturnType<ContaxisObserver['read']>
+
+/** The proof's verified snapshot with the observer's presentation receipts. */
+function proofView(ctx: Context, agent: Agent, input: EngineInput): View {
+  return { ...ctx.contaxisHost.read(agent.session), snapshot: input.proof.snapshot }
+}
 
 export interface CapacityStep extends RequestKey {
   readonly admitted: readonly UserMessage[]
@@ -630,7 +636,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       session.surface.contentGeneration === generation &&
       currentEngine(agent) === engine &&
       !options.protects(agent, [])
-    const snapshot = ctx.contaxisHost.readVerified(session).snapshot
+    const snapshot = ctx.contaxisHost.readProjected(session).snapshot
     if (!snapshot || snapshot.uncertain || !current()) return undefined
     const offloaded = offloadLookup(snapshot)
     const head = snapshot.visible.findIndex(({ role }) => role !== 'system' && role !== 'developer')
@@ -648,16 +654,17 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     if ((options.recallPlan && !recall) || !current()) return undefined
     const retained = [...options.retainedReadSeqs(agent), ...(recall?.protectedSeqs ?? []), ...verified]
     const host = ctx.contaxisHost
-    let view = host.readVerified(session)
+    let view = host.readProjected(session)
     const locks = new Set(retained)
+    const presenting = new Set(host.presenting(session))
     if (
       snapshot.visible.some(({ role, seq }) => {
         const receipt = view.presented.get(seq)
-        return role === 'tool' && !locks.has(seq) && receipt && !receipt.complete
+        return role === 'tool' && !locks.has(seq) && (presenting.has(seq) || (receipt !== undefined && !receipt.complete))
       })
     ) {
       if (!(await host.waitForPresentation(session, signal)) || !current()) return undefined
-      view = host.readVerified(session)
+      view = host.readProjected(session)
     }
     const hostContexts = new Set<number>()
     const inPlaceNodes = new Set<number>()
@@ -715,8 +722,9 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     release(agent)
     if (!engine) return undefined
 
-    function canCommit(input: EngineInput, verified: readonly number[] = []): boolean {
+    function canCommit(input: EngineInput, verified: readonly number[] = [], advance?: OwnedAdvance): boolean {
       if (input.agent !== agent || input.session !== agent.session || input.signal.aborted || currentEngine(agent) !== engine) return false
+      if (!stillCurrent(input.proof, input.session, advance)) return false
       if (input.contentGeneration !== agent.session.surface.contentGeneration || !isDeepStrictEqual(input.surfaceSeqs, agent.session.surface.nodes))
         return false
       const proposal = pending.get(agent)
@@ -740,7 +748,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         !canExitCapacityRange(
           ctx,
           agent,
-          ctx.contaxisHost.readVerified(agent.session),
+          proofView(ctx, agent, input),
           input.shadowedSeqs,
           [...options.retainedReadSeqs(agent), ...(locks ?? []), ...verified],
           proposal?.closed
@@ -758,9 +766,9 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         const verified = options.verificationReads ? await resolveVerificationLocks(agent, input.signal) : []
         if (!verified) throw new ManualCompactionError('changed', unresolvedVerification)
         const locks = [...(recall?.protectedSeqs ?? []), ...verified]
-        const view = ctx.contaxisHost.readVerified(input.session)
+        const view = ctx.contaxisHost.readProjected(input.session)
         await verifyPresentedPages(ctx, agent, view, new Set([...options.retainedReadSeqs(agent), ...locks]))
-        const inPlace = await inPlaceLocks(input.session, input.signal, offloadLookup(view.snapshot))
+        const inPlace = await inPlaceLocks(input.session, input.signal, offloadLookup(input.proof.snapshot))
         if (!inPlace) throw new ManualCompactionError('changed', 'Contaxis could not verify the in-place history locks')
         manualLocks.set(agent, [...locks, ...inPlace])
         // Measure the command's before state under the same maintenance
@@ -771,8 +779,9 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         }
       },
       canCommit,
-      async compile(input) {
-        if (!canCommit(input)) return undefined
+      async compile(input, advance) {
+        const current = () => advance?.()
+        if (!canCommit(input, [], current())) return undefined
         let handoff = input.trigger === 'manual' ? undefined : pending.get(agent)?.handoff
         if (!handoff) {
           const order = new Map<number, number>(input.surfaceSeqs.map((seq, index) => [seq, index]))
@@ -780,24 +789,17 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
           const end = order.get(input.shadowedSeqs.at(-1)!)!
           const cut = surfaceCut(input.surfaceSeqs, start, end + 1, 'user-turn')
           const readSources = (seqs: readonly number[]) => extractEvidence(input.session, seqs, input.signal)
-          const isCurrent = () => canCommit(input)
+          const isCurrent = () => canCommit(input, [], current())
           const readRetained = (seq: number) => extractRetainedUserEvidence(input.session, seq, input.signal)
-          const users = await retainedUserEvidence(
-            input.session,
-            cut.retained,
-            readSources,
-            isCurrent,
-            true,
-            readRetained,
-            offloadLookup(ctx.contaxisHost.readVerified(input.session).snapshot)
-          )
+          const users = await retainedUserEvidence(input.session, cut.retained, readSources, isCurrent, true, readRetained, offloadLookup(input.proof.snapshot))
           if (!users) return undefined
           handoff = await compileManualHandoff(input.session, cut, users, order, readSources, isCurrent)
         }
-        if (!handoff || !canCommit(input) || !(await ctx.get('sessions')?.flush(input.session)) || !canCommit(input)) return undefined
+        if (!handoff || !canCommit(input, [], current()) || !(await ctx.get('sessions')?.flush(input.session)) || !canCommit(input, [], current()))
+          return undefined
         if (options.verificationReads) {
           const verified = await resolveVerificationLocks(agent, input.signal)
-          if (!verified || !canCommit(input, verified)) {
+          if (!verified || !canCommit(input, verified, current())) {
             throw new ManualCompactionError('changed', 'Contaxis could not verify that the cut preserves the reads needed for verification')
           }
           if (input.trigger === 'manual') manualLocks.set(agent, [...(manualLocks.get(agent) ?? []), ...verified])
@@ -867,7 +869,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     verification?: VerificationLocks
   ) {
     const { session } = agent
-    const view = ctx.contaxisHost.readVerified(session)
+    const view = ctx.contaxisHost.readProjected(session)
     let verificationSeqs: readonly number[] = []
     const verify =
       verification &&

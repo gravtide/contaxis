@@ -67,7 +67,7 @@ it('keeps an offloaded image in place through automatic pressure compaction and 
     expect(adoption.data.shadowedSeqs).toContain(east.seq)
     expect(adoption.data.shadowedSeqs).not.toContain(image.seq)
 
-    const view = ctx.contaxisHost.readVerified(session)
+    const view = ctx.contaxisHost.readProjected(session)
     assert.ok(view.snapshot)
     expect(view.snapshot).toMatchObject({ uncertain: false, offloads: 1 })
     expect(session.surface.contentGeneration).toBe(session.surface.replaceGeneration + view.snapshot.offloads)
@@ -95,7 +95,7 @@ it('keeps an offloaded image in place through automatic pressure compaction and 
     await created.dispose()
     const reopened = await fixture.resume(session.id, capacityPresets.managed)
     const restored = reopened.agent.session
-    const reView = ctx.contaxisHost.readVerified(restored)
+    const reView = ctx.contaxisHost.readProjected(restored)
     assert.ok(reView.snapshot)
     expect(reView.snapshot).toMatchObject({ uncertain: false, offloads: 1 })
     const shape = (visible: readonly { seq: number; images: number; offloaded: readonly number[]; replaced: readonly number[] }[]) =>
@@ -135,7 +135,7 @@ it('recovers a same-step provider overflow with an offloaded image kept in place
     const turn = events.filter((event) => event.type === 'turn/start').at(-1)!.data.turn
     expect(events.filter((event) => event.type === 'step/start' && event.data.turn === turn)).toHaveLength(1)
 
-    const view = ctx.contaxisHost.readVerified(session)
+    const view = ctx.contaxisHost.readProjected(session)
     assert.ok(view.snapshot)
     expect(view.snapshot).toMatchObject({ uncertain: false, offloads: 1 })
     expect(session.surface.contentGeneration).toBe(session.surface.replaceGeneration + view.snapshot.offloads)
@@ -169,7 +169,7 @@ it('compacts earlier history with /compact while keeping a later offloaded image
     expect(session.surface.nodes).toContain(image.seq)
     expect(session.surface.replaceGeneration).toBe(base.replace + 1)
     expect(session.surface.contentGeneration).toBe(base.content + 1)
-    const view = ctx.contaxisHost.readVerified(session)
+    const view = ctx.contaxisHost.readProjected(session)
     assert.ok(view.snapshot)
     expect(view.snapshot).toMatchObject({ uncertain: false, offloads: 1 })
     expect(view.snapshot.visible.find(({ seq }) => seq === image.seq)).toMatchObject({ role: 'user', images: 1, offloaded: [0] })
@@ -189,7 +189,7 @@ it('compacts earlier history with /compact while keeping a later offloaded image
     await created.dispose()
     const reopened = await fixture.resume(session.id, capacityPresets.managed)
     expect(await extractEvidence(reopened.agent.session, [checkpoint.seq])).toBeDefined()
-    expect(ctx.contaxisHost.readVerified(reopened.agent.session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
+    expect(ctx.contaxisHost.readProjected(reopened.agent.session).snapshot).toMatchObject({ uncertain: false, offloads: 1 })
   }, modules)
 })
 
