@@ -7,15 +7,11 @@ export function apply(ctx: Context): void {
   ctx.logger.debug('Contaxis loaded')
   ctx.effect(() => () => ctx.logger.debug('Contaxis unloaded'))
   ctx.inject(['agents', 'llm', 'sessionProjections'], async (child) => {
-    const [{ isAgentLoopRequest }, { applyEvent, initSnapshot, snapshotSchema }, { createObserver }, { createQuestionService }] = await Promise.all([
-      import('@deepseek-ai/dsh-llm'),
-      import('../session/projection'),
-      import('./observe/observer'),
-      import('./questions/question-service'),
-    ])
+    const [{ isAgentLoopRequest }, { applyEvent, initSnapshot, sessionSnapshotSchemaVersion, snapshotSchema }, { createObserver }, { createQuestionService }] =
+      await Promise.all([import('@deepseek-ai/dsh-llm'), import('../session/projection'), import('./observe/observer'), import('./questions/question-service')])
     const projection = await child.sessionProjections.register<'contaxis/session', SessionSnapshot>({
       key: 'contaxis/session',
-      stateVersion: 1,
+      stateVersion: sessionSnapshotSchemaVersion,
       stateSchema: snapshotSchema,
       init: initSnapshot,
       apply: applyEvent,

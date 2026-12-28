@@ -10,7 +10,7 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
 import Commands from '@deepseek-ai/dsh-commands'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
-import LlmRuntime, { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { CONTEXT_WINDOW_EXCEEDED_CODE, IMAGE_OFFLOAD_REQUIRED_CODE, createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk, TextBlock } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import * as checkpointPolicy from '@deepseek-ai/dsh-session-checkpoint-policy'
@@ -29,7 +29,7 @@ const defaultModelRoute = { contextWindow: 100_000 }
 const toolName = 'fixture_read'
 const text = (value: string): TextBlock => ({ type: 'text', text: value })
 
-type Outcome = 'answer' | 'answer-without-finish' | 'empty-max-tokens' | 'overflow' | 'tool'
+type Outcome = 'answer' | 'answer-without-finish' | 'empty-max-tokens' | 'overflow' | 'offload' | 'tool'
 interface FixtureToolCall {
   readonly name: string
   readonly arguments: Record<string, unknown>
@@ -44,6 +44,7 @@ interface FixtureModelRoute {
 
 interface ModelReply {
   readonly outcome: Outcome
+  readonly offloadImages?: number
   readonly beforeReply?: () => Promise<void>
   readonly tool?: FixtureToolCall
   readonly tools?: readonly FixtureToolCall[]
@@ -111,6 +112,20 @@ class FixtureModel extends LlmAdapter {
         reason: {
           kind: 'error',
           failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE, message: 'Fixture context overflow' },
+        },
+      }
+      return
+    }
+    if (outcome === 'offload') {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            code: IMAGE_OFFLOAD_REQUIRED_CODE,
+            message: 'Fixture image offload required',
+            offloadImages: reply?.offloadImages ?? 1,
+          },
         },
       }
       return

@@ -1,7 +1,7 @@
 import type { GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { isDeepStrictEqual } from 'node:util'
-import { reconcileSnapshot } from '../../session/projection'
+import { reconcileSnapshot, reconcileVerifiedSnapshot } from '../../session/projection'
 import type { SessionSnapshot, VisibleNode } from '../../session/projection'
 import { getLoggedMessage, sessionKeyFromHeader } from '../../session/session-log'
 import { sameSessionKey } from '../../session/sources'
@@ -12,8 +12,9 @@ export interface VisibleMessage {
   readonly message: Message
 }
 
-export function matchRequest(session: Session, snapshot: SessionSnapshot, request: GenerateOptions): readonly VisibleMessage[] | undefined {
-  if (reconcileSnapshot(snapshot, session).uncertain) return undefined
+export function matchRequest(session: Session, snapshot: SessionSnapshot, request: GenerateOptions, verified = false): readonly VisibleMessage[] | undefined {
+  const reconciled = verified ? reconcileVerifiedSnapshot(snapshot, session) : reconcileSnapshot(snapshot, session)
+  if (reconciled.uncertain) return undefined
   const messages = session.deriveMessages()
   if (messages.length !== request.messages.length) return undefined
 

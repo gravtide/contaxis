@@ -1,7 +1,7 @@
 import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { FinishReason, GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import { reconcileSnapshot } from '../../session/projection'
+import { reconcileSnapshot, reconcileVerifiedSnapshot } from '../../session/projection'
 import type { SessionSnapshot } from '../../session/projection'
 import type { AttemptKey, RequestKey } from '../../session/requests'
 import type { SessionKey, SourceSpan } from '../../session/sources'
@@ -107,6 +107,14 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
   function snapshotOf(session: Session): SessionSnapshot | undefined {
     try {
       return reconcileSnapshot(stateOf(session), session)
+    } catch {
+      return undefined
+    }
+  }
+
+  function verifiedSnapshotOf(session: Session): SessionSnapshot | undefined {
+    try {
+      return reconcileVerifiedSnapshot(stateOf(session), session)
     } catch {
       return undefined
     }
@@ -283,7 +291,7 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
       let matched: MatchedRequest | undefined
       try {
         const snapshot = stateOf(session)
-        const messages = matchRequest(session, snapshot, request)
+        const messages = matchRequest(session, snapshot, request, true)
         if (messages) matched = { session: snapshot.key, messages }
       } catch {
         // A failed projection or surface read leaves the range unknown for this attempt.
@@ -376,19 +384,12 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
     },
 
     read(session: Session) {
-      const activity = observations.get(session)
-      return {
-        snapshot: snapshotOf(session),
-        requests: activity?.requests ?? 0,
-        attempts: activity?.attempts ?? 0,
-        returned: activity?.returned ?? 0,
-        failed: activity?.failed ?? 0,
-        cancelled: activity?.cancelled ?? 0,
-        unknown: activity?.unknown ?? 0,
-        unmapped: activity?.unmapped ?? 0,
-        latest: activity?.latest,
-        presented: new Map(activity?.presented) as ReadonlyMap<number, Presentation>,
-      }
+      return readWith(session, snapshotOf(session))
+    },
+
+    /** Verified offloaded-image view for consumers that hold the validated projection proof. */
+    readVerified(session: Session) {
+      return readWith(session, verifiedSnapshotOf(session))
     },
 
     release(session: Session) {
@@ -402,6 +403,22 @@ export function createObserver(stateOf: (session: Session) => SessionSnapshot) {
       active = false
       lifetime.abort()
     },
+  }
+
+  function readWith(session: Session, snapshot: SessionSnapshot | undefined) {
+    const activity = observations.get(session)
+    return {
+      snapshot,
+      requests: activity?.requests ?? 0,
+      attempts: activity?.attempts ?? 0,
+      returned: activity?.returned ?? 0,
+      failed: activity?.failed ?? 0,
+      cancelled: activity?.cancelled ?? 0,
+      unknown: activity?.unknown ?? 0,
+      unmapped: activity?.unmapped ?? 0,
+      latest: activity?.latest,
+      presented: new Map(activity?.presented) as ReadonlyMap<number, Presentation>,
+    }
   }
 }
 
