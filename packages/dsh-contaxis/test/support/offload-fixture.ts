@@ -15,7 +15,7 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
-type OffloadProjectionMode = 'faithful' | 'empty'
+type OffloadProjectionMode = 'faithful' | 'empty' | 'rewrite'
 
 function isIndex(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0)
@@ -79,7 +79,17 @@ export function installImageOffloadProjection(ctx: Context, mode: OffloadProject
         const message = context.messages.get(seq) ?? (source.type === 'user/message' ? source.data : source.data.message)
         messages.set(seq, offloadMessage(message, fields['imageIndexes'] as number[]))
       }
-      return messages
+      if (mode === 'faithful') return messages
+      // An unsupported projection that keeps the marks but rewrites visible text.
+      return new Map(
+        [...messages].map(([seq, message]) => [
+          seq,
+          {
+            ...message,
+            content: message.content.map((block) => (block.type === 'text' ? { ...block, text: block.text + ' (改写)' } : block)),
+          },
+        ])
+      )
     },
   }
   ctx.sessions.registerMessageProjection(definition)

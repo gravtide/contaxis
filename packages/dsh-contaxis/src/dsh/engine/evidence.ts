@@ -4,7 +4,8 @@ import { handoffModel, handoffProvider, parseHandoffManifest, verifyHandoff, typ
 import { extractTextBlocks, historyToolName } from '../../recovery/evidence'
 import { readRecallEvent } from '../../recovery/recall'
 import { readUserOccurrence } from '../../session/decisions'
-import { applyEvent, initSnapshot, type SessionSnapshot } from '../../session/projection'
+import { ledgerCurrent, readProjectionLedger, type ProjectionLedger } from '../../session/offloads'
+import { applyEvent, initSnapshot, projectionExplained, reconcileVerifiedSnapshot, type SessionSnapshot } from '../../session/projection'
 import { getLoggedMessage } from '../../session/session-log'
 import type { SourceSpan } from '../../session/sources'
 import { checkpointClosing, checkpointOpening } from './engine-checkpoint'
@@ -45,6 +46,47 @@ export function matchesSurface(session: Session, seqs: readonly number[]): boole
   const { nodes } = session.surface
   const index = nodes.indexOf(SessionSeq(seqs[0]))
   return index >= 0 && seqs.every((seq, offset) => nodes[index + offset] === seq)
+}
+
+interface VerifiedNodes {
+  readonly through: number
+  readonly replacements: number
+  readonly offloads: number
+  readonly count: number
+}
+
+const verifiedSurfaceNodes = new WeakMap<Session, VerifiedNodes>()
+
+/**
+ * The current log ledger, only when its offloaded indexes explain the live surface, the derived
+ * image marks agree with them, and every visible node's live projection is exactly its original
+ * plus those marks.
+ */
+async function verifiedLedger(session: Session, signal?: AbortSignal): Promise<ProjectionLedger | undefined> {
+  const ledger = await readProjectionLedger(session, signal)
+  if (!ledger || !ledgerCurrent(session, ledger) || reconcileVerifiedSnapshot(ledger.state, session).uncertain) return undefined
+  const mark = verifiedSurfaceNodes.get(session)
+  if (
+    mark?.through === ledger.through &&
+    mark.replacements === ledger.replacements &&
+    mark.offloads === ledger.offloads &&
+    mark.count === ledger.state.visible.length
+  ) {
+    return ledger
+  }
+  const read = evidenceReader(session, signal)
+  for (const node of ledger.state.visible) {
+    const event = await read(node.seq)
+    if (!event || !projectionExplained(session, event, node.offloaded)) return undefined
+  }
+  if (signal?.aborted) return undefined
+  verifiedSurfaceNodes.set(session, {
+    through: ledger.through,
+    replacements: ledger.replacements,
+    offloads: ledger.offloads,
+    count: ledger.state.visible.length,
+  })
+  return ledger
 }
 
 function sameOrder(left: readonly number[], right: readonly number[]): boolean {
@@ -355,12 +397,7 @@ export async function readCheckpointEvidence(
   signal?: AbortSignal,
   target?: Pick<SourceSpan, 'seq' | 'block'>
 ): Promise<readonly HandoffSource[] | undefined> {
-  if (
-    signal?.aborted ||
-    session.header.version !== SESSION_FORMAT_VERSION ||
-    session.surface.contentGeneration !== session.surface.replaceGeneration ||
-    !matchesSurface(session, [seq])
-  )
+  if (signal?.aborted || session.header.version !== SESSION_FORMAT_VERSION || !(await verifiedLedger(session, signal)) || !matchesSurface(session, [seq]))
     return undefined
   const { contentGeneration } = session.surface
   const read = evidenceReader(session, signal)
@@ -381,7 +418,7 @@ export async function extractEvidence(session: Session, seqs: readonly number[],
     signal?.aborted ||
     !selection.length ||
     session.header.version !== SESSION_FORMAT_VERSION ||
-    session.surface.contentGeneration !== session.surface.replaceGeneration ||
+    !(await verifiedLedger(session, signal)) ||
     selection.some((seq) => !Number.isSafeInteger(seq) || Object.is(seq, -0) || seq < session.inheritedEventCount) ||
     !matchesSurface(session, selection)
   )
@@ -406,8 +443,9 @@ const retainedBlockTypes: ReadonlySet<string> = new Set(['text', 'image', 'file'
  * The node stays in place; only its text evidence joins retained-side cross-boundary checks.
  */
 export async function extractRetainedUserEvidence(session: Session, seq: number, signal?: AbortSignal): Promise<readonly HandoffSource[] | undefined> {
-  if (signal?.aborted || session.header.version !== SESSION_FORMAT_VERSION || session.surface.contentGeneration !== session.surface.replaceGeneration)
-    return undefined
+  if (signal?.aborted || session.header.version !== SESSION_FORMAT_VERSION) return undefined
+  const ledger = await verifiedLedger(session, signal)
+  if (!ledger) return undefined
   const { contentGeneration } = session.surface
   const event = await readRecallEvent(session, seq)
   if (
@@ -418,7 +456,7 @@ export async function extractRetainedUserEvidence(session: Session, seq: number,
     event.sourceEventSeqs ||
     !event.data.content.some((block) => block.type !== 'text') ||
     !event.data.content.every((block) => retainedBlockTypes.has(block.type)) ||
-    session.deriveEventMessage(event) !== deriveEventMessage(event) ||
+    !projectionExplained(session, event, ledger.indexes(seq)) ||
     !matchesSurface(session, [seq])
   )
     return undefined
