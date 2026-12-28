@@ -287,15 +287,15 @@ function expectedImages(original: Message, offloaded: readonly number[]): Messag
   if (original.content.some((block) => block.type === 'image' && block.offloaded === true)) return undefined
   const selected = new Set(offloaded)
   let occurrence = 0
-  let changed = false
+  let applied = 0
   const content = original.content.map((block): ContentBlock => {
     if (block.type !== 'image') return block
     const index = occurrence++
     if (!selected.has(index)) return block
-    changed = true
+    applied += 1
     return { ...block, offloaded: true }
   })
-  if (!changed) return undefined
+  if (applied === 0 || applied !== selected.size) return undefined
   return { ...original, content }
 }
 

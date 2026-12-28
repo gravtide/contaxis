@@ -321,6 +321,7 @@ describe('image offload projection', () => {
     expect(projectionExplained(live(marked(original, [1])), event, [1])).toBe(true)
     expect(projectionExplained(live(marked(original, [0, 1])), event, [1])).toBe(false)
     expect(projectionExplained(live(marked(original, [0])), event, [1])).toBe(false)
+    expect(projectionExplained(live(marked(original, [1])), event, [1, 2])).toBe(false)
     expect(projectionExplained(live(original), event, [1])).toBe(false)
     const textChanged: Message = {
       ...marked(original, [1]),

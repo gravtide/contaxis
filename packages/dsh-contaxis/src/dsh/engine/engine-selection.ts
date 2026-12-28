@@ -1,6 +1,8 @@
 import type { Message } from '@deepseek-ai/dsh-llm'
-import { deriveEventMessage, SessionLogOffset, type Session, type SessionEvent, type SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, type Session, type SessionEvent, type SessionSeq } from '@deepseek-ai/dsh-session'
 import { isDeepStrictEqual } from 'node:util'
+import { noOffload, type OffloadIndexes } from '../../session/offloads'
+import { projectionExplained } from '../../session/projection'
 import { lateQuestionKind } from '../questions/question-data'
 
 export interface CompactionSurface {
@@ -32,17 +34,25 @@ function positiveInteger(value: unknown): boolean {
   return Number.isSafeInteger(value) && (value as number) > 0
 }
 
+/** An offloaded node stays locked by its verified target sequence whatever its original surface operation. */
+function offloadedNode(session: Session, event: SessionEvent, indexes: readonly number[]): boolean {
+  if (indexes.length === 0) return false
+  if (event.type !== 'user/message' && event.type !== 'tool/result') return false
+  return session.surface.nodes.includes(event.seq) && projectionExplained(session, event, indexes)
+}
+
 /**
  * A visible append event Contaxis keeps in place during manual selection instead of compiling it.
  * Projection mismatches and late questions stay on their own verification paths.
  */
-export function inPlaceHistoryKind(session: Session, event: SessionEvent): ProtectedHistoryKind | undefined {
-  if (event.surfaceOp !== 'append') return undefined
+export function inPlaceHistoryKind(session: Session, event: SessionEvent, offloaded: OffloadIndexes = noOffload): ProtectedHistoryKind | undefined {
+  const indexes = offloaded(event.seq)
+  if (event.surfaceOp !== 'append') return offloadedNode(session, event, indexes) ? 'in-place-content' : undefined
   if (isHostContext(event)) return 'host-context'
   if (event.type === 'user/message') {
     const kind = event.data.source.kind
     if (kind === lateQuestionKind || kind === 'compact-checkpoint') return undefined
-    if (session.deriveEventMessage(event) !== deriveEventMessage(event)) return undefined
+    if (!projectionExplained(session, event, indexes)) return undefined
     if (event.data.role !== 'user' || kind !== 'user') return 'in-place-content'
     if (event.sourceEventSeqs) return 'in-place-content'
     const blocks = event.data.content
@@ -50,7 +60,7 @@ export function inPlaceHistoryKind(session: Session, event: SessionEvent): Prote
     return blocks.every((block) => attachmentBlockTypes.has(block.type)) ? 'in-place-content' : undefined
   }
   if (event.type !== 'assistant/message' && event.type !== 'tool/result') return undefined
-  if (session.deriveEventMessage(event) !== deriveEventMessage(event)) return undefined
+  if (!projectionExplained(session, event, indexes)) return undefined
   if (event.type === 'assistant/message') {
     const { turn, step, interrupted, message } = event.data
     if (!message.content.length) return undefined
@@ -105,7 +115,8 @@ export async function matchCompactionRegion(
   surface: CompactionSurface,
   messages: readonly Message[],
   signal: AbortSignal,
-  expected?: readonly SessionSeq[]
+  expected?: readonly SessionSeq[],
+  offloaded: OffloadIndexes = noOffload
 ): Promise<{ shadowedSeqs: readonly SessionSeq[]; protectedRegion: ProtectedRegion }> {
   const { nodes } = surface
   if (nodes.length === 0 || !sameSurface(session, surface)) throw new Error('Compaction surface changed before matching')
@@ -138,7 +149,7 @@ export async function matchCompactionRegion(
       break
     }
     if (!expected) {
-      const kind = inPlaceHistoryKind(session, event)
+      const kind = inPlaceHistoryKind(session, event, offloaded)
       if (kind) blockers.push({ kind, at: count, seq: event.seq })
     }
     if (message === null) continue

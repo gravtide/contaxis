@@ -25,12 +25,14 @@ import type { CommandId, CommandInvocation, CommandResult } from '@deepseek-ai/d
 import { ManualCompactionError, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage, LlmError, type UserMessage } from '@deepseek-ai/dsh-llm'
-import { deriveEventMessage, SessionLogOffset, SessionSeq, type EpochHeader, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, SessionSeq, type EpochHeader, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import type {} from '@deepseek-ai/dsh-user-questions/types'
 import { isDeepStrictEqual } from 'node:util'
 import { enumerateSafeCuts, surfaceCut, type CutNode, type SafeCut } from '../../compaction/selection'
 import { isTokenCount } from '../../context/budget'
+import { noOffload, offloadLookup, type OffloadIndexes } from '../../session/offloads'
+import { projectionExplained } from '../../session/projection'
 import type { RequestKey } from '../../session/requests'
 import type { ContaxisObserver } from '../observe/observer'
 import { createGrowthTracker } from './growth'
@@ -262,7 +264,8 @@ export async function capacityCuts(
   await verifyPresentedPages(ctx, agent, view, locks)
   if (generation !== session.surface.contentGeneration || cursor !== session.seq) return []
   for (const seq of contexts) hostContexts?.add(seq)
-  const locked = new Set<number>(events.filter((event) => inPlaceHistoryKind(session, event) === 'in-place-content').map((event) => event.seq))
+  const offloaded = offloadLookup(snapshot)
+  const locked = new Set<number>(events.filter((event) => inPlaceHistoryKind(session, event, offloaded) === 'in-place-content').map((event) => event.seq))
   for (const seq of locked) inPlace?.add(seq)
   const nodes: CutNode[] = visible.map((node, index) => ({
     seq: node.seq,
@@ -337,7 +340,8 @@ async function retainedUserEvidence(
   readSources: (seqs: readonly number[]) => Promise<readonly HandoffSource[] | undefined>,
   current: () => boolean,
   includeCheckpoints = false,
-  readRetained?: (seq: number) => Promise<readonly HandoffSource[] | undefined>
+  readRetained?: (seq: number) => Promise<readonly HandoffSource[] | undefined>,
+  offloaded: OffloadIndexes = noOffload
 ) {
   const sources: HandoffSource[] = []
   const byNode = new Map<number, readonly HandoffSource[]>()
@@ -359,7 +363,7 @@ async function retainedUserEvidence(
         event.surfaceOp === 'append' &&
         kind !== lateQuestionKind &&
         !isHostContext(event) &&
-        (event.data.role !== 'user' || session.deriveEventMessage(event) !== deriveEventMessage(event) || !matchesSurface(session, [seq]))
+        (event.data.role !== 'user' || !projectionExplained(session, event, offloaded(seq)) || !matchesSurface(session, [seq]))
       )
         uncertain.push(seq)
       continue
@@ -387,7 +391,7 @@ async function retainedUserEvidence(
 const lockReadBatch = 32
 
 /** Every protected surface node acts as a lock for the commit re-check. */
-async function inPlaceLocks(session: Session, signal: AbortSignal): Promise<number[] | undefined> {
+async function inPlaceLocks(session: Session, signal: AbortSignal, offloaded: OffloadIndexes = noOffload): Promise<number[] | undefined> {
   const locks: number[] = []
   const nodes = [...session.surface.nodes]
   for (let start = 0; start < nodes.length;) {
@@ -397,7 +401,7 @@ async function inPlaceLocks(session: Session, signal: AbortSignal): Promise<numb
     while (end < nodes.length && end - start < lockReadBatch && nodes[end] === first + (end - start)) end++
     const events = await session.readEvents(SessionLogOffset(first), SessionLogOffset(first + end - start))
     if (events.length !== end - start || events.some((event, index) => event.seq !== nodes[start + index])) return undefined
-    for (const event of events) if (inPlaceHistoryKind(session, event)) locks.push(event.seq)
+    for (const event of events) if (inPlaceHistoryKind(session, event, offloaded)) locks.push(event.seq)
     start = end
   }
   return locks
@@ -626,8 +630,9 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       session.surface.contentGeneration === generation &&
       currentEngine(agent) === engine &&
       !options.protects(agent, [])
-    const snapshot = ctx.contaxisHost.read(session).snapshot
+    const snapshot = ctx.contaxisHost.readVerified(session).snapshot
     if (!snapshot || snapshot.uncertain || !current()) return undefined
+    const offloaded = offloadLookup(snapshot)
     const head = snapshot.visible.findIndex(({ role }) => role !== 'system' && role !== 'developer')
     if (head < 0) return undefined
     const verified = await resolveVerificationLocks(agent, signal)
@@ -643,7 +648,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     if ((options.recallPlan && !recall) || !current()) return undefined
     const retained = [...options.retainedReadSeqs(agent), ...(recall?.protectedSeqs ?? []), ...verified]
     const host = ctx.contaxisHost
-    let view = host.read(session)
+    let view = host.readVerified(session)
     const locks = new Set(retained)
     if (
       snapshot.visible.some(({ role, seq }) => {
@@ -652,7 +657,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       })
     ) {
       if (!(await host.waitForPresentation(session, signal)) || !current()) return undefined
-      view = host.read(session)
+      view = host.readVerified(session)
     }
     const hostContexts = new Set<number>()
     const inPlaceNodes = new Set<number>()
@@ -682,7 +687,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     const userSeqs = snapshot.visible.filter(({ role }) => role === 'user').map(({ seq }) => seq)
     const readSources = (seqs: readonly number[]) => extractEvidence(session, seqs, signal)
     const readRetained = (seq: number) => extractRetainedUserEvidence(session, seq, signal)
-    const users = await retainedUserEvidence(session, userSeqs, readSources, current, true, readRetained)
+    const users = await retainedUserEvidence(session, userSeqs, readSources, current, true, readRetained, offloaded)
     if (!users) return undefined
     const order = new Map<number, number>(snapshot.visible.map(({ seq }, index) => [seq, index]))
     const ranked = cuts
@@ -735,7 +740,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         !canExitCapacityRange(
           ctx,
           agent,
-          ctx.contaxisHost.read(agent.session),
+          ctx.contaxisHost.readVerified(agent.session),
           input.shadowedSeqs,
           [...options.retainedReadSeqs(agent), ...(locks ?? []), ...verified],
           proposal?.closed
@@ -753,8 +758,9 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
         const verified = options.verificationReads ? await resolveVerificationLocks(agent, input.signal) : []
         if (!verified) throw new ManualCompactionError('changed', unresolvedVerification)
         const locks = [...(recall?.protectedSeqs ?? []), ...verified]
-        await verifyPresentedPages(ctx, agent, ctx.contaxisHost.read(input.session), new Set([...options.retainedReadSeqs(agent), ...locks]))
-        const inPlace = await inPlaceLocks(input.session, input.signal)
+        const view = ctx.contaxisHost.readVerified(input.session)
+        await verifyPresentedPages(ctx, agent, view, new Set([...options.retainedReadSeqs(agent), ...locks]))
+        const inPlace = await inPlaceLocks(input.session, input.signal, offloadLookup(view.snapshot))
         if (!inPlace) throw new ManualCompactionError('changed', 'Contaxis could not verify the in-place history locks')
         manualLocks.set(agent, [...locks, ...inPlace])
         // Measure the command's before state under the same maintenance
@@ -776,7 +782,15 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
           const readSources = (seqs: readonly number[]) => extractEvidence(input.session, seqs, input.signal)
           const isCurrent = () => canCommit(input)
           const readRetained = (seq: number) => extractRetainedUserEvidence(input.session, seq, input.signal)
-          const users = await retainedUserEvidence(input.session, cut.retained, readSources, isCurrent, true, readRetained)
+          const users = await retainedUserEvidence(
+            input.session,
+            cut.retained,
+            readSources,
+            isCurrent,
+            true,
+            readRetained,
+            offloadLookup(ctx.contaxisHost.readVerified(input.session).snapshot)
+          )
           if (!users) return undefined
           handoff = await compileManualHandoff(input.session, cut, users, order, readSources, isCurrent)
         }
@@ -853,7 +867,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     verification?: VerificationLocks
   ) {
     const { session } = agent
-    const view = ctx.contaxisHost.read(session)
+    const view = ctx.contaxisHost.readVerified(session)
     let verificationSeqs: readonly number[] = []
     const verify =
       verification &&
@@ -869,6 +883,7 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
     const meter = agent.ctx.get('tokenMeter')
     if (!meter || !view.snapshot) return undefined
     const { visible } = view.snapshot
+    const offloaded = offloadLookup(view.snapshot)
     const positions = new Map<number, number>(visible.map(({ seq }, index) => [seq, index]))
     const prices = new Map(budget.measurement.nodes.map(({ seq, tokens }) => [seq, tokens]))
     const prefixStart = visible.find(({ role }) => role !== 'system' && role !== 'developer')?.seq
@@ -903,7 +918,8 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
           readSources,
           current,
           true,
-          readRetained
+          readRetained,
+          offloaded
         )
         if (!read) return undefined
         surrounding = read
@@ -921,7 +937,8 @@ export function createCapacityManagement(ctx: Context, options: CapacityOptions)
       readSources,
       current,
       false,
-      readRetained
+      readRetained,
+      offloaded
     )
     if (!retainedUsers) return undefined
     const { sources: userSources, uncertain } = retainedUsers

@@ -2,6 +2,17 @@ import { SessionLogOffset, type Session, type SessionEvent } from '@deepseek-ai/
 import { isDeepStrictEqual } from 'node:util'
 import { applyEvent, initSnapshot, offloadTargets, projectionExplained, type SessionSnapshot } from './projection'
 
+/** Verified offloaded image indexes of a visible node, from the caller's validated projection proof. */
+export type OffloadIndexes = (seq: number) => readonly number[]
+
+export const noOffload: OffloadIndexes = () => []
+
+export function offloadLookup(snapshot: SessionSnapshot | undefined): OffloadIndexes {
+  if (!snapshot || snapshot.uncertain) return noOffload
+  const indexes = new Map(snapshot.visible.map(({ seq, offloaded }) => [seq, offloaded]))
+  return (seq) => indexes.get(seq) ?? []
+}
+
 /**
  * The verified log ledger: accepted `image/offload` events folded through the real log,
  * plus the offloaded occurrence indexes of every targeted node, including retired ones.

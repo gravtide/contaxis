@@ -10,6 +10,7 @@ import type { Message, TextBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type Session } from '@deepseek-ai/dsh-session'
 import { isDeepStrictEqual } from 'node:util'
 import { handoffModel, handoffProvider } from '../../compaction/handoff'
+import { offloadLookup } from '../../session/offloads'
 import { sessionKeyFromHeader } from '../../session/session-log'
 import { sameSessionKey } from '../../session/sources'
 import { ManualCompactionRefusal, RepeatedCompactionFailure } from './engine-failure'
@@ -490,12 +491,14 @@ export class ContaxisEngine extends BasicCompactionEngine {
       signal.throwIfAborted()
       if (operation.input || !this.owns(agent) || !sameSurface(session, surface)) throw error('changed', 'The Contaxis operation or surface changed')
       const sessionKey = sessionKeyFromHeader(session.header, session.inheritedEventCount)
+      const offloaded = offloadLookup(this.ctx.get('contaxisHost')?.readVerified(session).snapshot)
       const { shadowedSeqs, protectedRegion: blocked } = await matchCompactionRegion(
         session,
         surface,
         input.messages,
         signal,
-        mode.kind === 'planned' ? mode.selected : undefined
+        mode.kind === 'planned' ? mode.selected : undefined,
+        offloaded
       )
       const candidate: EngineInput & { readonly [protectedRegion]?: typeof blocked } = {
         agent,
